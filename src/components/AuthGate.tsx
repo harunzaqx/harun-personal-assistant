@@ -35,10 +35,19 @@ import { useVault } from '../context/VaultContext';
 import { UserProfile, VaultData } from '../types/vault';
 import { createInitialVault, migrateVaultSchema } from '../data/seedData';
 import { SoundFX } from '../utils/soundfx';
-
-const OWNER_INIT_STORAGE_KEY = 'harun_owner_initialized';
-const OWNER_PROFILE_STORAGE_KEY = 'harun_owner_profile';
-const TRUSTED_DEVICE_STORAGE_KEY = 'harun_trusted_device';
+import { fetchWithTimeout, safeStorageGet, safeStorageRemove, safeStorageSet } from '../utils/safeWeb';
+import {
+  LocalUserCredentialRecord,
+  OWNER_INIT_STORAGE_KEY,
+  OWNER_PROFILE_STORAGE_KEY,
+  TRUSTED_DEVICE_STORAGE_KEY,
+  createLocalId,
+  findLocalUser,
+  getLocalOwner,
+  importBackupPackageToLocalStorage,
+  isJsonResponse,
+  upsertLocalUser,
+} from '../utils/localAuth';
 
 interface PendingOwnerSession {
   user: UserProfile;
@@ -103,7 +112,7 @@ export const AuthGate: React.FC = () => {
   // Determine whether an Owner Vault is initialized (synced with both localStorage & server)
   const [bootstrapChecked, setBootstrapChecked] = useState(false);
   const [hasOwner, setHasOwner] = useState<boolean>(() =>
-    Boolean(typeof window !== 'undefined' && localStorage.getItem(OWNER_INIT_STORAGE_KEY))
+    Boolean(safeStorageGet(OWNER_INIT_STORAGE_KEY) || getLocalOwner())
   );
 
   // Returning-user Auth Gate Tabs
@@ -115,8 +124,7 @@ export const AuthGate: React.FC = () => {
   const [password, setPassword] = useState('');
   const [showLoginPass, setShowLoginPass] = useState(false);
   const [trustedDevice, setTrustedDevice] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    const saved = localStorage.getItem(TRUSTED_DEVICE_STORAGE_KEY);
+    const saved = safeStorageGet(TRUSTED_DEVICE_STORAGE_KEY);
     return saved === null ? true : saved === '1';
   });
 
@@ -191,6 +199,7 @@ export const AuthGate: React.FC = () => {
   const [showRestorePass, setShowRestorePass] = useState(false);
   const [restoreError, setRestoreError] = useState('');
   const restoreFileInputRef = useRef<HTMLInputElement | null>(null);
+  const quickImportInputRef = useRef<HTMLInputElement | null>(null);
 
   // Shared UI Feedback
   const [loading, setLoading] = useState(false);
@@ -200,23 +209,40 @@ export const AuthGate: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/auth/bootstrap')
-      .then((r) => r.json())
-      .then((d: { hasOwner?: boolean }) => {
+    fetchWithTimeout('/api/auth/bootstrap', { timeoutMs: 5000 })
+      .then(async (r) => {
         if (!active) return;
+        if (!r.ok || !isJsonResponse(r)) {
+          // Static deployment (e.g. Vercel without Express backend): rely on localStorage owner credentials
+          const localFlag = Boolean(
+            getLocalOwner() || (safeStorageGet(OWNER_INIT_STORAGE_KEY) && safeStorageGet(OWNER_PROFILE_STORAGE_KEY))
+          );
+          setHasOwner(localFlag);
+          return;
+        }
+        const d = (await r.json()) as { hasOwner?: boolean };
         const ownerExists = Boolean(d.hasOwner);
-        setHasOwner(ownerExists);
         if (ownerExists) {
-          localStorage.setItem(OWNER_INIT_STORAGE_KEY, '1');
+          setHasOwner(true);
+          safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
         } else {
-          localStorage.removeItem(OWNER_INIT_STORAGE_KEY);
-          localStorage.removeItem(OWNER_PROFILE_STORAGE_KEY);
+          // If user imported a local owner vault offline or on static build, honor local owner if present;
+          // otherwise show First-Time Owner Setup cleanly.
+          const localOwner = getLocalOwner();
+          if (localOwner) {
+            setHasOwner(true);
+            safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
+          } else {
+            setHasOwner(false);
+            safeStorageRemove(OWNER_INIT_STORAGE_KEY);
+            safeStorageRemove(OWNER_PROFILE_STORAGE_KEY);
+          }
         }
       })
       .catch(() => {
         if (!active) return;
         const localFlag = Boolean(
-          localStorage.getItem(OWNER_INIT_STORAGE_KEY) && localStorage.getItem(OWNER_PROFILE_STORAGE_KEY)
+          getLocalOwner() || (safeStorageGet(OWNER_INIT_STORAGE_KEY) && safeStorageGet(OWNER_PROFILE_STORAGE_KEY))
         );
         setHasOwner(localFlag);
       })
@@ -333,7 +359,7 @@ export const AuthGate: React.FC = () => {
     SoundFX.click();
     setTrustedDevice((prev) => {
       const next = !prev;
-      localStorage.setItem(TRUSTED_DEVICE_STORAGE_KEY, next ? '1' : '0');
+      safeStorageSet(TRUSTED_DEVICE_STORAGE_KEY, next ? '1' : '0');
       return next;
     });
   };
@@ -384,93 +410,156 @@ export const AuthGate: React.FC = () => {
 
     setLoading(true);
     try {
-      const salt = generateSaltHex(16);
-      const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(ownerPassword, salt);
-      const words = generate12WordRecoveryKey();
-      const pin = generate6DigitPin();
-      const recoveryKeyHash = await sha256Hex(words.trim().toLowerCase());
-      const pinHash = await sha256Hex(pin);
-      const secA1Hash = await sha256Hex(ownerSecA1.trim().toLowerCase());
-      const secA2Hash = await sha256Hex(ownerSecA2.trim().toLowerCase());
+      // 1. Run all SubtleCrypto PBKDF2 + SHA-256 + AES-GCM operations cleanly first
+      let salt = '';
+      let authVerifier = '';
+      let vaultKey: CryptoKey;
+      let words = '';
+      let pin = '';
+      let recoveryKeyHash = '';
+      let pinHash = '';
+      let secA1Hash = '';
+      let secA2Hash = '';
+      let initialVault: VaultData;
+      let encrypted: EncryptedBlob;
 
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fullName: ownerName.trim(),
-          username: ownerUsername.trim(),
-          email: ownerEmail.trim(),
-          salt,
-          authVerifier,
-          recoveryKeyHash,
-          pinHash,
-          secQ1: ownerSecQ1.trim(),
-          secA1Hash,
-          secQ2: ownerSecQ2.trim(),
-          secA2Hash,
-          noteToHarun: 'Initial Owner Vault Setup',
-        }),
-      });
-
-      const data = (await res.json()) as {
-        id?: string;
-        role?: 'owner' | 'member';
-        status?: 'approved' | 'pending';
-        token?: string | null;
-        fullName?: string;
-        username?: string;
-        email?: string;
-        storageQuotaMb?: number;
-        error?: string;
-      };
-
-      if (!res.ok || !data.id || !data.token) {
-        setErrorMsg(data.error || 'Could not initialize Owner Vault.');
+      try {
+        salt = generateSaltHex(16);
+        const derived = await deriveAuthAndVaultKeys(ownerPassword, salt);
+        authVerifier = derived.authVerifier;
+        vaultKey = derived.vaultKey;
+        words = generate12WordRecoveryKey();
+        pin = generate6DigitPin();
+        recoveryKeyHash = await sha256Hex(words.trim().toLowerCase());
+        pinHash = await sha256Hex(pin);
+        secA1Hash = await sha256Hex(ownerSecA1.trim().toLowerCase());
+        secA2Hash = await sha256Hex(ownerSecA2.trim().toLowerCase());
+        initialVault = createInitialVault(ownerName.trim());
+        encrypted = await encryptVaultJson(initialVault, vaultKey, initialVault.schemaVersion);
+      } catch (cryptoErr) {
+        const detail = cryptoErr instanceof Error ? cryptoErr.message : 'SubtleCrypto unavailable';
+        setErrorMsg(`Cryptographic initialization failed: ${detail}`);
         setLoading(false);
         return;
       }
 
-      const initialVault = createInitialVault(ownerName.trim());
-      const encrypted = await encryptVaultJson(initialVault, vaultKey, initialVault.schemaVersion);
-      localStorage.setItem(`vault_${data.id}`, JSON.stringify(encrypted));
-      localStorage.setItem(OWNER_INIT_STORAGE_KEY, '1');
-      localStorage.setItem(
+      // 2. Sync with backend API if running, or seamlessly initialize zero-knowledge local store on static domains (Vercel)
+      let userId = createLocalId();
+      let sessionToken = `local_${generateSaltHex(16)}`;
+      let finalFullName = ownerName.trim();
+      let finalUsername = ownerUsername.trim();
+      let finalEmail = ownerEmail.trim().toLowerCase();
+      let storageQuotaMb = 1024;
+
+      try {
+        const res = await fetchWithTimeout('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fullName: finalFullName,
+            username: finalUsername,
+            email: finalEmail,
+            salt,
+            authVerifier,
+            recoveryKeyHash,
+            pinHash,
+            secQ1: ownerSecQ1.trim(),
+            secA1Hash,
+            secQ2: ownerSecQ2.trim(),
+            secA2Hash,
+            noteToHarun: 'Initial Owner Vault Setup',
+          }),
+          timeoutMs: 8000,
+        });
+
+        if (isJsonResponse(res)) {
+          const data = (await res.json()) as {
+            id?: string;
+            role?: 'owner' | 'member';
+            status?: 'approved' | 'pending';
+            token?: string | null;
+            fullName?: string;
+            username?: string;
+            email?: string;
+            storageQuotaMb?: number;
+            error?: string;
+          };
+
+          if (!res.ok || !data.id || !data.token) {
+            setErrorMsg(data.error || 'Could not initialize Owner Vault.');
+            setLoading(false);
+            return;
+          }
+
+          userId = data.id;
+          sessionToken = data.token;
+          finalFullName = data.fullName || finalFullName;
+          finalUsername = data.username || finalUsername;
+          finalEmail = (data.email || finalEmail).toLowerCase();
+          storageQuotaMb = data.storageQuotaMb || 1024;
+
+          await fetchWithTimeout(`/api/vault/${encodeURIComponent(userId)}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${sessionToken}`,
+            },
+            body: JSON.stringify(encrypted),
+            timeoutMs: 8000,
+          }).catch(() => {});
+        }
+      } catch {
+        // Static deployment / offline fallback: continue using zero-knowledge localStorage store
+      }
+
+      const localRecord: LocalUserCredentialRecord = {
+        id: userId,
+        fullName: finalFullName,
+        username: finalUsername,
+        email: finalEmail,
+        role: 'owner',
+        status: 'approved',
+        salt,
+        authVerifier,
+        recoveryKeyHash,
+        pinHash,
+        secQ1: ownerSecQ1.trim(),
+        secA1Hash,
+        secQ2: ownerSecQ2.trim(),
+        secA2Hash,
+        storageQuotaMb,
+        createdAt: new Date().toISOString(),
+      };
+      upsertLocalUser(localRecord);
+      safeStorageSet(`vault_${userId}`, JSON.stringify(encrypted));
+      safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
+      safeStorageSet(
         OWNER_PROFILE_STORAGE_KEY,
         JSON.stringify({
-          id: data.id,
-          fullName: data.fullName || ownerName.trim(),
-          username: data.username || ownerUsername.trim(),
-          email: data.email || ownerEmail.trim().toLowerCase(),
-          initializedAt: new Date().toISOString(),
+          id: userId,
+          fullName: finalFullName,
+          username: finalUsername,
+          email: finalEmail,
+          initializedAt: localRecord.createdAt,
         })
       );
 
-      // Push initial encrypted vault to server immediately
-      await fetch(`/api/vault/${encodeURIComponent(data.id)}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${data.token}`,
-        },
-        body: JSON.stringify(encrypted),
-      }).catch(() => {});
-
       const ownerUser: UserProfile = {
-        id: data.id,
-        fullName: data.fullName || ownerName.trim(),
-        username: data.username || ownerUsername.trim(),
-        email: data.email || ownerEmail.trim().toLowerCase(),
+        id: userId,
+        fullName: finalFullName,
+        username: finalUsername,
+        email: finalEmail,
         role: 'owner',
         status: 'approved',
-        storageQuotaMb: data.storageQuotaMb || 1024,
-        createdAt: new Date().toISOString(),
+        storageQuotaMb,
+        createdAt: localRecord.createdAt,
       };
 
       SoundFX.chime();
       setSavedRecoveryConfirmed(false);
       setPendingOwnerSession({
         user: ownerUser,
-        token: data.token,
+        token: sessionToken,
         vaultKey,
         initialVault,
         words,
@@ -479,8 +568,6 @@ export const AuthGate: React.FC = () => {
         secQ2: ownerSecQ2.trim(),
       });
       setOwnerStep(3);
-    } catch {
-      setErrorMsg('Cryptographic initialization failed. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -502,6 +589,63 @@ export const AuthGate: React.FC = () => {
     );
   };
 
+  // ==================== DIRECT .LIFEOS / .JSON IMPORT -> LOGIN GATE ====================
+
+  const handleDirectLifeOsImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    SoundFX.click();
+    setErrorMsg('');
+    setInfoMsg('');
+    setLoading(true);
+
+    try {
+      const rawText = await file.text();
+      const imported = importBackupPackageToLocalStorage(rawText);
+
+      // Sync to backend API in the background if Express server is present and credentials exist
+      if (imported.hasFullCredentials) {
+        await fetchWithTimeout('/api/auth/restore-owner', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: imported.user.id,
+            fullName: imported.user.fullName,
+            username: imported.user.username,
+            email: imported.user.email,
+            salt: imported.user.salt,
+            authVerifier: imported.user.authVerifier,
+            recoveryKeyHash: imported.user.recoveryKeyHash,
+            pinHash: imported.user.pinHash,
+            secQ1: imported.user.secQ1,
+            secA1Hash: imported.user.secA1Hash,
+            secQ2: imported.user.secQ2,
+            secA2Hash: imported.user.secA2Hash,
+            encryptedVault: imported.encryptedVault,
+          }),
+          timeoutMs: 6000,
+        }).catch(() => {});
+      }
+
+      SoundFX.chime();
+      setHasOwner(true);
+      setTab('login');
+      setLoginMode(imported.user.email ? 'email' : 'username');
+      setIdentifier(imported.user.email || imported.user.username);
+      setPassword('');
+      setRestoreModalOpen(false);
+      setInfoMsg(
+        `Imported vault for ${imported.user.fullName} (@${imported.user.username}). Sign in with your existing Master Password.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Invalid .lifeos / .json vault file.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   // ==================== RETURNING USER LOGIN ====================
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -512,39 +656,186 @@ export const AuthGate: React.FC = () => {
     setInfoMsg('');
     setLoading(true);
     try {
-      const initRes = await fetch('/api/auth/login-init', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier }),
-      });
-      const initData = (await initRes.json()) as { id?: string; salt?: string; error?: string };
-      if (!initRes.ok || !initData.id || !initData.salt) {
-        setErrorMsg(initData.error || 'Account not found.');
-        setLoading(false);
-        return;
+      let usedBackend = false;
+
+      try {
+        const initRes = await fetchWithTimeout('/api/auth/login-init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier }),
+          timeoutMs: 7000,
+        });
+
+        if (isJsonResponse(initRes)) {
+          const initData = (await initRes.json()) as {
+            id?: string;
+            salt?: string;
+            secQ1?: string;
+            secQ2?: string;
+            error?: string;
+          };
+
+          if (initRes.ok && initData.id && initData.salt) {
+            usedBackend = true;
+            const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(password, initData.salt);
+            const verifyRes = await fetchWithTimeout('/api/auth/login-verify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: initData.id, authVerifier }),
+              timeoutMs: 7000,
+            });
+
+            if (isJsonResponse(verifyRes)) {
+              const verifyData = (await verifyRes.json()) as {
+                token?: string;
+                user?: UserProfile;
+                error?: string;
+              };
+              if (!verifyRes.ok || !verifyData.token || !verifyData.user) {
+                setErrorMsg(verifyData.error || 'Unable to unlock vault.');
+                setLoading(false);
+                return;
+              }
+
+              // Keep local zero-knowledge record synced for cross-domain / offline fallback
+              const existingLocal = findLocalUser(verifyData.user.email) || findLocalUser(verifyData.user.username);
+              upsertLocalUser({
+                id: verifyData.user.id,
+                fullName: verifyData.user.fullName,
+                username: verifyData.user.username,
+                email: verifyData.user.email,
+                role: verifyData.user.role,
+                status: verifyData.user.status,
+                salt: initData.salt,
+                authVerifier,
+                recoveryKeyHash: existingLocal?.recoveryKeyHash || '',
+                pinHash: existingLocal?.pinHash || '',
+                secQ1: initData.secQ1 || existingLocal?.secQ1 || '',
+                secA1Hash: existingLocal?.secA1Hash || '',
+                secQ2: initData.secQ2 || existingLocal?.secQ2 || '',
+                secA2Hash: existingLocal?.secA2Hash || '',
+                storageQuotaMb: verifyData.user.storageQuotaMb,
+                createdAt: verifyData.user.createdAt,
+              });
+
+              SoundFX.chime();
+              await unlockSession(verifyData.user, verifyData.token, vaultKey);
+              return;
+            }
+          } else if (initRes.status !== 404) {
+            setErrorMsg(initData.error || 'Account not found.');
+            setLoading(false);
+            return;
+          }
+        }
+      } catch {
+        // Backend unreachable or static deployment: verify against local zero-knowledge store
       }
 
-      const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(password, initData.salt);
-      const verifyRes = await fetch('/api/auth/login-verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: initData.id, authVerifier }),
-      });
-      const verifyData = (await verifyRes.json()) as { token?: string; user?: UserProfile; error?: string };
-      if (!verifyRes.ok || !verifyData.token || !verifyData.user) {
-        setErrorMsg(verifyData.error || 'Unable to unlock vault.');
-        setLoading(false);
-        return;
-      }
+      if (!usedBackend) {
+        const localUser = findLocalUser(identifier);
+        if (!localUser) {
+          setErrorMsg('Account not found.');
+          setLoading(false);
+          return;
+        }
+        if (localUser.status === 'pending') {
+          setErrorMsg('Account Pending Approval — Waiting for Harun (Admin) to approve your access request.');
+          setLoading(false);
+          return;
+        }
+        if (localUser.status === 'rejected' || localUser.status === 'suspended') {
+          setErrorMsg(
+            localUser.status === 'rejected' ? 'Access Denied by Administrator.' : 'Account Suspended by Administrator.'
+          );
+          setLoading(false);
+          return;
+        }
 
-      if (!trustedDevice) {
-        localStorage.removeItem(`vault_${verifyData.user.id}`);
-      }
+        let activeSalt = localUser.salt;
+        let vaultKey: CryptoKey;
+        let preloaded: VaultData | undefined;
+        let sessionToken = `local_${generateSaltHex(16)}`;
+        let profile: UserProfile = {
+          id: localUser.id,
+          fullName: localUser.fullName,
+          username: localUser.username,
+          email: localUser.email,
+          role: localUser.role,
+          status: localUser.status,
+          storageQuotaMb: localUser.storageQuotaMb,
+          createdAt: localUser.createdAt,
+        };
 
-      SoundFX.chime();
-      await unlockSession(verifyData.user, verifyData.token, vaultKey);
-    } catch {
-      setErrorMsg('Connection error while verifying credentials.');
+        if (localUser.needsFirstLocalBind || !activeSalt || !localUser.authVerifier) {
+          // Legacy .lifeos backup without embedded salt/authVerifier: bind password cleanly on first login
+          activeSalt = generateSaltHex(16);
+          const derived = await deriveAuthAndVaultKeys(password, activeSalt);
+          vaultKey = derived.vaultKey;
+          const updatedRecord: LocalUserCredentialRecord = {
+            ...localUser,
+            salt: activeSalt,
+            authVerifier: derived.authVerifier,
+            needsFirstLocalBind: false,
+          };
+          upsertLocalUser(updatedRecord);
+
+          const rawVault = safeStorageGet(`vault_${localUser.id}`);
+          if (rawVault) {
+            try {
+              const parsedBlob = JSON.parse(rawVault) as EncryptedBlob;
+              const dec = await decryptVaultJson<Partial<VaultData>>(parsedBlob, vaultKey);
+              preloaded = migrateVaultSchema(dec);
+            } catch {
+              preloaded = createInitialVault(localUser.fullName);
+            }
+          } else {
+            preloaded = createInitialVault(localUser.fullName);
+          }
+
+          try {
+            const restoreRes = await fetchWithTimeout('/api/auth/restore-owner', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                id: localUser.id,
+                fullName: localUser.fullName,
+                username: localUser.username,
+                email: localUser.email,
+                salt: activeSalt,
+                authVerifier: derived.authVerifier,
+                recoveryKeyHash: localUser.recoveryKeyHash,
+                pinHash: localUser.pinHash,
+                secQ1: localUser.secQ1,
+                secA1Hash: localUser.secA1Hash,
+                secQ2: localUser.secQ2,
+                secA2Hash: localUser.secA2Hash,
+              }),
+              timeoutMs: 6000,
+            });
+            if (restoreRes.ok && isJsonResponse(restoreRes)) {
+              const rData = (await restoreRes.json()) as { token?: string; user?: UserProfile };
+              if (rData.token) sessionToken = rData.token;
+              if (rData.user) profile = rData.user;
+            }
+          } catch {
+            // static host fallback
+          }
+        } else {
+          const derived = await deriveAuthAndVaultKeys(password, activeSalt);
+          if (derived.authVerifier !== localUser.authVerifier) {
+            setErrorMsg('Incorrect master password.');
+            setLoading(false);
+            return;
+          }
+          vaultKey = derived.vaultKey;
+        }
+
+        SoundFX.chime();
+        await unlockSession(profile, sessionToken, vaultKey, preloaded);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Connection error while verifying credentials.');
     } finally {
       setLoading(false);
     }
@@ -582,40 +873,78 @@ export const AuthGate: React.FC = () => {
       const secA1Hash = await sha256Hex(regSecA1.trim().toLowerCase());
       const secA2Hash = await sha256Hex(regSecA2.trim().toLowerCase());
 
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fullName: regName.trim(),
-          username: regUsername.trim(),
-          email: regEmail.trim(),
-          salt,
-          authVerifier,
-          recoveryKeyHash,
-          pinHash,
-          secQ1: regSecQ1.trim(),
-          secA1Hash,
-          secQ2: regSecQ2.trim(),
-          secA2Hash,
-          noteToHarun: regNote.trim(),
-        }),
-      });
-      const data = (await res.json()) as {
-        id?: string;
-        role?: 'owner' | 'member';
-        status?: 'approved' | 'pending';
-        error?: string;
-      };
+      let userId = createLocalId();
+      let backendDone = false;
 
-      if (!res.ok || !data.id) {
-        setErrorMsg(data.error || 'Registration request failed.');
+      try {
+        const res = await fetchWithTimeout('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fullName: regName.trim(),
+            username: regUsername.trim(),
+            email: regEmail.trim(),
+            salt,
+            authVerifier,
+            recoveryKeyHash,
+            pinHash,
+            secQ1: regSecQ1.trim(),
+            secA1Hash,
+            secQ2: regSecQ2.trim(),
+            secA2Hash,
+            noteToHarun: regNote.trim(),
+          }),
+          timeoutMs: 8000,
+        });
+
+        if (isJsonResponse(res)) {
+          backendDone = true;
+          const data = (await res.json()) as {
+            id?: string;
+            role?: 'owner' | 'member';
+            status?: 'approved' | 'pending';
+            error?: string;
+          };
+
+          if (!res.ok || !data.id) {
+            setErrorMsg(data.error || 'Registration request failed.');
+            setLoading(false);
+            return;
+          }
+          userId = data.id;
+        }
+      } catch {
+        // static host fallback
+      }
+
+      if (!backendDone && findLocalUser(regEmail) && findLocalUser(regUsername)) {
+        setErrorMsg('An account with this username or email already exists.');
         setLoading(false);
         return;
       }
 
+      upsertLocalUser({
+        id: userId,
+        fullName: regName.trim(),
+        username: regUsername.trim(),
+        email: regEmail.trim().toLowerCase(),
+        role: 'member',
+        status: 'pending',
+        salt,
+        authVerifier,
+        recoveryKeyHash,
+        pinHash,
+        secQ1: regSecQ1.trim(),
+        secA1Hash,
+        secQ2: regSecQ2.trim(),
+        secA2Hash,
+        storageQuotaMb: 250,
+        createdAt: new Date().toISOString(),
+      });
+
       const initial = createInitialVault(regName.trim());
       const enc = await encryptVaultJson(initial, vaultKey, initial.schemaVersion);
-      localStorage.setItem(`vault_${data.id}`, JSON.stringify(enc));
+      safeStorageSet(`vault_${userId}`, JSON.stringify(enc));
 
       SoundFX.chime();
       setIssuedMemberRecovery({
@@ -642,15 +971,30 @@ export const AuthGate: React.FC = () => {
     setErrorMsg('');
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/check-status', {
+      const res = await fetchWithTimeout('/api/auth/check-status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: statusQuery }),
+        timeoutMs: 7000,
       });
-      const data = await res.json();
-      setStatusResult(data);
+      if (isJsonResponse(res)) {
+        const data = await res.json();
+        setStatusResult(data);
+        return;
+      }
+      const localUser = findLocalUser(statusQuery);
+      setStatusResult(
+        localUser
+          ? { found: true, status: localUser.status, username: localUser.username, createdAt: localUser.createdAt }
+          : { found: false }
+      );
     } catch {
-      setErrorMsg('Unable to check approval status right now.');
+      const localUser = findLocalUser(statusQuery);
+      if (localUser) {
+        setStatusResult({ found: true, status: localUser.status, username: localUser.username, createdAt: localUser.createdAt });
+      } else {
+        setErrorMsg('Unable to check approval status right now.');
+      }
     } finally {
       setLoading(false);
     }
@@ -683,24 +1027,51 @@ export const AuthGate: React.FC = () => {
     }
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/login-init', {
+      const res = await fetchWithTimeout('/api/auth/login-init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: recIdentifier.trim() }),
+        timeoutMs: 7000,
       });
-      const data = (await res.json()) as { secQ1?: string; secQ2?: string; error?: string };
-      if (!res.ok) {
-        setRecError(data.error || 'No account found matching that email or username.');
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as { secQ1?: string; secQ2?: string; error?: string };
+        if (res.ok) {
+          setRecLoadedQuestions({
+            q1: data.secQ1 || 'Security Question 1',
+            q2: data.secQ2 || 'Security Question 2',
+          });
+          setRecStep(2);
+          return;
+        }
+        if (res.status !== 404) {
+          setRecError(data.error || 'No account found matching that email or username.');
+          setLoading(false);
+          return;
+        }
+      }
+
+      const localUser = findLocalUser(recIdentifier);
+      if (!localUser) {
+        setRecError('No account found matching that email or username.');
         setLoading(false);
         return;
       }
       setRecLoadedQuestions({
-        q1: data.secQ1 || 'Security Question 1',
-        q2: data.secQ2 || 'Security Question 2',
+        q1: localUser.secQ1 || 'Security Question 1',
+        q2: localUser.secQ2 || 'Security Question 2',
       });
       setRecStep(2);
     } catch {
-      setRecError('Unable to locate account right now.');
+      const localUser = findLocalUser(recIdentifier);
+      if (localUser) {
+        setRecLoadedQuestions({
+          q1: localUser.secQ1 || 'Security Question 1',
+          q2: localUser.secQ2 || 'Security Question 2',
+        });
+        setRecStep(2);
+      } else {
+        setRecError('Unable to locate account right now.');
+      }
     } finally {
       setLoading(false);
     }
@@ -729,25 +1100,66 @@ export const AuthGate: React.FC = () => {
       const secA1Hash = recMethod === 'pin' ? await sha256Hex(recA1.trim().toLowerCase()) : undefined;
       const secA2Hash = recMethod === 'pin' ? await sha256Hex(recA2.trim().toLowerCase()) : undefined;
 
-      const res = await fetch('/api/auth/recover', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          identifier: recIdentifier.trim(),
-          method: recMethod,
-          recoveryKeyHash,
-          pinHash,
-          secA1Hash,
-          secA2Hash,
-          newSalt,
-          newAuthVerifier,
-        }),
-      });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok) {
-        setRecError(data.error || 'Recovery credentials did not match.');
-        setLoading(false);
-        return;
+      let recoveredViaBackend = false;
+      try {
+        const res = await fetchWithTimeout('/api/auth/recover', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            identifier: recIdentifier.trim(),
+            method: recMethod,
+            recoveryKeyHash,
+            pinHash,
+            secA1Hash,
+            secA2Hash,
+            newSalt,
+            newAuthVerifier,
+          }),
+          timeoutMs: 7000,
+        });
+
+        if (isJsonResponse(res)) {
+          const data = (await res.json()) as { ok?: boolean; error?: string };
+          if (!res.ok) {
+            setRecError(data.error || 'Recovery credentials did not match.');
+            setLoading(false);
+            return;
+          }
+          recoveredViaBackend = true;
+        }
+      } catch {
+        // static host fallback
+      }
+
+      const localUser = findLocalUser(recIdentifier);
+      if (!recoveredViaBackend) {
+        if (!localUser) {
+          setRecError('Account not found.');
+          setLoading(false);
+          return;
+        }
+        const okKey = recMethod === 'key' && recoveryKeyHash && localUser.recoveryKeyHash === recoveryKeyHash;
+        const okPin =
+          recMethod === 'pin' &&
+          pinHash &&
+          secA1Hash &&
+          secA2Hash &&
+          localUser.pinHash === pinHash &&
+          localUser.secA1Hash === secA1Hash &&
+          localUser.secA2Hash === secA2Hash;
+        if (!okKey && !okPin) {
+          setRecError('Recovery credentials did not match.');
+          setLoading(false);
+          return;
+        }
+      }
+
+      if (localUser) {
+        upsertLocalUser({
+          ...localUser,
+          salt: newSalt,
+          authVerifier: newAuthVerifier,
+        });
       }
 
       SoundFX.chime();
@@ -789,60 +1201,84 @@ export const AuthGate: React.FC = () => {
     setLoading(true);
     try {
       const text = await restoreFile.text();
-      const pkg = JSON.parse(text) as {
-        ownerProfile?: { fullName?: string; username?: string; email?: string };
-        encryptedVault?: EncryptedBlob;
-      };
-      if (!pkg.encryptedVault || !pkg.ownerProfile) {
-        setRestoreError('Unrecognized .lifeos backup format.');
+      const imported = importBackupPackageToLocalStorage(text);
+
+      const activeSalt = imported.user.salt || generateSaltHex(16);
+      const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(restorePassword, activeSalt);
+
+      if (imported.hasFullCredentials && authVerifier !== imported.user.authVerifier) {
+        setRestoreError('Incorrect Master Password for this .lifeos backup.');
         setLoading(false);
         return;
       }
 
-      const salt = generateSaltHex(16);
-      const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(restorePassword, salt);
-      let restoredVault: VaultData = createInitialVault(pkg.ownerProfile.fullName || 'Harun');
+      let restoredVault: VaultData = createInitialVault(imported.user.fullName);
       try {
-        const raw = await decryptVaultJson<Partial<VaultData>>(pkg.encryptedVault, vaultKey);
+        const raw = await decryptVaultJson<Partial<VaultData>>(imported.encryptedVault, vaultKey);
         restoredVault = migrateVaultSchema(raw);
       } catch {
-        // Vault blob re-anchored under fresh deployment key if older salt differed
+        // Re-anchor cleanly if legacy backup lacked salt
       }
 
-      const res = await fetch('/api/auth/restore-owner', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fullName: pkg.ownerProfile.fullName || 'Harun',
-          username: pkg.ownerProfile.username || 'harun',
-          email: pkg.ownerProfile.email || 'harun@lifeos.local',
-          salt,
-          authVerifier,
-          encryptedVault: pkg.encryptedVault,
-        }),
-      });
-      const data = (await res.json()) as { token?: string; user?: UserProfile; error?: string };
-      if (!res.ok || !data.token || !data.user) {
-        setRestoreError(data.error || 'Unable to restore owner vault.');
-        setLoading(false);
-        return;
+      const finalUserRecord: LocalUserCredentialRecord = {
+        ...imported.user,
+        salt: activeSalt,
+        authVerifier,
+        needsFirstLocalBind: false,
+      };
+      upsertLocalUser(finalUserRecord);
+
+      let finalToken = `local_${generateSaltHex(16)}`;
+      let finalUser: UserProfile = {
+        id: finalUserRecord.id,
+        fullName: finalUserRecord.fullName,
+        username: finalUserRecord.username,
+        email: finalUserRecord.email,
+        role: 'owner',
+        status: 'approved',
+        storageQuotaMb: 1024,
+        createdAt: finalUserRecord.createdAt,
+      };
+
+      try {
+        const res = await fetchWithTimeout('/api/auth/restore-owner', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: finalUserRecord.id,
+            fullName: finalUserRecord.fullName,
+            username: finalUserRecord.username,
+            email: finalUserRecord.email,
+            salt: activeSalt,
+            authVerifier,
+            recoveryKeyHash: finalUserRecord.recoveryKeyHash,
+            pinHash: finalUserRecord.pinHash,
+            secQ1: finalUserRecord.secQ1,
+            secA1Hash: finalUserRecord.secA1Hash,
+            secQ2: finalUserRecord.secQ2,
+            secA2Hash: finalUserRecord.secA2Hash,
+            encryptedVault: imported.encryptedVault,
+          }),
+          timeoutMs: 7000,
+        });
+        if (isJsonResponse(res)) {
+          const data = (await res.json()) as { token?: string; user?: UserProfile; error?: string };
+          if (!res.ok || !data.token || !data.user) {
+            setRestoreError(data.error || 'Unable to restore owner vault.');
+            setLoading(false);
+            return;
+          }
+          finalToken = data.token;
+          finalUser = data.user;
+        }
+      } catch {
+        // static deployment fallback
       }
 
-      localStorage.setItem(OWNER_INIT_STORAGE_KEY, '1');
-      localStorage.setItem(
-        OWNER_PROFILE_STORAGE_KEY,
-        JSON.stringify({
-          id: data.user.id,
-          fullName: data.user.fullName,
-          username: data.user.username,
-          email: data.user.email,
-          initializedAt: new Date().toISOString(),
-        })
-      );
       setHasOwner(true);
       setRestoreModalOpen(false);
       SoundFX.chime();
-      await unlockSession(data.user, data.token, vaultKey, restoredVault);
+      await unlockSession(finalUser, finalToken, vaultKey, restoredVault);
     } catch {
       setRestoreError('Invalid or corrupted .lifeos backup file.');
     } finally {
@@ -929,6 +1365,30 @@ export const AuthGate: React.FC = () => {
                 ))}
               </div>
             </div>
+
+            {ownerStep !== 3 && (
+              <div className="mb-5">
+                <input
+                  ref={quickImportInputRef}
+                  type="file"
+                  accept=".lifeos,.json"
+                  className="hidden"
+                  onChange={handleDirectLifeOsImport}
+                />
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => {
+                    SoundFX.click();
+                    quickImportInputRef.current?.click();
+                  }}
+                  className="auth-btn w-full min-h-[46px] rounded-xl bg-[#F5B041]/12 hover:bg-[#F5B041]/20 border border-[#F5B041]/55 text-[#F5B041] font-semibold px-4 text-sm transition disabled:opacity-50"
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  Already Initialized? Import .lifeos Vault File
+                </button>
+              </div>
+            )}
 
             {ownerStep === 1 && (
               <form onSubmit={handleOwnerStep1Next}>
@@ -1289,16 +1749,16 @@ export const AuthGate: React.FC = () => {
               </div>
             )}
 
-            {/* Discreet Restore .lifeos Backup Link */}
+            {/* Secondary Direct Password-Unlock Restore Modal Option */}
             {ownerStep !== 3 && (
               <div className="mt-5 pt-4 border-t border-white/10 flex justify-center">
                 <button
                   type="button"
                   onClick={openRestoreModal}
-                  className="auth-btn text-sm text-[#F5B041] hover:text-[#FCD34D] bg-transparent border-none px-3"
+                  className="auth-btn text-xs text-slate-300 hover:text-[#F5B041] bg-transparent border-none px-3"
                 >
-                  <Upload className="w-4 h-4 shrink-0" />
-                  Already Have a Backup? Restore .lifeos Vault
+                  <FileKey2 className="w-4 h-4 shrink-0" />
+                  Restore &amp; Unlock Immediately with Master Password
                 </button>
               </div>
             )}
@@ -1455,13 +1915,33 @@ export const AuthGate: React.FC = () => {
                     </span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={openRecoveryModal}
-                    className="auth-btn text-[#00F0FF] hover:text-cyan-200 bg-transparent border-none px-4"
-                  >
-                    Forgot Password?
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={openRecoveryModal}
+                      className="auth-btn text-[#00F0FF] hover:text-cyan-200 bg-transparent border-none px-3"
+                    >
+                      Forgot Password?
+                    </button>
+                    <input
+                      ref={quickImportInputRef}
+                      type="file"
+                      accept=".lifeos,.json"
+                      className="hidden"
+                      onChange={handleDirectLifeOsImport}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        SoundFX.click();
+                        quickImportInputRef.current?.click();
+                      }}
+                      className="auth-btn text-xs text-[#F5B041] hover:text-[#FCD34D] bg-transparent border-none px-3"
+                    >
+                      <Upload className="w-3.5 h-3.5 shrink-0" />
+                      Import .lifeos Vault
+                    </button>
+                  </div>
                 </div>
               </form>
             )}

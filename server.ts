@@ -409,8 +409,57 @@ app.post('/api/auth/recover', (req: Request, res: Response) => {
   res.json({ ok: true, userId: user.id });
 });
 
+app.get('/api/auth/export-credentials', (req: Request, res: Response) => {
+  const session = verifyToken(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const reg = readRegistry();
+  const user = reg.users.find((u) => u.id === session.userId);
+  if (!user) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  res.json({
+    credentials: {
+      id: user.id,
+      fullName: user.fullName,
+      username: user.username,
+      email: user.email,
+      role: user.role,
+      status: user.status,
+      salt: user.salt,
+      authVerifier: user.authVerifier,
+      recoveryKeyHash: user.recoveryKeyHash,
+      pinHash: user.pinHash,
+      secQ1: user.secQ1,
+      secA1Hash: user.secA1Hash,
+      secQ2: user.secQ2,
+      secA2Hash: user.secA2Hash,
+      storageQuotaMb: user.storageQuotaMb,
+      createdAt: user.createdAt,
+    },
+  });
+});
+
 app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
-  const { fullName, username, email, salt, authVerifier, recoveryKeyHash, pinHash, encryptedVault } = req.body as {
+  const {
+    id,
+    fullName,
+    username,
+    email,
+    salt,
+    authVerifier,
+    recoveryKeyHash,
+    pinHash,
+    secQ1,
+    secA1Hash,
+    secQ2,
+    secA2Hash,
+    encryptedVault,
+  } = req.body as {
+    id?: string;
     fullName: string;
     username: string;
     email: string;
@@ -418,6 +467,10 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
     authVerifier: string;
     recoveryKeyHash?: string;
     pinHash?: string;
+    secQ1?: string;
+    secA1Hash?: string;
+    secQ2?: string;
+    secA2Hash?: string;
     encryptedVault?: unknown;
   };
 
@@ -434,7 +487,7 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
   }
 
   const owner: UserRecord = {
-    id: crypto.randomUUID(),
+    id: id && id.trim() ? id.trim() : crypto.randomUUID(),
     fullName: fullName || 'Harun',
     username: username.trim(),
     email: email.trim().toLowerCase(),
@@ -444,10 +497,10 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
     authVerifier,
     recoveryKeyHash: recoveryKeyHash || '',
     pinHash: pinHash || '',
-    secQ1: 'Restored Owner Vault',
-    secA1Hash: '',
-    secQ2: 'Restored Owner Vault',
-    secA2Hash: '',
+    secQ1: secQ1 || 'Restored Owner Vault',
+    secA1Hash: secA1Hash || '',
+    secQ2: secQ2 || 'Restored Owner Vault',
+    secA2Hash: secA2Hash || '',
     noteToHarun: 'Restored from backup',
     storageQuotaMb: 1024,
     failedAttempts: 0,

@@ -2,6 +2,14 @@
 
 const PBKDF2_ITERATIONS = 250000;
 
+function ensureSubtleCrypto(): SubtleCrypto {
+  const gCrypto = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (!gCrypto || !gCrypto.subtle) {
+    throw new Error('Web Crypto API (HTTPS / Secure Context) is unavailable in this browser.');
+  }
+  return gCrypto.subtle;
+}
+
 export function generateSaltHex(bytes = 16): string {
   const arr = new Uint8Array(bytes);
   crypto.getRandomValues(arr);
@@ -9,25 +17,32 @@ export function generateSaltHex(bytes = 16): string {
 }
 
 function hexToBytes(hex: string): Uint8Array {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < hex.length; i += 2) {
-    bytes[i / 2] = parseInt(hex.slice(i, i + 2), 16);
+  const clean = hex.trim().replace(/[^0-9a-fA-F]/g, '');
+  const len = Math.floor(clean.length / 2);
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len * 2; i += 2) {
+    bytes[i / 2] = parseInt(clean.slice(i, i + 2), 16) || 0;
   }
   return bytes;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
+export function bytesToBase64(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  const chunkSize = 0x2000; // 8KB per chunk — completely avoids call-stack limits on mobile Safari/Chrome
   for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
+    const end = Math.min(bytes.length, i + chunkSize);
+    let chunkStr = '';
+    for (let j = i; j < end; j++) {
+      chunkStr += String.fromCharCode(bytes[j]);
+    }
+    parts.push(chunkStr);
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
+export function base64ToBytes(b64: string): Uint8Array {
+  const normalized = b64.trim().replace(/-/g, '+').replace(/_/g, '/');
+  const binary = atob(normalized);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
@@ -36,8 +51,9 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 export async function sha256Hex(input: string): Promise<string> {
+  const subtle = ensureSubtleCrypto();
   const enc = new TextEncoder().encode(input);
-  const hash = await crypto.subtle.digest('SHA-256', enc);
+  const hash = await subtle.digest('SHA-256', enc);
   return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -45,21 +61,23 @@ export async function deriveAuthAndVaultKeys(
   password: string,
   saltHex: string
 ): Promise<{ authVerifier: string; vaultKey: CryptoKey }> {
-  const keyMaterial = await crypto.subtle.importKey(
+  const subtle = ensureSubtleCrypto();
+  const passwordBytes = new TextEncoder().encode(password);
+  const keyMaterial = await subtle.importKey(
     'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
+    passwordBytes,
+    { name: 'PBKDF2' },
     false,
-    ['deriveBits', 'deriveKey']
+    ['deriveBits']
   );
 
-  const saltBytes = hexToBytes(saltHex);
+  const saltBytes = new Uint8Array(hexToBytes(saltHex));
 
   // Derive 512 bits: first 256 bits -> server auth verifier hash, second 256 bits -> AES-GCM key
-  const bits = await crypto.subtle.deriveBits(
+  const bits = await subtle.deriveBits(
     {
       name: 'PBKDF2',
-      salt: saltBytes.buffer as ArrayBuffer,
+      salt: saltBytes,
       iterations: PBKDF2_ITERATIONS,
       hash: 'SHA-256',
     },
@@ -72,7 +90,7 @@ export async function deriveAuthAndVaultKeys(
   const aesBytes = fullBytes.slice(32, 64);
 
   const authVerifier = await sha256Hex(bytesToBase64(authBytes));
-  const vaultKey = await crypto.subtle.importKey(
+  const vaultKey = await subtle.importKey(
     'raw',
     aesBytes,
     { name: 'AES-GCM', length: 256 },
@@ -91,10 +109,11 @@ export interface EncryptedBlob {
 }
 
 export async function encryptVaultJson(data: unknown, vaultKey: CryptoKey, schemaVersion = 1): Promise<EncryptedBlob> {
+  const subtle = ensureSubtleCrypto();
   const iv = new Uint8Array(12); // fresh 96-bit IV on every save
   crypto.getRandomValues(iv);
   const encoded = new TextEncoder().encode(JSON.stringify(data));
-  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, vaultKey, encoded);
+  const encrypted = await subtle.encrypt({ name: 'AES-GCM', iv }, vaultKey, encoded);
   return {
     iv: bytesToBase64(iv),
     ciphertext: bytesToBase64(new Uint8Array(encrypted)),
@@ -104,12 +123,13 @@ export async function encryptVaultJson(data: unknown, vaultKey: CryptoKey, schem
 }
 
 export async function decryptVaultJson<T>(blob: EncryptedBlob, vaultKey: CryptoKey): Promise<T> {
-  const iv = base64ToBytes(blob.iv);
-  const ct = base64ToBytes(blob.ciphertext);
-  const decrypted = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer },
+  const subtle = ensureSubtleCrypto();
+  const iv = new Uint8Array(base64ToBytes(blob.iv));
+  const ct = new Uint8Array(base64ToBytes(blob.ciphertext));
+  const decrypted = await subtle.decrypt(
+    { name: 'AES-GCM', iv },
     vaultKey,
-    ct.buffer as ArrayBuffer
+    ct
   );
   return JSON.parse(new TextDecoder().decode(decrypted)) as T;
 }

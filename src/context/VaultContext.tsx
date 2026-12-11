@@ -5,6 +5,7 @@ import { createInitialVault, migrateVaultSchema } from '../data/seedData';
 import { SoundFX } from '../utils/soundfx';
 import { getShashemenePrayerTimes } from '../utils/ethiopianDate';
 import { fetchWithTimeout, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
+import { getLocalUsers, isJsonResponse, upsertLocalUser } from '../utils/localAuth';
 
 export interface ExecutiveMetrics {
   semesterEarned: number;
@@ -73,12 +74,12 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const refreshPendingCount = useCallback(async () => {
     try {
       const res = await fetchWithTimeout('/api/auth/bootstrap', { timeoutMs: 8000 });
-      if (res.ok) {
+      if (res.ok && isJsonResponse(res)) {
         const data = (await res.json()) as { pendingCount?: number };
         setPendingApprovalCount(data.pendingCount || 0);
       }
     } catch {
-      // ignore offline
+      // ignore offline or static host
     }
   }, []);
 
@@ -97,19 +98,27 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setSaveStatus('saving');
       try {
         const blob = await encryptVaultJson(dataToSave, key, dataToSave.schemaVersion);
-        // Mirror encrypted ciphertext locally for offline availability
+        // Mirror encrypted ciphertext locally for offline & static-domain availability
         safeStorageSet(`vault_${currentUser.id}`, JSON.stringify(blob));
 
-        const res = await fetchWithTimeout(`/api/vault/${encodeURIComponent(currentUser.id)}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${currentToken}`,
-          },
-          body: JSON.stringify(blob),
-          timeoutMs: 9000,
-        });
-        if (!res.ok) throw new Error('Server save failed');
+        if (!currentToken.startsWith('local_')) {
+          try {
+            const res = await fetchWithTimeout(`/api/vault/${encodeURIComponent(currentUser.id)}`, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${currentToken}`,
+              },
+              body: JSON.stringify(blob),
+              timeoutMs: 9000,
+            });
+            if (isJsonResponse(res) && !res.ok) {
+              throw new Error('Server save failed');
+            }
+          } catch {
+            // Encrypted vault is already safely stored in localStorage
+          }
+        }
         setSaveStatus('saved');
       } catch {
         setSaveStatus('error');
@@ -129,21 +138,23 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       let loaded: VaultData | null = preloadedVault || null;
 
       if (!loaded) {
-        // Try server encrypted vault first, fallback to localStorage
+        // Try server encrypted vault first (when backend session), fallback to localStorage
         let encryptedBlob: EncryptedBlob | null = null;
-        try {
-          const res = await fetchWithTimeout(`/api/vault/${encodeURIComponent(loggedInUser.id)}`, {
-            headers: { Authorization: `Bearer ${sessionToken}` },
-            timeoutMs: 9000,
-          });
-          if (res.ok) {
-            const json = (await res.json()) as { exists: boolean; payload?: EncryptedBlob };
-            if (json.exists && json.payload) {
-              encryptedBlob = json.payload;
+        if (!sessionToken.startsWith('local_')) {
+          try {
+            const res = await fetchWithTimeout(`/api/vault/${encodeURIComponent(loggedInUser.id)}`, {
+              headers: { Authorization: `Bearer ${sessionToken}` },
+              timeoutMs: 9000,
+            });
+            if (res.ok && isJsonResponse(res)) {
+              const json = (await res.json()) as { exists: boolean; payload?: EncryptedBlob };
+              if (json.exists && json.payload) {
+                encryptedBlob = json.payload;
+              }
             }
+          } catch {
+            // offline or static fallback
           }
-        } catch {
-          // offline fallback
         }
 
         if (!encryptedBlob) {
@@ -273,14 +284,39 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const exportLifeOsBackup = useCallback(async () => {
     if (!vault || !user || !vaultKeyRef.current) return;
     const encrypted = await encryptVaultJson(vault, vaultKeyRef.current, vault.schemaVersion);
+
+    let credentials = getLocalUsers().find(
+      (u) => u.id === user.id || u.email.toLowerCase() === user.email.toLowerCase()
+    );
+
+    if (token && !token.startsWith('local_')) {
+      try {
+        const res = await fetchWithTimeout('/api/auth/export-credentials', {
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 6000,
+        });
+        if (res.ok && isJsonResponse(res)) {
+          const data = (await res.json()) as { credentials?: typeof credentials };
+          if (data.credentials) {
+            credentials = data.credentials;
+            upsertLocalUser(data.credentials);
+          }
+        }
+      } catch {
+        // fall back to local credential store
+      }
+    }
+
     const pkg = {
       format: 'harun-lifeos-v1',
       exportedAt: new Date().toISOString(),
       ownerProfile: {
+        id: user.id,
         fullName: user.fullName,
         username: user.username,
         email: user.email,
       },
+      ...(credentials ? { credentials } : {}),
       encryptedVault: encrypted,
     };
     const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' });
@@ -295,7 +331,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       lastBackupAt: new Date().toISOString(),
       changesSinceBackup: 0,
     }));
-  }, [updateVault, user, vault]);
+  }, [token, updateVault, user, vault]);
 
   const markBackupCompleted = useCallback(() => {
     updateVault((prev) => ({
