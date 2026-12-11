@@ -1,5 +1,5 @@
 import { EncryptedBlob } from './crypto';
-import { safeStorageGet, safeStorageSet } from './safeWeb';
+import { safeStorageGet, safeStorageRemove, safeStorageSet } from './safeWeb';
 
 export const OWNER_INIT_STORAGE_KEY = 'harun_owner_initialized';
 export const OWNER_PROFILE_STORAGE_KEY = 'harun_owner_profile';
@@ -113,9 +113,9 @@ export function importBackupPackageToLocalStorage(rawText: string): {
     throw new Error('Unrecognized .lifeos / .json vault backup format.');
   }
 
-  const fullName = (creds?.fullName || prof.fullName || 'Harun').trim();
-  const username = (creds?.username || prof.username || 'harun').trim();
-  const email = (creds?.email || prof.email || 'harun@lifeos.local').trim().toLowerCase();
+  const fullName = (creds?.fullName || prof.fullName || 'Owner').trim();
+  const username = (creds?.username || prof.username || 'owner').trim();
+  const email = (creds?.email || prof.email || '').trim().toLowerCase();
   const id = (creds?.id || prof.id || createLocalId()).trim();
 
   const salt = creds?.salt || '';
@@ -164,4 +164,54 @@ export function importBackupPackageToLocalStorage(rawText: string): {
     encryptedVault: encVault,
     hasFullCredentials,
   };
+}
+
+export function wipeAllLocalAuthAndVaultStorage(): void {
+  const explicitKeys = [
+    OWNER_INIT_STORAGE_KEY,
+    OWNER_PROFILE_STORAGE_KEY,
+    TRUSTED_DEVICE_STORAGE_KEY,
+    LOCAL_USERS_STORAGE_KEY,
+    'ownerProfile',
+    'pendingUsers',
+    'failedAttempts',
+    'lifeos_vault',
+  ];
+
+  for (const key of explicitKeys) {
+    safeStorageRemove(key);
+  }
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const toDelete: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (!k) continue;
+        if (
+          k.startsWith('vault_') ||
+          k.startsWith('harun_') ||
+          k.startsWith('auth_') ||
+          k.includes('ownerProfile') ||
+          k.includes('pendingUsers') ||
+          k.includes('failedAttempts')
+        ) {
+          toDelete.push(k);
+        }
+      }
+      for (const k of toDelete) {
+        window.localStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // ignore storage restriction
+  }
+
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.clear();
+    }
+  } catch {
+    // ignore sessionStorage restriction
+  }
 }

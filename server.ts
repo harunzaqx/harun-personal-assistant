@@ -488,7 +488,7 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
 
   const owner: UserRecord = {
     id: id && id.trim() ? id.trim() : crypto.randomUUID(),
-    fullName: fullName || 'Harun',
+    fullName: fullName || 'Owner',
     username: username.trim(),
     email: email.trim().toLowerCase(),
     role: 'owner',
@@ -529,6 +529,44 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
       createdAt: owner.createdAt,
     },
   });
+});
+
+app.post('/api/auth/factory-reset', (req: Request, res: Response) => {
+  const session = verifyToken(req);
+  if (!session || session.role !== 'owner') {
+    res.status(403).json({ error: 'Owner authentication required.' });
+    return;
+  }
+
+  const { authVerifier } = req.body as { authVerifier?: string };
+  if (!authVerifier) {
+    res.status(400).json({ error: 'Master Password verification required.' });
+    return;
+  }
+
+  const reg = readRegistry();
+  const owner = reg.users.find((u) => u.id === session.userId && u.role === 'owner');
+  if (!owner || owner.authVerifier !== authVerifier) {
+    res.status(401).json({ error: 'Incorrect master password.' });
+    return;
+  }
+
+  try {
+    if (fs.existsSync(REGISTRY_PATH)) {
+      fs.unlinkSync(REGISTRY_PATH);
+    }
+    if (fs.existsSync(VAULTS_DIR)) {
+      for (const file of fs.readdirSync(VAULTS_DIR)) {
+        if (file.endsWith('.json')) {
+          fs.unlinkSync(path.join(VAULTS_DIR, file));
+        }
+      }
+    }
+    sessionTokens.clear();
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to wipe server registry.' });
+  }
 });
 
 // Admin endpoints (Owner ONLY)

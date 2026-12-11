@@ -5,6 +5,7 @@ import { SoundFX } from '../utils/soundfx';
 import { getNextPrayerCountdown } from '../utils/ethiopianDate';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { fetchWithTimeout } from '../utils/safeWeb';
+import { isJsonResponse } from '../utils/localAuth';
 
 interface AIContextValue {
   isSpeaking: boolean;
@@ -48,13 +49,17 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   useEffect(() => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     const loadVoices = () => {
-      const list = window.speechSynthesis.getVoices();
-      if (list.length > 0) setAvailableVoices(list);
+      try {
+        const list = window.speechSynthesis.getVoices();
+        if (list.length > 0) setAvailableVoices(list);
+      } catch {
+        // ignore speech synthesis restrictions
+      }
     };
     loadVoices();
-    window.speechSynthesis.onvoiceschanged = loadVoices;
+    window.speechSynthesis.addEventListener?.('voiceschanged', loadVoices);
     return () => {
-      window.speechSynthesis.onvoiceschanged = null;
+      window.speechSynthesis.removeEventListener?.('voiceschanged', loadVoices);
     };
   }, []);
 
@@ -74,8 +79,12 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   }, [availableVoices, vault?.settings.spruceVoiceName]);
 
   const stopSpeaking = useCallback(() => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // ignore
     }
     setIsSpeaking(false);
   }, []);
@@ -97,27 +106,37 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   const speakAsSpruce = useCallback(
     (text: string, onDone?: () => void) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) {
+      if (
+        typeof window === 'undefined' ||
+        !('speechSynthesis' in window) ||
+        typeof SpeechSynthesisUtterance === 'undefined' ||
+        !text.trim()
+      ) {
         onDone?.();
         return;
       }
-      requestAudioFocus('voice');
-      window.speechSynthesis.cancel();
-      const utt = new SpeechSynthesisUtterance(text);
-      if (selectedSpruceVoice) utt.voice = selectedSpruceVoice;
-      utt.lang = 'en-US';
-      utt.pitch = 0.92;
-      utt.rate = 0.98;
-      utt.onstart = () => setIsSpeaking(true);
-      utt.onend = () => {
+      try {
+        requestAudioFocus('voice');
+        window.speechSynthesis.cancel();
+        const utt = new SpeechSynthesisUtterance(text);
+        if (selectedSpruceVoice) utt.voice = selectedSpruceVoice;
+        utt.lang = 'en-US';
+        utt.pitch = 0.92;
+        utt.rate = 0.98;
+        utt.onstart = () => setIsSpeaking(true);
+        utt.onend = () => {
+          setIsSpeaking(false);
+          onDone?.();
+        };
+        utt.onerror = () => {
+          setIsSpeaking(false);
+          onDone?.();
+        };
+        window.speechSynthesis.speak(utt);
+      } catch {
         setIsSpeaking(false);
         onDone?.();
-      };
-      utt.onerror = () => {
-        setIsSpeaking(false);
-        onDone?.();
-      };
-      window.speechSynthesis.speak(utt);
+      }
     },
     [selectedSpruceVoice]
   );
@@ -282,7 +301,7 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
             }),
             timeoutMs: 12000,
           });
-          if (res.ok) {
+          if (res.ok && isJsonResponse(res)) {
             const data = (await res.json()) as { text?: string };
             reply = data.text || offlineBrain(text);
           } else {

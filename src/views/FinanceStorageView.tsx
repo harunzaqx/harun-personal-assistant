@@ -30,7 +30,7 @@ export const FinanceStorageView: React.FC = () => {
   // Payment Method for Auto-Extend Cloud Storage
   const [pmProvider, setPmProvider] = useState<PaymentMethodVaultItem['provider']>('Telebirr');
   const [pmMask, setPmMask] = useState('');
-  const [pmHolder, setPmHolder] = useState('Harun');
+  const [pmHolder, setPmHolder] = useState('');
   const [pmCap, setPmCap] = useState(1000);
 
   const chartCanvasRef = useRef<HTMLCanvasElement | null>(null);

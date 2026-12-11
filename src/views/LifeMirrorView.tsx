@@ -58,35 +58,49 @@ export const LifeMirrorView: React.FC = () => {
 
   if (!vault) return null;
 
-  const ethConverted = toEthiopianDate(new Date(`${gregInput}T12:00:00`));
-  const gregFromEth = ethiopianToGregorian(ethYear, ethMonth, ethDay).toISOString().slice(0, 10);
+  const parsedGreg = gregInput ? new Date(`${gregInput}T12:00:00`) : new Date();
+  const safeGreg = Number.isNaN(parsedGreg.getTime()) ? new Date() : parsedGreg;
+  const ethConverted = toEthiopianDate(safeGreg);
+  const safeEthDate = ethiopianToGregorian(
+    Math.max(1900, Math.min(2200, Number.isFinite(ethYear) ? ethYear : 2019)),
+    Math.max(1, Math.min(13, Number.isFinite(ethMonth) ? ethMonth : 1)),
+    Math.max(1, Math.min(30, Number.isFinite(ethDay) ? ethDay : 1))
+  );
+  const gregFromEth = Number.isNaN(safeEthDate.getTime()) ? '' : safeEthDate.toISOString().slice(0, 10);
 
   const handlePhotoUpload = (file: File) => {
     incrementUpload();
     const img = new Image();
     const url = URL.createObjectURL(file);
     img.onload = () => {
-      const canvas = document.createElement('canvas');
-      const maxW = 720;
-      const scale = Math.min(1, maxW / img.width);
-      canvas.width = img.width * scale;
-      canvas.height = img.height * scale;
-      const ctx = canvas.getContext('2d');
-      ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const compressed = canvas.toDataURL('image/jpeg', 0.72);
-      updateVault((prev) => ({
-        ...prev,
-        mirror: {
-          ...prev.mirror,
-          moments: [
-            { id: `mom_${Date.now()}`, title: file.name.replace(/\.[^.]+$/, ''), caption: 'Saved Moment', imageDataUrl: compressed, date: new Date().toISOString().slice(0, 10) },
-            ...prev.mirror.moments,
-          ],
-        },
-      }));
+      try {
+        const canvas = document.createElement('canvas');
+        const maxW = 720;
+        const scale = Math.min(1, maxW / Math.max(1, img.width));
+        canvas.width = Math.max(1, img.width * scale);
+        canvas.height = Math.max(1, img.height * scale);
+        const ctx = canvas.getContext('2d');
+        ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const compressed = canvas.toDataURL('image/jpeg', 0.72);
+        updateVault((prev) => ({
+          ...prev,
+          mirror: {
+            ...prev.mirror,
+            moments: [
+              { id: `mom_${Date.now()}`, title: file.name.replace(/\.[^.]+$/, ''), caption: 'Saved Moment', imageDataUrl: compressed, date: new Date().toISOString().slice(0, 10) },
+              ...prev.mirror.moments,
+            ],
+          },
+        }));
+        SoundFX.chime();
+      } finally {
+        URL.revokeObjectURL(url);
+        decrementUpload();
+      }
+    };
+    img.onerror = () => {
       URL.revokeObjectURL(url);
       decrementUpload();
-      SoundFX.chime();
     };
     img.src = url;
   };
@@ -568,6 +582,7 @@ export const LifeMirrorView: React.FC = () => {
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
+                  e.target.value = '';
                   if (f) handlePhotoUpload(f);
                 }}
               />

@@ -1,14 +1,18 @@
 import React, { useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   Globe,
   Image as ImageIcon,
   Palette,
   RefreshCw,
   Shield,
   Sliders,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
@@ -16,12 +20,21 @@ import { BrandLogo } from '../components/Logo';
 import { SoundFX } from '../utils/soundfx';
 import { SettingsState, VaultData } from '../types/vault';
 import { migrateVaultSchema } from '../data/seedData';
+import { deriveAuthAndVaultKeys } from '../utils/crypto';
+import { findLocalUser, getLocalUsers, isJsonResponse, wipeAllLocalAuthAndVaultStorage } from '../utils/localAuth';
+import { fetchWithTimeout } from '../utils/safeWeb';
 
 export const SettingsView: React.FC = () => {
-  const { vault, updateVault, exportLifeOsBackup, runIntegrityCheck, saveStatus } = useVault();
+  const { user, token, vault, updateVault, exportLifeOsBackup, runIntegrityCheck, saveStatus, lockSession } = useVault();
   const [tab, setTab] = useState<'seo' | 'logo' | 'security' | 'status' | 'performance'>('seo');
   const [healResult, setHealResult] = useState<{ ok: boolean; issues: string[] } | null>(null);
   const [mergeMsg, setMergeMsg] = useState('');
+
+  const [factoryResetOpen, setFactoryResetOpen] = useState(false);
+  const [factoryPassword, setFactoryPassword] = useState('');
+  const [showFactoryPass, setShowFactoryPass] = useState(false);
+  const [factoryError, setFactoryError] = useState('');
+  const [factoryBusy, setFactoryBusy] = useState(false);
 
   const logoUploadRef = useRef<HTMLInputElement | null>(null);
   const wallUploadRef = useRef<HTMLInputElement | null>(null);
@@ -40,6 +53,9 @@ export const SettingsView: React.FC = () => {
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') onDataUrl(reader.result);
+    };
+    reader.onerror = () => {
+      setMergeMsg('Could not read selected image file.');
     };
     reader.readAsDataURL(file);
   };
@@ -63,6 +79,87 @@ export const SettingsView: React.FC = () => {
       }
     } catch {
       setMergeMsg('Could not parse .lifeos file.');
+    }
+  };
+
+  const handleFactoryResetSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    SoundFX.click();
+    setFactoryError('');
+
+    if (!factoryPassword) {
+      setFactoryError('Enter your Master Password to confirm Full Factory Reset.');
+      return;
+    }
+
+    setFactoryBusy(true);
+    try {
+      const localMatch =
+        (user && findLocalUser(user.email)) ||
+        (user && findLocalUser(user.username)) ||
+        getLocalUsers().find((u) => u.id === user?.id);
+
+      let activeSalt = localMatch?.salt || '';
+      let expectedVerifier = localMatch?.authVerifier || '';
+
+      if ((!activeSalt || !expectedVerifier) && token && !token.startsWith('local_')) {
+        const credRes = await fetchWithTimeout('/api/auth/export-credentials', {
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 6000,
+        });
+        if (credRes.ok && isJsonResponse(credRes)) {
+          const data = (await credRes.json()) as {
+            credentials?: { salt?: string; authVerifier?: string };
+          };
+          activeSalt = data.credentials?.salt || '';
+          expectedVerifier = data.credentials?.authVerifier || '';
+        }
+      }
+
+      if (!activeSalt || !expectedVerifier) {
+        setFactoryError('Could not locate credential verifier for this session.');
+        setFactoryBusy(false);
+        return;
+      }
+
+      const { authVerifier } = await deriveAuthAndVaultKeys(factoryPassword, activeSalt);
+      if (authVerifier !== expectedVerifier) {
+        setFactoryError('Incorrect master password. Factory reset aborted.');
+        setFactoryBusy(false);
+        return;
+      }
+
+      if (token && !token.startsWith('local_') && user?.role === 'owner') {
+        try {
+          const res = await fetchWithTimeout('/api/auth/factory-reset', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ authVerifier }),
+            timeoutMs: 7000,
+          });
+          if (isJsonResponse(res) && !res.ok) {
+            const errData = (await res.json()) as { error?: string };
+            setFactoryError(errData.error || 'Server verification failed for factory reset.');
+            setFactoryBusy(false);
+            return;
+          }
+        } catch {
+          // Proceed with local wipe if network/static host
+        }
+      }
+
+      wipeAllLocalAuthAndVaultStorage();
+      setFactoryPassword('');
+      setFactoryResetOpen(false);
+      lockSession();
+      window.location.reload();
+    } catch (err) {
+      setFactoryError(err instanceof Error ? err.message : 'Unable to verify master password.');
+    } finally {
+      setFactoryBusy(false);
     }
   };
 
@@ -98,6 +195,7 @@ export const SettingsView: React.FC = () => {
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) handleSmartMergeImport(f);
+              e.target.value = '';
             }}
           />
         </div>
@@ -238,6 +336,7 @@ export const SettingsView: React.FC = () => {
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
+                e.target.value = '';
                 if (f) handleImageFile(f, (url) => updateSetting('customLogoDataUrl', url));
               }}
             />
@@ -274,6 +373,95 @@ export const SettingsView: React.FC = () => {
           </label>
           <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 text-xs text-slate-300">
             <strong>Panic Lock:</strong> Press <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[#F5B041]">ESC</kbd> anytime to wipe decrypted memory and lock the vault in 0ms.
+          </div>
+
+          <div className="pt-3 border-t border-white/10 space-y-3">
+            <div className="text-xs font-bold uppercase tracking-wider text-rose-400 flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              Danger Zone — Local Identity &amp; Vault Erasure
+            </div>
+
+            {!factoryResetOpen ? (
+              <button
+                type="button"
+                onClick={() => {
+                  SoundFX.click();
+                  setFactoryError('');
+                  setFactoryPassword('');
+                  setFactoryResetOpen(true);
+                }}
+                className="min-h-[44px] w-full sm:w-auto px-4 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-rose-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer transition"
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                Full Factory Reset (Wipe All Local Credentials &amp; Vault)
+              </button>
+            ) : (
+              <form
+                onSubmit={handleFactoryResetSubmit}
+                autoComplete="off"
+                className="p-4 rounded-2xl bg-rose-950/30 border border-rose-500/35 space-y-3"
+              >
+                <p className="text-xs text-rose-200 leading-relaxed">
+                  This permanently erases your stored email, username, password verifier, recovery hashes, and encrypted local vault, then restarts into Step 1 of Owner Initialization.
+                </p>
+
+                {factoryError && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/20 border border-rose-400/40 text-xs text-rose-100">
+                    {factoryError}
+                  </div>
+                )}
+
+                <div>
+                  <label htmlFor="factory-reset-password" className="block text-xs font-medium text-slate-200 mb-1.5">
+                    Confirm Master Password
+                  </label>
+                  <div className="flex items-center rounded-xl bg-black/55 border border-white/15 focus-within:border-rose-400 min-h-[44px]">
+                    <input
+                      id="factory-reset-password"
+                      type={showFactoryPass ? 'text' : 'password'}
+                      required
+                      autoComplete="off"
+                      value={factoryPassword}
+                      onChange={(e) => setFactoryPassword(e.target.value)}
+                      placeholder="Enter your Master Password to confirm"
+                      className="flex-1 min-w-0 bg-transparent px-3.5 py-2.5 text-sm text-white outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowFactoryPass((s) => !s)}
+                      aria-label={showFactoryPass ? 'Hide password' : 'Show password'}
+                      className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      {showFactoryPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="submit"
+                    disabled={factoryBusy}
+                    className="min-h-[44px] px-4 rounded-xl bg-rose-500 hover:bg-rose-600 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-4 h-4 shrink-0" />
+                    {factoryBusy ? 'Verifying & Wiping...' : 'Confirm Full Factory Reset'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={factoryBusy}
+                    onClick={() => {
+                      SoundFX.click();
+                      setFactoryResetOpen(false);
+                      setFactoryPassword('');
+                      setFactoryError('');
+                    }}
+                    className="min-h-[44px] px-4 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 font-semibold text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}
@@ -387,6 +575,7 @@ export const SettingsView: React.FC = () => {
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
+                e.target.value = '';
                 if (f) {
                   handleImageFile(f, (url) => {
                     updateSetting('customWallpaperUrl', url);

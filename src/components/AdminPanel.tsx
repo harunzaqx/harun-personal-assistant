@@ -3,6 +3,7 @@ import { CheckCircle2, Download, HardDrive, ShieldAlert, Unlock, UserCheck, User
 import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { fetchWithTimeout } from '../utils/safeWeb';
+import { getLocalUsers, isJsonResponse } from '../utils/localAuth';
 
 interface AdminUserRow {
   id: string;
@@ -34,7 +35,7 @@ export const AdminPanel: React.FC = () => {
         headers: { Authorization: `Bearer ${token}` },
         timeoutMs: 8000,
       });
-      if (res.ok) {
+      if (res.ok && isJsonResponse(res)) {
         const json = (await res.json()) as { users: AdminUserRow[] };
         setUsers(json.users);
         const q: Record<string, number> = {};
@@ -42,6 +43,21 @@ export const AdminPanel: React.FC = () => {
           q[u.id] = u.storageQuotaMb || 250;
         });
         setQuotaMap(q);
+      } else if (token.startsWith('local_') || !isJsonResponse(res)) {
+        const localRows: AdminUserRow[] = getLocalUsers().map((u) => ({
+          id: u.id,
+          fullName: u.fullName,
+          username: u.username,
+          email: u.email,
+          role: u.role,
+          status: u.status,
+          noteToHarun: '',
+          storageQuotaMb: u.storageQuotaMb,
+          failedAttempts: 0,
+          lockedUntil: 0,
+          createdAt: u.createdAt,
+        }));
+        setUsers(localRows);
       } else {
         setAdminError('Failed to load user directory.');
       }
@@ -84,8 +100,8 @@ export const AdminPanel: React.FC = () => {
         }),
         timeoutMs: 8000,
       });
-      if (!res.ok) {
-        setAdminError('Failed to apply admin action.');
+      if (!res.ok || !isJsonResponse(res)) {
+        setAdminError('Remote admin server is unavailable in local/static mode.');
         return;
       }
       SoundFX.chime();

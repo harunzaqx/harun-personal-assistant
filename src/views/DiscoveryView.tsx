@@ -5,6 +5,7 @@ import { BUILTIN_QUOTES } from '../data/seedData';
 import { QuoteItem } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
 import { fetchWithTimeout, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
+import { isJsonResponse } from '../utils/localAuth';
 
 interface FeedArticle {
   id: string;
@@ -32,7 +33,7 @@ export const DiscoveryView: React.FC = () => {
   const [quoteLang, setQuoteLang] = useState<'all' | 'am' | 'om' | 'en'>('all');
   const [liveQuotes, setLiveQuotes] = useState<QuoteItem[]>([]);
   const [newQText, setNewQText] = useState('');
-  const [newQAuthor, setNewQAuthor] = useState('Harun');
+  const [newQAuthor, setNewQAuthor] = useState('');
   const [newQLang, setNewQLang] = useState<'en' | 'am' | 'om'>('am');
 
   // LIFE QUESTIONS STATE
@@ -49,7 +50,7 @@ export const DiscoveryView: React.FC = () => {
       const res = await fetchWithTimeout(`/api/feed/for-you?q=${encodeURIComponent(q)}&topic=${encodeURIComponent(topic)}`, {
         timeoutMs: 8500,
       });
-      if (res.ok) {
+      if (res.ok && isJsonResponse(res)) {
         const data = (await res.json()) as { items: FeedArticle[] };
         setArticles(data.items || []);
         safeStorageSet('cached_foryou_feed', JSON.stringify(data.items || []));
@@ -74,7 +75,7 @@ export const DiscoveryView: React.FC = () => {
     SoundFX.click();
     try {
       const res = await fetchWithTimeout('/api/quotes/live', { timeoutMs: 8000 });
-      if (res.ok) {
+      if (res.ok && isJsonResponse(res)) {
         const data = (await res.json()) as { quotes: QuoteItem[] };
         setLiveQuotes(data.quotes || []);
       }
@@ -310,7 +311,7 @@ export const DiscoveryView: React.FC = () => {
                 if (!newQText.trim()) return;
                 updateVault((p) => ({
                   ...p,
-                  customQuotes: [{ id: `cq_${Date.now()}`, text: newQText.trim(), author: newQAuthor, lang: newQLang, isCustom: true }, ...p.customQuotes],
+                  customQuotes: [{ id: `cq_${Date.now()}`, text: newQText.trim(), author: newQAuthor.trim() || 'Personal Note', lang: newQLang, isCustom: true }, ...p.customQuotes],
                 }));
                 setNewQText('');
               }}

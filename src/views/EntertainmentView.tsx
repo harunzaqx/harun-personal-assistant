@@ -16,6 +16,7 @@ import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { fetchWithTimeout } from '../utils/safeWeb';
+import { isJsonResponse } from '../utils/localAuth';
 
 const PIANO_NOTES = [
   { label: 'C4', freq: 261.63 },
@@ -46,6 +47,7 @@ export const EntertainmentView: React.FC = () => {
   const [searchingVids, setSearchingVids] = useState(false);
   const [vidError, setVidError] = useState('');
   const localVidRef = useRef<HTMLInputElement | null>(null);
+  const localVidUrlRef = useRef<string | null>(null);
 
   // 8-Step Drum Beat Maker
   const [beatGrid, setBeatGrid] = useState<boolean[][]>([
@@ -66,7 +68,13 @@ export const EntertainmentView: React.FC = () => {
 
   useEffect(() => {
     const unsubscribe = subscribeAudioFocus('beat', () => setBeatPlaying(false));
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      if (localVidUrlRef.current) {
+        URL.revokeObjectURL(localVidUrlRef.current);
+        localVidUrlRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -125,7 +133,7 @@ export const EntertainmentView: React.FC = () => {
       const res = await fetchWithTimeout(`/api/media/video-search?q=${encodeURIComponent(q.trim())}`, {
         timeoutMs: 8500,
       });
-      if (res.ok) {
+      if (res.ok && isJsonResponse(res)) {
         const j = (await res.json()) as { videos: typeof vidResults };
         setVidResults(j.videos || []);
         if (!activeVideo && j.videos?.[0]) {
@@ -236,9 +244,9 @@ export const EntertainmentView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  if (!vidUrlInput.trim()) return;
-                  const proxied = vidUrlInput.startsWith('/') ? vidUrlInput : `/api/media/stream-proxy?url=${encodeURIComponent(vidUrlInput.trim())}`;
-                  setActiveVideo({ src: proxied, title: 'Direct Stream' });
+                  const trimmed = vidUrlInput.trim();
+                  if (!trimmed) return;
+                  setActiveVideo({ src: trimmed, title: 'Direct Stream' });
                 }}
                 className="min-h-[44px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer shrink-0"
               >
@@ -258,7 +266,13 @@ export const EntertainmentView: React.FC = () => {
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
-                  if (f) setActiveVideo({ src: URL.createObjectURL(f), title: f.name });
+                  e.target.value = '';
+                  if (f) {
+                    if (localVidUrlRef.current) URL.revokeObjectURL(localVidUrlRef.current);
+                    const url = URL.createObjectURL(f);
+                    localVidUrlRef.current = url;
+                    setActiveVideo({ src: url, title: f.name });
+                  }
                 }}
               />
             </div>

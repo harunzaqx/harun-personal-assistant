@@ -12,6 +12,7 @@ import {
   FileKey2,
   KeyRound,
   Lock,
+  RotateCcw,
   Shield,
   ShieldCheck,
   Upload,
@@ -47,6 +48,7 @@ import {
   importBackupPackageToLocalStorage,
   isJsonResponse,
   upsertLocalUser,
+  wipeAllLocalAuthAndVaultStorage,
 } from '../utils/localAuth';
 
 interface PendingOwnerSession {
@@ -128,9 +130,9 @@ export const AuthGate: React.FC = () => {
     return saved === null ? true : saved === '1';
   });
 
-  // First-Time Owner Setup Wizard State
+  // First-Time Owner Setup Wizard State (zero pre-filled values)
   const [ownerStep, setOwnerStep] = useState<1 | 2 | 3>(1);
-  const [ownerName, setOwnerName] = useState('Harun');
+  const [ownerName, setOwnerName] = useState('');
   const [ownerUsername, setOwnerUsername] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [ownerPassword, setOwnerPassword] = useState('');
@@ -644,6 +646,28 @@ export const AuthGate: React.FC = () => {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleClearCachedAndStartFresh = () => {
+    SoundFX.click();
+    wipeAllLocalAuthAndVaultStorage();
+    setIdentifier('');
+    setPassword('');
+    setOwnerName('');
+    setOwnerUsername('');
+    setOwnerEmail('');
+    setOwnerPassword('');
+    setOwnerConfirmPassword('');
+    setOwnerSecA1('');
+    setOwnerSecA2('');
+    setPendingOwnerSession(null);
+    setSavedRecoveryConfirmed(false);
+    setOwnerStep(1);
+    setHasOwner(false);
+    setTab('login');
+    setErrorMsg('');
+    setInfoMsg('');
+    window.location.reload();
   };
 
   // ==================== RETURNING USER LOGIN ====================
@@ -1391,7 +1415,7 @@ export const AuthGate: React.FC = () => {
             )}
 
             {ownerStep === 1 && (
-              <form onSubmit={handleOwnerStep1Next}>
+              <form onSubmit={handleOwnerStep1Next} autoComplete="off">
                 <div className="auth-field">
                   <label htmlFor="owner-fullname" className="auth-label">
                     Owner Full Name / Display Name
@@ -1401,9 +1425,10 @@ export const AuthGate: React.FC = () => {
                       id="owner-fullname"
                       type="text"
                       required
+                      autoComplete="off"
                       value={ownerName}
                       onChange={(e) => setOwnerName(e.target.value)}
-                      placeholder="Harun"
+                      placeholder="Your full name"
                       className="auth-input"
                     />
                   </div>
@@ -1418,10 +1443,10 @@ export const AuthGate: React.FC = () => {
                       id="owner-username"
                       type="text"
                       required
-                      autoComplete="username"
+                      autoComplete="off"
                       value={ownerUsername}
                       onChange={(e) => setOwnerUsername(e.target.value)}
-                      placeholder="harun"
+                      placeholder="Choose a unique username"
                       className="auth-input"
                     />
                   </div>
@@ -1436,10 +1461,10 @@ export const AuthGate: React.FC = () => {
                       id="owner-email"
                       type="email"
                       required
-                      autoComplete="email"
+                      autoComplete="off"
                       value={ownerEmail}
                       onChange={(e) => setOwnerEmail(e.target.value)}
-                      placeholder="harun@domain.com"
+                      placeholder="you@example.com"
                       className="auth-input"
                     />
                   </div>
@@ -1463,7 +1488,7 @@ export const AuthGate: React.FC = () => {
                       id="owner-password"
                       type={showOwnerPass ? 'text' : 'password'}
                       required
-                      autoComplete="new-password"
+                      autoComplete="off"
                       value={ownerPassword}
                       onChange={(e) => setOwnerPassword(e.target.value)}
                       placeholder="10+ chars, upper, lower, # & symbol"
@@ -1531,7 +1556,7 @@ export const AuthGate: React.FC = () => {
                       id="owner-confirm-password"
                       type={showOwnerConfirmPass ? 'text' : 'password'}
                       required
-                      autoComplete="new-password"
+                      autoComplete="off"
                       value={ownerConfirmPassword}
                       onChange={(e) => setOwnerConfirmPassword(e.target.value)}
                       placeholder="Re-enter your master password"
@@ -1559,7 +1584,7 @@ export const AuthGate: React.FC = () => {
             )}
 
             {ownerStep === 2 && (
-              <form onSubmit={handleOwnerCreateVault}>
+              <form onSubmit={handleOwnerCreateVault} autoComplete="off">
                 <div className="auth-field">
                   <label htmlFor="owner-secq1" className="auth-label">
                     Security Question 1
@@ -1569,6 +1594,7 @@ export const AuthGate: React.FC = () => {
                       id="owner-secq1"
                       type="text"
                       required
+                      autoComplete="off"
                       value={ownerSecQ1}
                       onChange={(e) => setOwnerSecQ1(e.target.value)}
                       className="auth-input"
@@ -1585,6 +1611,7 @@ export const AuthGate: React.FC = () => {
                       id="owner-seca1"
                       type="text"
                       required
+                      autoComplete="off"
                       value={ownerSecA1}
                       onChange={(e) => setOwnerSecA1(e.target.value)}
                       placeholder="Your secret answer 1"
@@ -1602,6 +1629,7 @@ export const AuthGate: React.FC = () => {
                       id="owner-secq2"
                       type="text"
                       required
+                      autoComplete="off"
                       value={ownerSecQ2}
                       onChange={(e) => setOwnerSecQ2(e.target.value)}
                       className="auth-input"
@@ -1618,6 +1646,7 @@ export const AuthGate: React.FC = () => {
                       id="owner-seca2"
                       type="text"
                       required
+                      autoComplete="off"
                       value={ownerSecA2}
                       onChange={(e) => setOwnerSecA2(e.target.value)}
                       placeholder="Your secret answer 2"
@@ -1645,7 +1674,7 @@ export const AuthGate: React.FC = () => {
                     className="auth-btn flex-[2] min-w-[200px] rounded-xl bg-gradient-to-r from-[#F5B041] to-[#D97706] text-slate-950 font-bold px-4 disabled:opacity-50"
                   >
                     <ShieldCheck className="w-4 h-4 shrink-0" />
-                    {loading ? 'Deriving 250k PBKDF2...' : 'Create & Lock Owner Vault'}
+                    {loading ? 'Deriving PBKDF2 Key...' : 'Create & Lock Owner Vault'}
                   </button>
                 </div>
               </form>
@@ -1749,9 +1778,9 @@ export const AuthGate: React.FC = () => {
               </div>
             )}
 
-            {/* Secondary Direct Password-Unlock Restore Modal Option */}
+            {/* Secondary Direct Password-Unlock Restore Modal Option & Clear Cache Reset */}
             {ownerStep !== 3 && (
-              <div className="mt-5 pt-4 border-t border-white/10 flex justify-center">
+              <div className="mt-5 pt-4 border-t border-white/10 flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={openRestoreModal}
@@ -1759,6 +1788,14 @@ export const AuthGate: React.FC = () => {
                 >
                   <FileKey2 className="w-4 h-4 shrink-0" />
                   Restore &amp; Unlock Immediately with Master Password
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearCachedAndStartFresh}
+                  className="auth-btn text-[11px] text-slate-400 hover:text-rose-300 bg-transparent border-none px-3 min-h-[36px]"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  Reset / Clear Cached Auth
                 </button>
               </div>
             )}
@@ -1814,7 +1851,7 @@ export const AuthGate: React.FC = () => {
 
             {/* TAB 1: LOGIN */}
             {tab === 'login' && (
-              <form onSubmit={handleLogin}>
+              <form onSubmit={handleLogin} autoComplete="off">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <span className="text-sm font-medium text-slate-300">Sign in using:</span>
                   <div className="flex items-center gap-1 p-1 rounded-xl bg-black/45 border border-white/10">
@@ -1854,7 +1891,7 @@ export const AuthGate: React.FC = () => {
                       id="login-identifier"
                       type={loginMode === 'email' ? 'email' : 'text'}
                       required
-                      autoComplete={loginMode === 'email' ? 'email' : 'username'}
+                      autoComplete="off"
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
                       placeholder={loginMode === 'email' ? 'you@example.com' : 'username'}
@@ -1872,7 +1909,7 @@ export const AuthGate: React.FC = () => {
                       id="login-password"
                       type={showLoginPass ? 'text' : 'password'}
                       required
-                      autoComplete="current-password"
+                      autoComplete="off"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Enter your master password"
@@ -1895,10 +1932,10 @@ export const AuthGate: React.FC = () => {
                   className="auth-btn w-full min-h-[48px] rounded-xl bg-gradient-to-r from-[#00F0FF] to-[#0EA5E9] text-slate-950 font-bold hover:opacity-95 transition disabled:opacity-50"
                 >
                   <ShieldCheck className="w-5 h-5 shrink-0" />
-                  {loading ? 'Deriving 250k PBKDF2 Key...' : 'Unlock Vault'}
+                  {loading ? 'Deriving PBKDF2 Key...' : 'Unlock Vault'}
                 </button>
 
-                {/* Device Trust Pill + Forgot Password Link */}
+                {/* Device Trust Pill + Forgot Password + Reset Cache Link */}
                 <div className="mt-4 flex flex-col items-center gap-2">
                   <button
                     type="button"
@@ -1942,13 +1979,22 @@ export const AuthGate: React.FC = () => {
                       Import .lifeos Vault
                     </button>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={handleClearCachedAndStartFresh}
+                    className="auth-btn text-[11px] text-slate-400 hover:text-rose-300 bg-transparent border-none px-3 min-h-[36px]"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    Reset / Clear Cached Auth
+                  </button>
                 </div>
               </form>
             )}
 
             {/* TAB 2: REQUEST ACCOUNT */}
             {tab === 'register' && !issuedMemberRecovery && (
-              <form onSubmit={handlePublicRegister}>
+              <form onSubmit={handlePublicRegister} autoComplete="off">
                 <div className="auth-field">
                   <label htmlFor="reg-fullname" className="auth-label">
                     Full Name
@@ -1958,6 +2004,7 @@ export const AuthGate: React.FC = () => {
                       id="reg-fullname"
                       type="text"
                       required
+                      autoComplete="off"
                       value={regName}
                       onChange={(e) => setRegName(e.target.value)}
                       placeholder="Your full name"
@@ -1975,7 +2022,7 @@ export const AuthGate: React.FC = () => {
                       id="reg-username"
                       type="text"
                       required
-                      autoComplete="username"
+                      autoComplete="off"
                       value={regUsername}
                       onChange={(e) => setRegUsername(e.target.value)}
                       placeholder="unique_username"
@@ -1993,10 +2040,10 @@ export const AuthGate: React.FC = () => {
                       id="reg-email"
                       type="email"
                       required
-                      autoComplete="email"
+                      autoComplete="off"
                       value={regEmail}
                       onChange={(e) => setRegEmail(e.target.value)}
-                      placeholder="email@domain.com"
+                      placeholder="email@example.com"
                       className="auth-input"
                     />
                   </div>
@@ -2016,7 +2063,7 @@ export const AuthGate: React.FC = () => {
                       id="reg-password"
                       type={showRegPass ? 'text' : 'password'}
                       required
-                      autoComplete="new-password"
+                      autoComplete="off"
                       value={regPassword}
                       onChange={(e) => setRegPassword(e.target.value)}
                       placeholder="10+ chars, upper, lower, # & symbol"
@@ -2063,7 +2110,7 @@ export const AuthGate: React.FC = () => {
                       id="reg-confirm-password"
                       type={showRegConfirmPass ? 'text' : 'password'}
                       required
-                      autoComplete="new-password"
+                      autoComplete="off"
                       value={regConfirmPassword}
                       onChange={(e) => setRegConfirmPassword(e.target.value)}
                       placeholder="Re-enter your master password"
@@ -2089,6 +2136,7 @@ export const AuthGate: React.FC = () => {
                       id="reg-secq1"
                       type="text"
                       required
+                      autoComplete="off"
                       value={regSecQ1}
                       onChange={(e) => setRegSecQ1(e.target.value)}
                       className="auth-input"
@@ -2105,6 +2153,7 @@ export const AuthGate: React.FC = () => {
                       id="reg-seca1"
                       type="text"
                       required
+                      autoComplete="off"
                       value={regSecA1}
                       onChange={(e) => setRegSecA1(e.target.value)}
                       placeholder="Answer 1"
@@ -2122,6 +2171,7 @@ export const AuthGate: React.FC = () => {
                       id="reg-secq2"
                       type="text"
                       required
+                      autoComplete="off"
                       value={regSecQ2}
                       onChange={(e) => setRegSecQ2(e.target.value)}
                       className="auth-input"
@@ -2138,6 +2188,7 @@ export const AuthGate: React.FC = () => {
                       id="reg-seca2"
                       type="text"
                       required
+                      autoComplete="off"
                       value={regSecA2}
                       onChange={(e) => setRegSecA2(e.target.value)}
                       placeholder="Answer 2"
@@ -2323,7 +2374,7 @@ export const AuthGate: React.FC = () => {
             )}
 
             {recStep === 1 ? (
-              <form onSubmit={handleRecoveryLookup}>
+              <form onSubmit={handleRecoveryLookup} autoComplete="off">
                 <p className="text-xs text-slate-300 mb-4 leading-relaxed">
                   Step 1 of 2: Enter your registered Email or Username to load your cryptographic recovery options.
                 </p>
@@ -2337,9 +2388,10 @@ export const AuthGate: React.FC = () => {
                       id="rec-identifier"
                       type="text"
                       required
+                      autoComplete="off"
                       value={recIdentifier}
                       onChange={(e) => setRecIdentifier(e.target.value)}
-                      placeholder="harun@domain.com or username"
+                      placeholder="you@example.com or username"
                       className="auth-input"
                     />
                   </div>
@@ -2355,7 +2407,7 @@ export const AuthGate: React.FC = () => {
                 </button>
               </form>
             ) : (
-              <form onSubmit={handleRecoverSubmit}>
+              <form onSubmit={handleRecoverSubmit} autoComplete="off">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4 p-3 rounded-xl bg-black/45 border border-white/10">
                   <span className="text-xs text-slate-300 truncate">Account: <strong className="text-white">{recIdentifier}</strong></span>
                   <button
@@ -2428,6 +2480,7 @@ export const AuthGate: React.FC = () => {
                           type="text"
                           inputMode="numeric"
                           required
+                          autoComplete="off"
                           value={recPin}
                           onChange={(e) => setRecPin(e.target.value)}
                           placeholder="6-digit PIN"
@@ -2445,6 +2498,7 @@ export const AuthGate: React.FC = () => {
                           id="rec-a1"
                           type="text"
                           required
+                          autoComplete="off"
                           value={recA1}
                           onChange={(e) => setRecA1(e.target.value)}
                           placeholder="Your answer to question 1"
@@ -2462,6 +2516,7 @@ export const AuthGate: React.FC = () => {
                           id="rec-a2"
                           type="text"
                           required
+                          autoComplete="off"
                           value={recA2}
                           onChange={(e) => setRecA2(e.target.value)}
                           placeholder="Your answer to question 2"
@@ -2486,7 +2541,7 @@ export const AuthGate: React.FC = () => {
                       id="rec-new-pass"
                       type={showRecPass ? 'text' : 'password'}
                       required
-                      autoComplete="new-password"
+                      autoComplete="off"
                       value={recNewPassword}
                       onChange={(e) => setRecNewPassword(e.target.value)}
                       placeholder="10+ chars, upper, lower, # & symbol"
@@ -2512,7 +2567,7 @@ export const AuthGate: React.FC = () => {
                       id="rec-confirm-pass"
                       type={showRecConfirmPass ? 'text' : 'password'}
                       required
-                      autoComplete="new-password"
+                      autoComplete="off"
                       value={recConfirmPassword}
                       onChange={(e) => setRecConfirmPassword(e.target.value)}
                       placeholder="Re-enter your new password"
@@ -2579,7 +2634,7 @@ export const AuthGate: React.FC = () => {
               </div>
             )}
 
-            <form onSubmit={handleRestoreBackupSubmit}>
+            <form onSubmit={handleRestoreBackupSubmit} autoComplete="off">
               <div className="auth-field">
                 <label className="auth-label">Encrypted Backup File (.lifeos)</label>
                 <input
@@ -2612,6 +2667,7 @@ export const AuthGate: React.FC = () => {
                     id="restore-password"
                     type={showRestorePass ? 'text' : 'password'}
                     required
+                    autoComplete="off"
                     value={restorePassword}
                     onChange={(e) => setRestorePassword(e.target.value)}
                     placeholder="Enter master password for backup"

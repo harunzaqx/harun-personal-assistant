@@ -5,6 +5,7 @@ import { SoundFX } from '../utils/soundfx';
 import { getOfflineTrackSignature } from '../utils/offlineLyrics';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { fetchWithTimeout, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
+import { isJsonResponse } from '../utils/localAuth';
 
 export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const EQ_PRESETS: Record<string, number[]> = {
@@ -280,16 +281,33 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           `/api/media/lyrics?title=${encodeURIComponent(qTitle)}&artist=${encodeURIComponent(qArtist)}&lang=${encodeURIComponent(langHint)}`,
           { timeoutMs: 9000 }
         );
-        if (!res.ok) {
-          return { found: false, syncedLyrics: '', plainLyrics: '', source: 'none' };
-        }
-        const data = (await res.json()) as { syncedLyrics?: string; plainLyrics?: string; source?: string };
-        const synced = data.syncedLyrics || '';
-        const plain = data.plainLyrics || '';
-        const src = data.source || 'LRCLIB';
-        if (synced || plain) {
-          saveTrackLyricsToVault(track, synced, plain, src);
-          return { found: true, syncedLyrics: synced, plainLyrics: plain, source: src };
+        if (res.ok && isJsonResponse(res)) {
+          const data = (await res.json()) as { syncedLyrics?: string; plainLyrics?: string; source?: string };
+          const synced = data.syncedLyrics || '';
+          const plain = data.plainLyrics || '';
+          const src = data.source || 'LRCLIB';
+          if (synced || plain) {
+            saveTrackLyricsToVault(track, synced, plain, src);
+            return { found: true, syncedLyrics: synced, plainLyrics: plain, source: src };
+          }
+        } else {
+          // Direct HTTPS CORS fallback via LRCLIB when hosted on static Vercel without Express
+          const cleanArtist = qArtist.toLowerCase() === 'local library' ? '' : qArtist;
+          const query = cleanArtist ? `${cleanArtist} ${qTitle}` : qTitle;
+          const lrcRes = await fetchWithTimeout(
+            `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
+            { timeoutMs: 8000 }
+          );
+          if (lrcRes.ok && isJsonResponse(lrcRes)) {
+            const list = (await lrcRes.json()) as Array<{ syncedLyrics?: string; plainLyrics?: string }>;
+            const hit = Array.isArray(list) ? list.find((item) => item.syncedLyrics || item.plainLyrics) : undefined;
+            if (hit) {
+              const synced = hit.syncedLyrics || '';
+              const plain = hit.plainLyrics || '';
+              saveTrackLyricsToVault(track, synced, plain, 'LRCLIB Direct');
+              return { found: true, syncedLyrics: synced, plainLyrics: plain, source: 'LRCLIB Direct' };
+            }
+          }
         }
       } catch {
         // timeout or offline
@@ -373,13 +391,17 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       audio.play().catch(() => {});
       fetchLyricsForTrack(track);
 
-      if ('mediaSession' in navigator) {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: track.title,
-          artist: track.artist,
-          album: track.source || 'Harun Music Studio',
-          artwork: track.artwork ? [{ src: track.artwork, sizes: '480x480', type: 'image/jpeg' }] : [],
-        });
+      if ('mediaSession' in navigator && typeof MediaMetadata !== 'undefined') {
+        try {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: track.title,
+            artist: track.artist,
+            album: track.source || 'Harun Music Studio',
+            artwork: track.artwork ? [{ src: track.artwork, sizes: '480x480', type: 'image/jpeg' }] : [],
+          });
+        } catch {
+          // ignore MediaSession errors on unsupported platforms
+        }
       }
     },
     [ensureAudioGraph, fetchLyricsForTrack, muted, playbackRate, volume]

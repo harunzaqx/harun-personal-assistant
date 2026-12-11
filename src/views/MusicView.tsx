@@ -21,6 +21,7 @@ import { TrackItem } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
 import { getOfflineTrackSignature, parseOfflineTrackMeta } from '../utils/offlineLyrics';
 import { fetchWithTimeout } from '../utils/safeWeb';
+import { isJsonResponse } from '../utils/localAuth';
 
 export const MusicView: React.FC = () => {
   const { vault, updateVault, incrementUpload, decrementUpload } = useVault();
@@ -67,15 +68,34 @@ export const MusicView: React.FC = () => {
   const [heardTranscript, setHeardTranscript] = useState('');
   const micCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
+  const micCtxRef = useRef<AudioContext | null>(null);
+  const micRecRef = useRef<{ stop?: () => void } | null>(null);
   const micRafRef = useRef<number>(0);
+  const localBlobUrlsRef = useRef<string[]>([]);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+
+  const stopSoundSearchResources = () => {
+    cancelAnimationFrame(micRafRef.current);
+    try {
+      micRecRef.current?.stop?.();
+    } catch {
+      // ignore
+    }
+    micRecRef.current = null;
+    micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+    micStreamRef.current = null;
+    if (micCtxRef.current) {
+      micCtxRef.current.close().catch(() => {});
+      micCtxRef.current = null;
+    }
+  };
 
   useEffect(() => {
     return () => {
       batchCancelRef.current = true;
-      cancelAnimationFrame(micRafRef.current);
-      micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      micStreamRef.current = null;
+      stopSoundSearchResources();
+      localBlobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      localBlobUrlsRef.current = [];
     };
   }, []);
 
@@ -94,7 +114,7 @@ export const MusicView: React.FC = () => {
         body: JSON.stringify({ query: q }),
         timeoutMs: 5000,
       });
-      if (fixRes.ok) {
+      if (fixRes.ok && isJsonResponse(fixRes)) {
         const fixData = (await fixRes.json()) as { corrected?: string; changed?: boolean };
         if (fixData.corrected && fixData.changed) {
           finalQuery = fixData.corrected;
@@ -109,9 +129,37 @@ export const MusicView: React.FC = () => {
       const res = await fetchWithTimeout(`/api/media/music-search?q=${encodeURIComponent(finalQuery)}`, {
         timeoutMs: 8500,
       });
-      if (res.ok) {
+      if (res.ok && isJsonResponse(res)) {
         const data = (await res.json()) as { tracks: TrackItem[] };
         setResults(data.tracks || []);
+        return;
+      }
+
+      // Direct CORS fallback via Audius Discovery when deployed on static hosting (e.g. Vercel)
+      const audRes = await fetchWithTimeout(
+        `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(finalQuery)}&app_name=HarunPersonalAssistant`,
+        { timeoutMs: 8000 }
+      );
+      if (audRes.ok && isJsonResponse(audRes)) {
+        const audData = (await audRes.json()) as {
+          data?: Array<{
+            id: string;
+            title?: string;
+            user?: { name?: string };
+            duration?: number;
+            artwork?: { '480x480'?: string; '150x150'?: string };
+          }>;
+        };
+        const mapped: TrackItem[] = (audData.data || []).slice(0, 20).map((item) => ({
+          id: `aud_${item.id}`,
+          title: item.title || 'Untitled Track',
+          artist: item.user?.name || 'Independent Artist',
+          duration: item.duration || 0,
+          artwork: item.artwork?.['480x480'] || item.artwork?.['150x150'] || '',
+          streamUrl: `https://discoveryprovider.audius.co/v1/tracks/${item.id}/stream?app_name=HarunPersonalAssistant`,
+          source: 'Audius Direct',
+        }));
+        setResults(mapped);
       }
     } catch {
       // offline safe exit
@@ -135,13 +183,15 @@ export const MusicView: React.FC = () => {
       Array.from(files).forEach((file) => {
         if (!file.type.startsWith('audio/') && !/\.(mp3|m4a|wav|ogg|flac|aac|opus|wma)$/i.test(file.name)) return;
         const meta = parseOfflineTrackMeta(file.name);
+        const blobUrl = URL.createObjectURL(file);
+        localBlobUrlsRef.current.push(blobUrl);
         imported.push({
           id: `local_${file.name}_${file.size}`,
           title: meta.title,
           artist: meta.artist,
           duration: 0,
           artwork: '',
-          streamUrl: URL.createObjectURL(file),
+          streamUrl: blobUrl,
           source: 'Local Device Audio',
           isLocal: true,
           signature: meta.signature,
@@ -311,10 +361,12 @@ export const MusicView: React.FC = () => {
 
   const startSoundSearch = async () => {
     if (listening) {
-      cancelAnimationFrame(micRafRef.current);
-      micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      micStreamRef.current = null;
+      stopSoundSearchResources();
       setListening(false);
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setHeardTranscript('Microphone access is unavailable in this browser.');
       return;
     }
     SoundFX.click();
@@ -326,34 +378,37 @@ export const MusicView: React.FC = () => {
 
       const AudioCtx =
         window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 64;
-      src.connect(analyser);
-      const buf = new Uint8Array(analyser.frequencyBinCount);
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        micCtxRef.current = ctx;
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 64;
+        src.connect(analyser);
+        const buf = new Uint8Array(analyser.frequencyBinCount);
 
-      const draw = () => {
-        if (!micStreamRef.current) return;
-        if (!document.hidden) {
-          const canvas = micCanvasRef.current;
-          if (canvas) {
-            const c = canvas.getContext('2d');
-            if (c) {
-              analyser.getByteFrequencyData(buf);
-              c.clearRect(0, 0, canvas.width, canvas.height);
-              const bw = canvas.width / buf.length;
-              buf.forEach((v, i) => {
-                const h = (v / 255) * canvas.height;
-                c.fillStyle = i % 2 === 0 ? '#00F0FF' : '#F5B041';
-                c.fillRect(i * bw, canvas.height - h, bw - 2, h);
-              });
+        const draw = () => {
+          if (!micStreamRef.current) return;
+          if (!document.hidden) {
+            const canvas = micCanvasRef.current;
+            if (canvas) {
+              const c = canvas.getContext('2d');
+              if (c) {
+                analyser.getByteFrequencyData(buf);
+                c.clearRect(0, 0, canvas.width, canvas.height);
+                const bw = canvas.width / buf.length;
+                buf.forEach((v, i) => {
+                  const h = (v / 255) * canvas.height;
+                  c.fillStyle = i % 2 === 0 ? '#00F0FF' : '#F5B041';
+                  c.fillRect(i * bw, canvas.height - h, bw - 2, h);
+                });
+              }
             }
           }
-        }
-        micRafRef.current = requestAnimationFrame(draw);
-      };
-      draw();
+          micRafRef.current = requestAnimationFrame(draw);
+        };
+        draw();
+      }
 
       const SR =
         (window as unknown as { SpeechRecognition?: new () => any; webkitSpeechRecognition?: new () => any })
@@ -361,6 +416,7 @@ export const MusicView: React.FC = () => {
         (window as unknown as { webkitSpeechRecognition?: new () => any }).webkitSpeechRecognition;
       if (SR) {
         const rec = new SR();
+        micRecRef.current = rec;
         rec.lang = 'en-US';
         rec.interimResults = true;
         rec.onresult = (ev: any) => {
@@ -371,9 +427,7 @@ export const MusicView: React.FC = () => {
           if (ev.results[0]?.isFinal) {
             setQuery(text);
             runSearch(text);
-            cancelAnimationFrame(micRafRef.current);
-            stream.getTracks().forEach((tr) => tr.stop());
-            micStreamRef.current = null;
+            stopSoundSearchResources();
             setListening(false);
           }
         };
@@ -381,6 +435,7 @@ export const MusicView: React.FC = () => {
         rec.start();
       }
     } catch {
+      stopSoundSearchResources();
       setListening(false);
     }
   };

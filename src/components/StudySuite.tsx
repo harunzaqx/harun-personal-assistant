@@ -90,7 +90,9 @@ export const StudySuite: React.FC = () => {
   // Voice Memo Recorder
   const [recording, setRecording] = useState(false);
   const [memoTitle, setMemoTitle] = useState('');
+  const [voiceMemoError, setVoiceMemoError] = useState('');
   const mediaRecRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
 
   // Speech / Essay Timer & Deep Work Tunnel Vision
@@ -98,12 +100,26 @@ export const StudySuite: React.FC = () => {
   const [timerRunning, setTimerRunning] = useState(false);
 
   useEffect(() => {
+    return () => {
+      try {
+        if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
+          mediaRecRef.current.stop();
+        }
+      } catch {
+        // ignore
+      }
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!timerRunning) return;
     const id = setInterval(() => setTimerSec((s) => Math.max(0, s - 1)), 1000);
     return () => clearInterval(id);
   }, [timerRunning]);
 
-  // Draw Mind Map
+  // Draw Mind Map (with cross-browser rounded rectangle helper for older Safari/WebViews)
   useEffect(() => {
     if (tool !== 'mindmap') return;
     const c = mindCanvasRef.current;
@@ -113,6 +129,7 @@ export const StudySuite: React.FC = () => {
     ctx.fillStyle = '#06080F';
     ctx.fillRect(0, 0, c.width, c.height);
     const root = mindNodes[0];
+    if (!root) return;
     mindNodes.slice(1).forEach((n) => {
       ctx.beginPath();
       ctx.moveTo(root.x, root.y);
@@ -121,12 +138,28 @@ export const StudySuite: React.FC = () => {
       ctx.lineWidth = 2;
       ctx.stroke();
     });
+    const traceRoundedBox = (x: number, y: number, w: number, h: number, r: number) => {
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') {
+        ctx.roundRect(x, y, w, h, r);
+        return;
+      }
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    };
     mindNodes.forEach((n, idx) => {
       ctx.fillStyle = idx === 0 ? '#F5B041' : '#0F172A';
       ctx.strokeStyle = idx === 0 ? '#F5B041' : '#00F0FF';
       ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.roundRect(n.x - 62, n.y - 18, 124, 36, 10);
+      traceRoundedBox(n.x - 62, n.y - 18, 124, 36, 10);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = idx === 0 ? '#06080F' : '#FFFFFF';
@@ -183,23 +216,41 @@ export const StudySuite: React.FC = () => {
   };
 
   const toggleVoiceRecording = async () => {
+    setVoiceMemoError('');
     if (recording && mediaRecRef.current) {
-      mediaRecRef.current.stop();
+      try {
+        if (mediaRecRef.current.state !== 'inactive') {
+          mediaRecRef.current.stop();
+        }
+      } catch {
+        // ignore stop errors
+      }
       setRecording(false);
+      return;
+    }
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setVoiceMemoError('Audio recording is not supported in this browser.');
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const rec = new MediaRecorder(stream);
+      mediaStreamRef.current = stream;
+      const mimeType = MediaRecorder.isTypeSupported?.('audio/webm') ? 'audio/webm' : '';
+      const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       chunksRef.current = [];
       rec.ondataavailable = (e) => {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
       rec.onstop = () => {
-        const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
+        const blob = new Blob(chunksRef.current, { type: mimeType || 'audio/mp4' });
         const reader = new FileReader();
         reader.onloadend = () => {
-          const dataUrl = reader.result as string;
+          const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+          if (!dataUrl) return;
           updateVault((prev) => ({
             ...prev,
             voiceMemos: [
@@ -217,14 +268,19 @@ export const StudySuite: React.FC = () => {
           setMemoTitle('');
           SoundFX.chime();
         };
+        reader.onerror = () => {
+          setVoiceMemoError('Could not save recorded audio memo.');
+        };
         reader.readAsDataURL(blob);
         stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
       };
       mediaRecRef.current = rec;
       rec.start();
       setRecording(true);
     } catch {
       setRecording(false);
+      setVoiceMemoError('Microphone permission denied or unavailable.');
     }
   };
 
@@ -684,6 +740,11 @@ export const StudySuite: React.FC = () => {
               {recording ? 'Stop & Save Memo' : 'Record Voice Memo'}
             </button>
           </div>
+          {voiceMemoError && (
+            <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/30 text-xs text-rose-200">
+              {voiceMemoError}
+            </div>
+          )}
           <div className="space-y-2">
             {vault.voiceMemos.map((vm) => (
               <div key={vm.id} className="p-3 rounded-xl bg-black/40 border border-white/10 flex flex-wrap items-center justify-between gap-2">
