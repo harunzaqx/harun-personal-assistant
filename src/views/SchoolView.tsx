@@ -1,9 +1,106 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Award, Calendar, History, Plus, Printer, Sparkles, TrendingUp, X } from 'lucide-react';
+import { Award, Calculator, Calendar, History, Plus, Printer, Sparkles, TrendingUp, X } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
-import { SubjectRecord } from '../types/vault';
+import { AssessmentCategory, SubjectRecord } from '../types/vault';
 import { StudySuite } from '../components/StudySuite';
 import { SoundFX } from '../utils/soundfx';
+
+const ASSESSMENT_CATEGORIES: Array<{ value: AssessmentCategory; short: string }> = [
+  { value: 'Quiz / Class Test', short: 'Quiz / Test' },
+  { value: 'Midterm Exam', short: 'Mid Exam' },
+  { value: 'Assignment / Project', short: 'Assignment' },
+  { value: 'Class Work', short: 'Class Work' },
+  { value: 'Exercise Book Mark', short: 'Exercise Book' },
+  { value: 'Make-Up / Participation Mark', short: 'Make-Up / Part.' },
+  { value: 'Final Exam', short: 'Final Exam' },
+  { value: 'Custom / Other', short: 'Other' },
+];
+
+const CATEGORY_SHORT_MAP: Record<AssessmentCategory, string> = ASSESSMENT_CATEGORIES.reduce(
+  (acc, item) => ({ ...acc, [item.value]: item.short }),
+  {} as Record<AssessmentCategory, string>
+);
+
+function evaluateScoreExpression(raw: string): { ok: boolean; value: number } {
+  const cleaned = raw
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/−/g, '-')
+    .replace(/\s+/g, '');
+  if (!cleaned) return { ok: false, value: 0 };
+
+  let pos = 0;
+  const peek = () => cleaned[pos];
+  const consume = () => cleaned[pos++];
+
+  const parseExpr = (): number => {
+    let val = parseTerm();
+    while (peek() === '+' || peek() === '-') {
+      const op = consume();
+      const rhs = parseTerm();
+      val = op === '+' ? val + rhs : val - rhs;
+    }
+    return val;
+  };
+
+  const parseTerm = (): number => {
+    let val = parseFactor();
+    while (peek() === '*' || peek() === '/') {
+      const op = consume();
+      const rhs = parseFactor();
+      if (op === '/') {
+        if (rhs === 0) throw new Error('Division by zero');
+        val = val / rhs;
+      } else {
+        val = val * rhs;
+      }
+    }
+    return val;
+  };
+
+  const parseFactor = (): number => {
+    if (peek() === '+') {
+      consume();
+      return parseFactor();
+    }
+    if (peek() === '-') {
+      consume();
+      return -parseFactor();
+    }
+    if (peek() === '(') {
+      consume();
+      const inner = parseExpr();
+      if (peek() !== ')') throw new Error('Unmatched paren');
+      consume();
+      return inner;
+    }
+    const start = pos;
+    let sawDot = false;
+    while (pos < cleaned.length) {
+      const ch = cleaned[pos];
+      if (ch >= '0' && ch <= '9') {
+        pos++;
+      } else if (ch === '.' && !sawDot) {
+        sawDot = true;
+        pos++;
+      } else {
+        break;
+      }
+    }
+    if (pos === start) throw new Error('Expected number');
+    const num = Number(cleaned.slice(start, pos));
+    if (!Number.isFinite(num)) throw new Error('Invalid number');
+    return num;
+  };
+
+  try {
+    const res = parseExpr();
+    if (pos !== cleaned.length || !Number.isFinite(res)) return { ok: false, value: 0 };
+    return { ok: true, value: Math.round(res * 100) / 100 };
+  } catch {
+    return { ok: false, value: 0 };
+  }
+}
 
 export const SchoolView: React.FC = () => {
   const { vault, updateVault, metrics } = useVault();
@@ -19,6 +116,10 @@ export const SchoolView: React.FC = () => {
   const [earnedInput, setEarnedInput] = useState(0);
   const [possibleInput, setPossibleInput] = useState(0);
   const [assessLabel, setAssessLabel] = useState('');
+  const [assessCategory, setAssessCategory] = useState<AssessmentCategory>('Quiz / Class Test');
+  const [historyFilter, setHistoryFilter] = useState<'All' | AssessmentCategory>('All');
+  const [calcOpen, setCalcOpen] = useState(false);
+  const [calcExpr, setCalcExpr] = useState('');
 
   // Past Year Form
   const [pyLabel, setPyLabel] = useState('');
@@ -131,13 +232,37 @@ export const SchoolView: React.FC = () => {
     setIsNextMode(nextSem);
     setEarnedInput(subj.earnedPoints);
     setPossibleInput(subj.possiblePointsSoFar);
+    setAssessCategory('Quiz / Class Test');
+    setHistoryFilter('All');
+    setCalcOpen(false);
+    setCalcExpr('');
   };
+
+  const calcEval = evaluateScoreExpression(calcExpr);
 
   const saveSubjectPoints = () => {
     if (!selectedSubject) return;
     SoundFX.chime();
     const safePossible = Math.min(100, Math.max(earnedInput, possibleInput));
     const safeEarned = Math.min(safePossible, Math.max(0, earnedInput));
+
+    const shouldAddHistory =
+      Boolean(assessLabel.trim()) ||
+      safeEarned !== selectedSubject.earnedPoints ||
+      safePossible !== selectedSubject.possiblePointsSoFar;
+
+    const newLogEntry = shouldAddHistory
+      ? {
+          id: `log_${Date.now()}`,
+          label: assessLabel.trim() || assessCategory,
+          category: assessCategory,
+          earned: safeEarned,
+          possible: safePossible,
+          date: new Date().toISOString().slice(0, 10),
+        }
+      : null;
+
+    const updatedHistory = newLogEntry ? [...selectedSubject.history, newLogEntry] : selectedSubject.history;
 
     const updater = (list: SubjectRecord[]) =>
       list.map((s) =>
@@ -146,18 +271,7 @@ export const SchoolView: React.FC = () => {
               ...s,
               earnedPoints: safeEarned,
               possiblePointsSoFar: safePossible,
-              history: assessLabel.trim()
-                ? [
-                    ...s.history,
-                    {
-                      id: `log_${Date.now()}`,
-                      label: assessLabel.trim(),
-                      earned: safeEarned,
-                      possible: safePossible,
-                      date: new Date().toISOString().slice(0, 10),
-                    },
-                  ]
-                : s.history,
+              history: newLogEntry ? [...s.history, newLogEntry] : s.history,
             }
           : s
       );
@@ -168,7 +282,16 @@ export const SchoolView: React.FC = () => {
       nextSemesterSubjects: isNextMode ? updater(prev.nextSemesterSubjects) : prev.nextSemesterSubjects,
     }));
     setAssessLabel('');
-    setSelectedSubject((prev) => (prev ? { ...prev, earnedPoints: safeEarned, possiblePointsSoFar: safePossible } : null));
+    setSelectedSubject((prev) =>
+      prev
+        ? {
+            ...prev,
+            earnedPoints: safeEarned,
+            possiblePointsSoFar: safePossible,
+            history: updatedHistory,
+          }
+        : null
+    );
   };
 
   const totalNextTarget = vault.nextSemesterSubjects.reduce((a, s) => a + s.targetScore, 0);
@@ -429,24 +552,193 @@ export const SchoolView: React.FC = () => {
       {selectedSubject && (
         <div className="fixed inset-0 z-modal bg-black/80 backdrop-blur-md flex items-start sm:items-center justify-center overflow-y-auto p-4">
           <div className="glass-panel rounded-3xl p-5 sm:p-6 w-full max-w-xl my-auto space-y-4 border border-[#00F0FF]/30">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="font-display text-xl font-bold text-white">{selectedSubject.name}</h3>
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="font-display text-xl font-bold text-white truncate">{selectedSubject.name}</h3>
                 <p className="text-xs text-slate-400">“Points Earned Out of How Many” Road to 100%</p>
               </div>
-              <button type="button" onClick={() => setSelectedSubject(null)} className="min-w-[40px] min-h-[40px] rounded-xl bg-white/10 flex items-center justify-center cursor-pointer">
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    SoundFX.click();
+                    setCalcOpen((o) => !o);
+                  }}
+                  title="Toggle Inline Score Calculator"
+                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${
+                    calcOpen
+                      ? 'bg-[#00F0FF] border-[#00F0FF] text-slate-950'
+                      : 'bg-white/5 border-white/15 text-[#00F0FF] hover:bg-white/10'
+                  }`}
+                >
+                  <Calculator className="w-3.5 h-3.5" />
+                  <span>Calc (🧮)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSubject(null)}
+                  aria-label="Close Subject Modal"
+                  className="min-w-[40px] min-h-[40px] rounded-xl bg-white/10 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs text-slate-300 mb-1">Points Earned So Far</label>
-                <input type="number" min={0} max={100} value={earnedInput} onChange={(e) => setEarnedInput(Number(e.target.value))} className="w-full min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-white" />
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="0.5"
+                  value={earnedInput}
+                  onChange={(e) => setEarnedInput(Number(e.target.value))}
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-white"
+                />
               </div>
               <div>
                 <label className="block text-xs text-slate-300 mb-1">Out of Points Assessed So Far</label>
-                <input type="number" min={0} max={100} value={possibleInput} onChange={(e) => setPossibleInput(Number(e.target.value))} className="w-full min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-white" />
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="0.5"
+                  value={possibleInput}
+                  onChange={(e) => setPossibleInput(Number(e.target.value))}
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-white"
+                />
+              </div>
+            </div>
+
+            {/* INLINE MINI SCORE CALCULATOR */}
+            {calcOpen && (
+              <div className="p-3.5 rounded-2xl bg-[#06080F]/90 border border-[#00F0FF]/35 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#00F0FF] flex items-center gap-1.5">
+                    <Calculator className="w-3.5 h-3.5" /> Inline Score Calculator
+                  </span>
+                  <span className="font-mono text-xs font-bold text-white">
+                    {calcEval.ok ? `= ${calcEval.value}` : calcExpr.trim() ? 'Invalid expr' : '= 0'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={calcExpr}
+                    onChange={(e) => setCalcExpr(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && calcEval.ok) {
+                        e.preventDefault();
+                        setCalcExpr(String(calcEval.value));
+                      }
+                    }}
+                    placeholder="Type e.g. 14 + 28 + 8.5"
+                    className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl bg-black/60 border border-white/15 font-mono text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setCalcExpr('')}
+                    className="min-h-[40px] px-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-mono text-slate-300 hover:bg-white/10 cursor-pointer"
+                  >
+                    C
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCalcExpr((prev) => prev.slice(0, -1))}
+                    className="min-h-[40px] px-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-mono text-slate-300 hover:bg-white/10 cursor-pointer"
+                  >
+                    ⌫
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-5 gap-1.5">
+                  {['7', '8', '9', '+', '-', '4', '5', '6', '×', '÷', '1', '2', '3', '0', '.'].map((key) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => {
+                        SoundFX.click();
+                        const token = key === '+' || key === '-' || key === '×' || key === '÷' ? ` ${key} ` : key;
+                        setCalcExpr((prev) => `${prev}${token}`);
+                      }}
+                      className="min-h-[34px] rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 font-mono text-xs font-semibold text-white cursor-pointer"
+                    >
+                      {key}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={!calcEval.ok}
+                    onClick={() => {
+                      if (!calcEval.ok) return;
+                      SoundFX.click();
+                      setCalcExpr(String(calcEval.value));
+                    }}
+                    className="min-h-[36px] rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-40 text-white font-mono text-xs font-bold cursor-pointer"
+                  >
+                    = Eval
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!calcEval.ok}
+                    onClick={() => {
+                      if (!calcEval.ok) return;
+                      SoundFX.chime();
+                      setEarnedInput(Math.max(0, Math.min(100, calcEval.value)));
+                    }}
+                    className="min-h-[36px] rounded-xl bg-[#00F0FF]/15 border border-[#00F0FF]/45 text-[#00F0FF] font-bold text-xs disabled:opacity-40 cursor-pointer hover:bg-[#00F0FF]/25"
+                  >
+                    Fill Earned
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!calcEval.ok}
+                    onClick={() => {
+                      if (!calcEval.ok) return;
+                      SoundFX.chime();
+                      setPossibleInput(Math.max(0, Math.min(100, calcEval.value)));
+                    }}
+                    className="min-h-[36px] rounded-xl bg-[#F5B041]/15 border border-[#F5B041]/45 text-[#F5B041] font-bold text-xs disabled:opacity-40 cursor-pointer hover:bg-[#F5B041]/25"
+                  >
+                    Fill Out Of
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ASSESSMENT TYPE SELECTOR ("WHAT IS IT?") */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-semibold text-slate-300">Assessment Type (“What Is It?”)</label>
+                <span className="text-[11px] font-mono text-[#00F0FF]">{CATEGORY_SHORT_MAP[assessCategory]}</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {ASSESSMENT_CATEGORIES.map((cat) => {
+                  const active = assessCategory === cat.value;
+                  return (
+                    <button
+                      key={cat.value}
+                      type="button"
+                      onClick={() => {
+                        SoundFX.click();
+                        setAssessCategory(cat.value);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                        active
+                          ? 'bg-[#00F0FF] border-[#00F0FF] text-slate-950 font-bold'
+                          : 'bg-black/40 border-white/10 text-slate-300 hover:border-white/25'
+                      }`}
+                    >
+                      {cat.value}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -454,7 +746,7 @@ export const SchoolView: React.FC = () => {
               type="text"
               value={assessLabel}
               onChange={(e) => setAssessLabel(e.target.value)}
-              placeholder="Optional assessment label (e.g. Quiz 3, Midterm)..."
+              placeholder={`Optional label (defaults to "${assessCategory}" when score updates)...`}
               className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
             />
 
@@ -468,14 +760,53 @@ export const SchoolView: React.FC = () => {
 
             <canvas ref={trendCanvasRef} width={460} height={140} className="w-full h-36 rounded-xl bg-black/50 border border-white/10" />
 
-            <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-slate-300">Assessment History</div>
-              {selectedSubject.history.map((h) => (
-                <div key={h.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex justify-between text-xs">
-                  <span className="text-white">{h.label}</span>
-                  <span className="font-mono text-[#00F0FF]">{h.earned}/{h.possible} ({h.date})</span>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-slate-300">Assessment History</div>
+                <div className="flex flex-wrap gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryFilter('All')}
+                    className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer ${
+                      historyFilter === 'All' ? 'bg-[#00F0FF] text-slate-950' : 'bg-white/5 text-slate-400'
+                    }`}
+                  >
+                    All
+                  </button>
+                  {ASSESSMENT_CATEGORIES.filter((cat) =>
+                    selectedSubject.history.some((h) => (h.category || 'Custom / Other') === cat.value)
+                  ).map((cat) => (
+                    <button
+                      key={cat.value}
+                      type="button"
+                      onClick={() => setHistoryFilter(cat.value)}
+                      className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer ${
+                        historyFilter === cat.value ? 'bg-[#F5B041] text-slate-950' : 'bg-white/5 text-slate-400'
+                      }`}
+                    >
+                      {cat.short}
+                    </button>
+                  ))}
                 </div>
-              ))}
+              </div>
+              {selectedSubject.history
+                .filter((h) => historyFilter === 'All' || (h.category || 'Custom / Other') === historyFilter)
+                .map((h) => {
+                  const badge = h.category ? CATEGORY_SHORT_MAP[h.category] : 'Assessment';
+                  return (
+                    <div key={h.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="px-2 py-0.5 rounded-md bg-[#F5B041]/15 border border-[#F5B041]/35 text-[#F5B041] font-mono text-[10px] shrink-0">
+                          [{badge}]
+                        </span>
+                        <span className="text-white truncate">{h.label}</span>
+                      </div>
+                      <span className="font-mono text-[#00F0FF] shrink-0">
+                        {h.earned}/{h.possible} ({h.date})
+                      </span>
+                    </div>
+                  );
+                })}
             </div>
           </div>
         </div>

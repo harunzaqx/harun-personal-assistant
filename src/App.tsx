@@ -8,11 +8,14 @@ import {
   LayoutDashboard,
   Lock,
   Menu,
+  MessageSquareQuote,
   MonitorSmartphone,
   MoonStar,
   Music2,
+  Search,
   Settings,
   ShieldCheck,
+  ShoppingBag,
   UserCheck,
   Volume2,
   VolumeX,
@@ -28,6 +31,7 @@ import { LiveWallpaper } from './components/LiveWallpaper';
 import { MiniPlayer } from './components/MiniPlayer';
 import { FloatingAIOrb } from './components/FloatingAIOrb';
 import { AdminPanel } from './components/AdminPanel';
+import { CommandPalette } from './components/CommandPalette';
 import { DashboardView } from './views/DashboardView';
 import { SchoolView } from './views/SchoolView';
 import { IbadaView } from './views/IbadaView';
@@ -37,6 +41,8 @@ import { AIAgentView } from './views/AIAgentView';
 import { DiscoveryView } from './views/DiscoveryView';
 import { LifeMirrorView } from './views/LifeMirrorView';
 import { FinanceStorageView } from './views/FinanceStorageView';
+import { WhatTheySayView } from './views/WhatTheySayView';
+import { HaveToBuyView } from './views/HaveToBuyView';
 import { SettingsView } from './views/SettingsView';
 import { ViewId } from './types/vault';
 import { SoundFX } from './utils/soundfx';
@@ -46,6 +52,8 @@ const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: React.ComponentType<{ 
   { id: 'dashboard', label: 'Home OS', icon: LayoutDashboard },
   { id: 'school', label: 'School 100%', icon: GraduationCap },
   { id: 'ibada', label: 'Ibada', icon: MoonStar },
+  { id: 'what_they_say', label: 'What They Say', icon: MessageSquareQuote },
+  { id: 'have_to_buy', label: 'Have to Buy', icon: ShoppingBag },
   { id: 'music', label: 'Music', icon: Music2 },
   { id: 'entertainment', label: 'Cinema & Games', icon: Film },
   { id: 'ai', label: 'Spruce AI', icon: Bot },
@@ -71,17 +79,26 @@ const LifeOSShell: React.FC = () => {
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((o) => !o);
+      }
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
 
@@ -191,27 +208,40 @@ const LifeOSShell: React.FC = () => {
 
       {/* DESKTOP SIDEBAR (z-nav) */}
       <aside className="hidden lg:flex fixed top-14 left-0 bottom-0 w-64 z-nav glass-panel border-r border-white/10 flex-col justify-between p-4 no-print">
-        <nav className="space-y-1 overflow-y-auto pr-1">
-          {allNavItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeView === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveView(item.id)}
-                className={`w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-xs font-semibold transition cursor-pointer ${
-                  active
-                    ? 'bg-gradient-to-r from-[#00F0FF]/20 to-transparent text-[#00F0FF] border border-[#00F0FF]/40'
-                    : 'text-slate-300 hover:bg-white/5 hover:text-white'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
+        <div className="flex flex-col min-h-0 flex-1 space-y-2">
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="w-full min-h-[38px] px-3 rounded-xl bg-black/45 border border-white/10 hover:border-[#00F0FF]/40 flex items-center justify-between text-xs text-slate-400 cursor-pointer shrink-0"
+          >
+            <span className="flex items-center gap-2">
+              <Search className="w-3.5 h-3.5 text-[#00F0FF]" /> Quick Jump
+            </span>
+            <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[10px] text-slate-300">Ctrl+K</kbd>
+          </button>
+
+          <nav className="space-y-1 overflow-y-auto pr-1">
+            {allNavItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveView(item.id)}
+                  className={`w-full min-h-[42px] px-3.5 rounded-xl flex items-center gap-3 text-xs font-semibold transition cursor-pointer ${
+                    active
+                      ? 'bg-gradient-to-r from-[#00F0FF]/20 to-transparent text-[#00F0FF] border border-[#00F0FF]/40'
+                      : 'text-slate-300 hover:bg-white/5 hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
 
         <div className="pt-3 border-t border-white/10 text-[11px] text-slate-400">
           <div className="font-semibold text-white truncate">{user.fullName}</div>
@@ -225,6 +255,8 @@ const LifeOSShell: React.FC = () => {
           {activeView === 'dashboard' && <DashboardView />}
           {activeView === 'school' && <SchoolView />}
           {activeView === 'ibada' && <IbadaView />}
+          {activeView === 'what_they_say' && <WhatTheySayView />}
+          {activeView === 'have_to_buy' && <HaveToBuyView />}
           {activeView === 'music' && <MusicView />}
           {activeView === 'entertainment' && <EntertainmentView />}
           {activeView === 'ai' && <AIAgentView />}
@@ -274,6 +306,19 @@ const LifeOSShell: React.FC = () => {
                   <X className="w-5 h-5" />
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setCommandPaletteOpen(true);
+                }}
+                className="w-full min-h-[40px] px-3 rounded-xl bg-black/45 border border-white/10 flex items-center justify-between text-xs text-slate-300 cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Search className="w-3.5 h-3.5 text-[#00F0FF]" /> Quick Search
+                </span>
+                <span className="font-mono text-[10px] text-slate-400">Ctrl+K</span>
+              </button>
               <div className="space-y-1">
                 {allNavItems.map((item) => {
                   const Icon = item.icon;
@@ -317,6 +362,7 @@ const LifeOSShell: React.FC = () => {
         </div>
       )}
 
+      <CommandPalette open={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} />
       <FloatingAIOrb />
       <MiniPlayer />
     </div>

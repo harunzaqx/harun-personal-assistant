@@ -7,10 +7,12 @@ import {
   Compass,
   Film,
   GraduationCap,
+  MessageSquareQuote,
   Music2,
   PhoneCall,
   Plus,
   Shield,
+  ShoppingBag,
   Sparkles,
   Wallet,
 } from 'lucide-react';
@@ -259,6 +261,89 @@ export const DashboardView: React.FC = () => {
             );
           })}
         </div>
+      </div>
+
+      {/* What They Say + Have to Buy Compact Widgets */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <button
+          type="button"
+          onClick={() => setActiveView('what_they_say')}
+          className="glass-panel rounded-2xl p-5 text-left tactile-card space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-display font-bold text-white text-base flex items-center gap-2">
+              <MessageSquareQuote className="w-4 h-4 text-[#00F0FF]" /> What They Say to Me
+            </div>
+            <span className="text-xs font-mono text-[#00F0FF]">
+              {(vault.whatTheySay || []).length} logs →
+            </span>
+          </div>
+          {(vault.whatTheySay || [])[0] ? (
+            <div className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-[#F5B041]">
+                  {vault.whatTheySay[0].personName} · {vault.whatTheySay[0].relationship}
+                </span>
+                <span className="text-slate-400 font-mono">{vault.whatTheySay[0].date}</span>
+              </div>
+              <div className="text-xs text-slate-200 line-clamp-2">“{vault.whatTheySay[0].content}”</div>
+            </div>
+          ) : (
+            <div className="text-xs text-slate-400">
+              Record spoken words, promises, and behaviors with person timelines &amp; Spruce AI insight.
+            </div>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveView('have_to_buy')}
+          className="glass-panel rounded-2xl p-5 text-left tactile-card space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-display font-bold text-white text-base flex items-center gap-2">
+              <ShoppingBag className="w-4 h-4 text-[#F5B041]" /> Have to Buy Roadmap
+            </div>
+            <span className="text-xs font-mono text-[#F5B041]">
+              {(vault.haveToBuy || []).filter((i) => !i.purchased).length} active →
+            </span>
+          </div>
+          {(() => {
+            const nextBuy = (vault.haveToBuy || []).find((i) => !i.purchased);
+            if (!nextBuy) {
+              return (
+                <div className="text-xs text-slate-400">
+                  Plan short-term, monthly &amp; yearly purchases with auto-calculated savings rates.
+                </div>
+              );
+            }
+            const pct =
+              nextBuy.estimatedCost > 0
+                ? Math.min(100, Math.round((nextBuy.savedSoFar / nextBuy.estimatedCost) * 100))
+                : 100;
+            const rem = Math.max(0, nextBuy.estimatedCost - nextBuy.savedSoFar);
+            return (
+              <div className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-white truncate">{nextBuy.itemName}</span>
+                  <span className="font-mono text-[#00F0FF] shrink-0">
+                    {rem.toLocaleString()} {nextBuy.currency} left
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-[#00F0FF] to-[#F5B041]"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <div className="text-[11px] text-slate-400 flex justify-between">
+                  <span>{nextBuy.targetTimeline}</span>
+                  <span className="font-mono">{pct}% saved</span>
+                </div>
+              </div>
+            );
+          })()}
+        </button>
       </div>
 
       {/* Top 4 Weakest/Strongest Subject Glance */}

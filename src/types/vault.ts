@@ -8,6 +8,8 @@ export type ViewId =
   | 'discovery'
   | 'mirror'
   | 'finance'
+  | 'what_they_say'
+  | 'have_to_buy'
   | 'settings'
   | 'admin';
 
@@ -53,9 +55,20 @@ export interface SecurityVaultState {
   bannedDevices: BannedDeviceEntry[];
 }
 
+export type AssessmentCategory =
+  | 'Quiz / Class Test'
+  | 'Midterm Exam'
+  | 'Assignment / Project'
+  | 'Class Work'
+  | 'Exercise Book Mark'
+  | 'Make-Up / Participation Mark'
+  | 'Final Exam'
+  | 'Custom / Other';
+
 export interface ScoreLogEntry {
   id: string;
   label: string;
+  category?: AssessmentCategory;
   earned: number;
   possible: number;
   date: string;
@@ -414,6 +427,50 @@ export interface SettingsState {
   spruceVoiceName: string;
 }
 
+export type WhatTheySayRecordType =
+  | 'Spoken Words / Quote'
+  | 'Action / Behavior'
+  | 'Promise Made';
+
+export type WhatTheySayImpactTag =
+  | 'Inspiring Wisdom'
+  | 'Hurtful / Lesson Learned'
+  | 'Promise to Remember'
+  | 'Constructive Advice'
+  | 'Warning / Red Flag';
+
+export interface WhatTheySayEntry {
+  id: string;
+  personName: string;
+  relationship: string;
+  recordType: WhatTheySayRecordType;
+  content: string;
+  impactTag: WhatTheySayImpactTag;
+  reflection: string;
+  date: string;
+  createdAt: string;
+}
+
+export type BuyHorizon = 'short_term' | 'within_months' | 'within_years';
+export type BuyPriority = 'Essential Need' | 'High Priority' | 'Dream Upgrade';
+
+export interface HaveToBuyItem {
+  id: string;
+  horizon: BuyHorizon;
+  itemName: string;
+  category: string;
+  estimatedCost: number;
+  currency: 'ETB' | 'USD';
+  priority: BuyPriority;
+  targetTimeline: string;
+  targetDaysEstimate?: number;
+  howToBuyPlan: string;
+  savedSoFar: number;
+  purchased: boolean;
+  purchasedAt?: string;
+  createdAt: string;
+}
+
 export interface VaultData {
   schemaVersion: number;
   lastBackupAt: string;
@@ -446,6 +503,8 @@ export interface VaultData {
   finance: FinanceState;
   shadowVault: ShadowVaultState;
   mirror: LifeMirrorState;
+  whatTheySay: WhatTheySayEntry[];
+  haveToBuy: HaveToBuyItem[];
   settings: SettingsState;
   security?: SecurityVaultState;
 }

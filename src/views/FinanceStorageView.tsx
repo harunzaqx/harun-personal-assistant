@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Cloud, CreditCard, DollarSign, HardDrive, Plus, ShieldCheck, Smartphone, TrendingUp, Wallet } from 'lucide-react';
+import { Cloud, CreditCard, DollarSign, HardDrive, Plus, ShieldCheck, ShoppingBag, Smartphone, TrendingUp, Wallet } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
 import { PaymentMethodVaultItem } from '../types/vault';
+import { HaveToBuyView } from './HaveToBuyView';
 import { SoundFX } from '../utils/soundfx';
 
 export const FinanceStorageView: React.FC = () => {
   const { vault, user, updateVault, metrics } = useVault();
-  const [tab, setTab] = useState<'budget' | 'tools' | 'cloud'>('budget');
+  const [tab, setTab] = useState<'budget' | 'buy' | 'tools' | 'cloud'>('budget');
 
   // Transaction form
   const [txType, setTxType] = useState<'expense' | 'income'>('expense');
@@ -119,6 +120,7 @@ export const FinanceStorageView: React.FC = () => {
       <div className="flex flex-wrap gap-2">
         {[
           { id: 'budget', label: 'Budget, Wallets & Chart', icon: Wallet },
+          { id: 'buy', label: 'Have to Buy Roadmap', icon: ShoppingBag },
           { id: 'tools', label: 'Savings, Debts & Splitter', icon: DollarSign },
           { id: 'cloud', label: 'Cloud Storage & Auto-Extend', icon: Cloud },
         ].map((t) => {
@@ -214,6 +216,9 @@ export const FinanceStorageView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* TAB: HAVE TO BUY ACQUISITION PLANNER */}
+      {tab === 'buy' && <HaveToBuyView embedded />}
 
       {/* TAB 2: COMPOUND FORECASTER, DEBTS, TELECOM & SPLITTER */}
       {tab === 'tools' && (
