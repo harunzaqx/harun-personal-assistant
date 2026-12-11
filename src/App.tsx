@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   Lock,
   Menu,
+  MonitorSmartphone,
   MoonStar,
   Music2,
   Settings,
@@ -64,6 +65,8 @@ const LifeOSShell: React.FC = () => {
     updateVault,
     isPrivacyBlurred,
     pendingApprovalCount,
+    activeDevicesCount,
+    openDevicesManager,
   } = useVault();
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -147,6 +150,17 @@ const LifeOSShell: React.FC = () => {
               {pendingApprovalCount > 0 && <span>({pendingApprovalCount})</span>}
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={openDevicesManager}
+            title="Active Devices Manager"
+            className="min-w-[40px] min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-emerald-500/12 border border-emerald-400/35 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap hover:bg-emerald-500/20 transition"
+          >
+            <MonitorSmartphone className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden md:inline">Devices:</span>
+            <span className="font-mono">{activeDevicesCount} Active</span>
+          </button>
 
           <button
             type="button"

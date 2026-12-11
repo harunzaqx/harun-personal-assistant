@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, Download, HardDrive, ShieldAlert, Unlock, UserCheck, UserX } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
-import { fetchWithTimeout } from '../utils/safeWeb';
-import { getLocalUsers, isJsonResponse } from '../utils/localAuth';
+import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
+import { SecurityAuthEngine } from '../utils/SecurityAuthEngine';
 
 interface AdminUserRow {
   id: string;
@@ -44,7 +44,7 @@ export const AdminPanel: React.FC = () => {
         });
         setQuotaMap(q);
       } else if (token.startsWith('local_') || !isJsonResponse(res)) {
-        const localRows: AdminUserRow[] = getLocalUsers().map((u) => ({
+        const localRows: AdminUserRow[] = SecurityAuthEngine.getLocalUsers().map((u) => ({
           id: u.id,
           fullName: u.fullName,
           username: u.username,
@@ -101,6 +101,30 @@ export const AdminPanel: React.FC = () => {
         timeoutMs: 8000,
       });
       if (!res.ok || !isJsonResponse(res)) {
+        if (token.startsWith('local_') || !isJsonResponse(res)) {
+          const target = SecurityAuthEngine.getLocalUsers().find((u) => u.id === targetUserId);
+          if (target && target.role !== 'owner') {
+            SecurityAuthEngine.upsertLocalUser({
+              ...target,
+              status:
+                action === 'approve'
+                  ? 'approved'
+                  : action === 'reject'
+                  ? 'rejected'
+                  : action === 'suspend'
+                  ? 'suspended'
+                  : target.status,
+              storageQuotaMb:
+                action === 'approve' || action === 'quota'
+                  ? Math.max(50, quotaMap[targetUserId] || target.storageQuotaMb || 250)
+                  : target.storageQuotaMb,
+            });
+            SoundFX.chime();
+            await loadUsers();
+            await refreshPendingCount();
+            return;
+          }
+        }
         setAdminError('Remote admin server is unavailable in local/static mode.');
         return;
       }

@@ -22,6 +22,37 @@ export interface UserProfile {
   createdAt: string;
 }
 
+export interface DeviceRecord {
+  deviceId: string;
+  deviceName: string;
+  osBrowser: string;
+  platformType: 'mobile' | 'tablet' | 'desktop';
+  userId: string;
+  username: string;
+  userFullName: string;
+  role: 'owner' | 'member';
+  firstSeenAt: string;
+  lastActiveAt: string;
+  loginCount: number;
+  status: 'active' | 'logged_out' | 'banned';
+  trusted: boolean;
+  isPrimary?: boolean;
+  activeSessionId: string | null;
+  bannedAt?: string;
+  banReason?: string;
+}
+
+export interface BannedDeviceEntry {
+  deviceId: string;
+  deviceName?: string;
+  bannedAt: string;
+  reason: string;
+}
+
+export interface SecurityVaultState {
+  bannedDevices: BannedDeviceEntry[];
+}
+
 export interface ScoreLogEntry {
   id: string;
   label: string;
@@ -416,4 +447,5 @@ export interface VaultData {
   shadowVault: ShadowVaultState;
   mirror: LifeMirrorState;
   settings: SettingsState;
+  security?: SecurityVaultState;
 }

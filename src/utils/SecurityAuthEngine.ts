@@ -1,0 +1,1621 @@
+import {
+  EncryptedBlob,
+  decryptVaultJson,
+  deriveAuthAndVaultKeys,
+  encryptVaultJson,
+  generate12WordRecoveryKey,
+  generate6DigitPin,
+  generateSaltHex,
+  sha256Hex,
+} from './crypto';
+import { createInitialVault, migrateVaultSchema } from '../data/seedData';
+import { BannedDeviceEntry, DeviceRecord, UserProfile, VaultData } from '../types/vault';
+import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageRemove, safeStorageSet } from './safeWeb';
+
+export const OWNER_INIT_STORAGE_KEY = 'harun_owner_initialized';
+export const OWNER_PROFILE_STORAGE_KEY = 'harun_owner_profile';
+export const TRUSTED_DEVICE_STORAGE_KEY = 'harun_trusted_device';
+export const LOCAL_USERS_STORAGE_KEY = 'harun_local_users';
+export const DEVICE_ID_STORAGE_KEY = 'harun_device_id';
+export const DEVICE_REGISTRY_STORAGE_KEY = 'harun_device_registry';
+export const BANNED_DEVICES_STORAGE_KEY = 'harun_banned_devices';
+export const ACTIVE_SESSION_ID_STORAGE_KEY = 'harun_active_session_id';
+
+export const BANNED_DEVICE_ERROR = 'Access Blocked: This device has been banned by the Administrator';
+
+export interface LocalUserCredentialRecord {
+  id: string;
+  fullName: string;
+  username: string;
+  email: string;
+  role: 'owner' | 'member';
+  status: 'approved' | 'pending' | 'rejected' | 'suspended';
+  salt: string;
+  authVerifier: string;
+  recoveryKeyHash: string;
+  pinHash: string;
+  secQ1: string;
+  secA1Hash: string;
+  secQ2: string;
+  secA2Hash: string;
+  storageQuotaMb: number;
+  createdAt: string;
+  needsFirstLocalBind?: boolean;
+}
+
+export interface LifeOsBackupPackage {
+  format?: string;
+  exportedAt?: string;
+  ownerProfile?: {
+    id?: string;
+    fullName?: string;
+    username?: string;
+    email?: string;
+  };
+  credentials?: Partial<LocalUserCredentialRecord> & {
+    pbkdf2Hash?: string;
+  };
+  encryptedVault?: EncryptedBlob;
+  user?: Partial<LocalUserCredentialRecord> & {
+    pbkdf2Hash?: string;
+  };
+  vault?: EncryptedBlob;
+}
+
+export interface DeviceProfileMeta {
+  deviceId: string;
+  deviceName: string;
+  osBrowser: string;
+  platformType: 'mobile' | 'tablet' | 'desktop';
+}
+
+export interface OwnerInitParams {
+  fullName: string;
+  username: string;
+  email: string;
+  password: string;
+  secQ1: string;
+  secA1: string;
+  secQ2: string;
+  secA2: string;
+}
+
+export interface OwnerInitResult {
+  user: UserProfile;
+  token: string;
+  vaultKey: CryptoKey;
+  initialVault: VaultData;
+  words: string;
+  pin: string;
+  secQ1: string;
+  secQ2: string;
+}
+
+export interface PublicRegisterParams {
+  fullName: string;
+  username: string;
+  email: string;
+  password: string;
+  secQ1: string;
+  secA1: string;
+  secQ2: string;
+  secA2: string;
+  noteToHarun: string;
+}
+
+export interface BootstrapResult {
+  hasOwner: boolean;
+  pendingCount: number;
+  isBanned: boolean;
+  banReason: string;
+  currentDeviceId: string;
+  activeDevicesCount: number;
+}
+
+function createUniqueId(prefix = 'usr'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${generateSaltHex(8)}`;
+}
+
+// ==================== DEVICE FINGERPRINTING & REGISTRY STORAGE ====================
+
+export function getCurrentDeviceId(): string {
+  const existing = safeStorageGet(DEVICE_ID_STORAGE_KEY);
+  if (existing && existing.trim()) return existing.trim();
+  const created = createUniqueId('dev');
+  safeStorageSet(DEVICE_ID_STORAGE_KEY, created);
+  return created;
+}
+
+export function detectDeviceProfile(): DeviceProfileMeta {
+  const deviceId = getCurrentDeviceId();
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const platform = typeof navigator !== 'undefined' ? navigator.platform || '' : '';
+  const touchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0;
+
+  let os = 'Unknown OS';
+  let platformType: 'mobile' | 'tablet' | 'desktop' = 'desktop';
+
+  if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && touchPoints > 1)) {
+    os = 'iPadOS';
+    platformType = 'tablet';
+  } else if (/iPhone|iPod/i.test(ua)) {
+    os = 'iPhone';
+    platformType = 'mobile';
+  } else if (/Android/i.test(ua)) {
+    os = 'Android';
+    platformType = /Mobile/i.test(ua) ? 'mobile' : 'tablet';
+  } else if (/Windows/i.test(ua) || /Win/i.test(platform)) {
+    os = 'Windows';
+    platformType = 'desktop';
+  } else if (/Mac/i.test(ua) || /Mac/i.test(platform)) {
+    os = 'macOS';
+    platformType = 'desktop';
+  } else if (/Linux/i.test(ua) || /X11/i.test(ua)) {
+    os = 'Linux';
+    platformType = 'desktop';
+  }
+
+  let browser = 'Browser';
+  if (/Edg\//i.test(ua)) browser = 'Edge';
+  else if (/OPR\//i.test(ua) || /Opera/i.test(ua)) browser = 'Opera';
+  else if (/SamsungBrowser/i.test(ua)) browser = 'Samsung Internet';
+  else if (/CriOS|Chrome\//i.test(ua)) browser = 'Chrome';
+  else if (/FxiOS|Firefox\//i.test(ua)) browser = 'Firefox';
+  else if (/Safari\//i.test(ua)) browser = 'Safari';
+
+  const formFactor = platformType === 'mobile' ? 'Mobile' : platformType === 'tablet' ? 'Tablet' : 'Desktop';
+  const osBrowser = `${os} ${browser} — ${formFactor}`;
+
+  return {
+    deviceId,
+    deviceName: osBrowser,
+    osBrowser,
+    platformType,
+  };
+}
+
+function readLocalDevices(): DeviceRecord[] {
+  const raw = safeStorageGet(DEVICE_REGISTRY_STORAGE_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as DeviceRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalDevices(devices: DeviceRecord[]): void {
+  safeStorageSet(DEVICE_REGISTRY_STORAGE_KEY, JSON.stringify(devices));
+}
+
+function readLocalBannedDevices(): BannedDeviceEntry[] {
+  const raw = safeStorageGet(BANNED_DEVICES_STORAGE_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as BannedDeviceEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalBannedDevices(entries: BannedDeviceEntry[]): void {
+  safeStorageSet(BANNED_DEVICES_STORAGE_KEY, JSON.stringify(entries));
+}
+
+export function getLocalBannedDevice(deviceId = getCurrentDeviceId()): BannedDeviceEntry | undefined {
+  return readLocalBannedDevices().find((b) => b.deviceId === deviceId);
+}
+
+// ==================== USER CREDENTIAL LOCAL STORE ====================
+
+export function getLocalUsers(): LocalUserCredentialRecord[] {
+  const raw = safeStorageGet(LOCAL_USERS_STORAGE_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as LocalUserCredentialRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalUsers(users: LocalUserCredentialRecord[]): void {
+  safeStorageSet(LOCAL_USERS_STORAGE_KEY, JSON.stringify(users));
+}
+
+export function upsertLocalUser(record: LocalUserCredentialRecord): void {
+  const list = getLocalUsers();
+  const idx = list.findIndex(
+    (u) =>
+      u.id === record.id ||
+      u.email.toLowerCase() === record.email.toLowerCase() ||
+      u.username.toLowerCase() === record.username.toLowerCase()
+  );
+  if (idx >= 0) {
+    list[idx] = { ...list[idx], ...record };
+  } else {
+    list.push(record);
+  }
+  saveLocalUsers(list);
+}
+
+export function findLocalUser(identifier: string): LocalUserCredentialRecord | undefined {
+  const q = identifier.trim().toLowerCase();
+  if (!q) return undefined;
+  return getLocalUsers().find((u) => u.email.toLowerCase() === q || u.username.toLowerCase() === q);
+}
+
+export function getLocalOwner(): LocalUserCredentialRecord | undefined {
+  return getLocalUsers().find((u) => u.role === 'owner');
+}
+
+// ==================== DEVICE SESSION REGISTRATION ====================
+
+function upsertLocalDeviceSession(params: {
+  user: Pick<UserProfile, 'id' | 'username' | 'fullName' | 'role'>;
+  sessionId: string | null;
+  status: 'active' | 'logged_out' | 'banned';
+  trusted: boolean;
+  isPrimary?: boolean;
+  incrementLoginCount?: boolean;
+}): DeviceRecord {
+  const meta = detectDeviceProfile();
+  const devices = readLocalDevices();
+  const now = new Date().toISOString();
+  const idx = devices.findIndex((d) => d.deviceId === meta.deviceId);
+  const existing = idx >= 0 ? devices[idx] : null;
+
+  // Never override banned status accidentally during a normal registration write
+  const banned = getLocalBannedDevice(meta.deviceId);
+  const resolvedStatus = banned ? 'banned' : params.status;
+
+  const updated: DeviceRecord = {
+    deviceId: meta.deviceId,
+    deviceName: existing?.deviceName || (params.isPrimary ? `${meta.osBrowser} (Primary)` : meta.deviceName),
+    osBrowser: meta.osBrowser,
+    platformType: meta.platformType,
+    userId: params.user.id,
+    username: params.user.username,
+    userFullName: params.user.fullName,
+    role: params.user.role,
+    firstSeenAt: existing?.firstSeenAt || now,
+    lastActiveAt: now,
+    loginCount: (existing?.loginCount || 0) + (params.incrementLoginCount ? 1 : 0),
+    status: resolvedStatus,
+    trusted: existing?.trusted ?? params.trusted,
+    isPrimary: existing?.isPrimary ?? params.isPrimary ?? false,
+    activeSessionId: resolvedStatus === 'active' ? params.sessionId : null,
+    bannedAt: banned?.bannedAt || existing?.bannedAt,
+    banReason: banned?.reason || existing?.banReason,
+  };
+
+  if (idx >= 0) {
+    devices[idx] = updated;
+  } else {
+    devices.unshift(updated);
+  }
+  writeLocalDevices(devices);
+
+  if (resolvedStatus === 'active' && params.sessionId) {
+    try {
+      sessionStorage.setItem(ACTIVE_SESSION_ID_STORAGE_KEY, params.sessionId);
+    } catch {
+      // ignore sessionStorage error
+    }
+  }
+  return updated;
+}
+
+// ==================== BACKUP IMPORT & CACHE WIPE ====================
+
+export function importBackupPackageToLocalStorage(rawText: string): {
+  user: LocalUserCredentialRecord;
+  encryptedVault: EncryptedBlob;
+  hasFullCredentials: boolean;
+} {
+  const pkg = JSON.parse(rawText) as LifeOsBackupPackage;
+  const encVault = pkg.encryptedVault || pkg.vault;
+  const prof = pkg.ownerProfile || pkg.user;
+  const creds = pkg.credentials || pkg.user;
+
+  if (!encVault || !encVault.iv || !encVault.ciphertext || !prof) {
+    throw new Error('Unrecognized .lifeos / .json vault backup format.');
+  }
+
+  const fullName = (creds?.fullName || prof.fullName || 'Owner').trim();
+  const username = (creds?.username || prof.username || 'owner').trim();
+  const email = (creds?.email || prof.email || '').trim().toLowerCase();
+  const id = (creds?.id || prof.id || createUniqueId('usr')).trim();
+
+  const salt = creds?.salt || '';
+  const authVerifier = creds?.authVerifier || creds?.pbkdf2Hash || '';
+  const hasFullCredentials = Boolean(salt && authVerifier);
+
+  const record: LocalUserCredentialRecord = {
+    id,
+    fullName,
+    username,
+    email,
+    role: 'owner',
+    status: 'approved',
+    salt,
+    authVerifier,
+    recoveryKeyHash: creds?.recoveryKeyHash || '',
+    pinHash: creds?.pinHash || '',
+    secQ1: creds?.secQ1 || 'What city were you born in?',
+    secA1Hash: creds?.secA1Hash || '',
+    secQ2: creds?.secQ2 || 'What is your childhood nickname?',
+    secA2Hash: creds?.secA2Hash || '',
+    storageQuotaMb: creds?.storageQuotaMb || 1024,
+    createdAt: creds?.createdAt || pkg.exportedAt || new Date().toISOString(),
+    needsFirstLocalBind: !hasFullCredentials,
+  };
+
+  const others = getLocalUsers().filter((u) => u.role !== 'owner' && u.id !== record.id);
+  saveLocalUsers([record, ...others]);
+
+  safeStorageSet(`vault_${record.id}`, JSON.stringify(encVault));
+  safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
+  safeStorageSet(
+    OWNER_PROFILE_STORAGE_KEY,
+    JSON.stringify({
+      id: record.id,
+      fullName: record.fullName,
+      username: record.username,
+      email: record.email,
+      initializedAt: record.createdAt,
+    })
+  );
+
+  return {
+    user: record,
+    encryptedVault: encVault,
+    hasFullCredentials,
+  };
+}
+
+export function wipeAllLocalAuthAndVaultStorage(options: { includeDeviceBans?: boolean } = {}): void {
+  const preserveDeviceId = safeStorageGet(DEVICE_ID_STORAGE_KEY);
+  const preserveBanned = options.includeDeviceBans ? null : safeStorageGet(BANNED_DEVICES_STORAGE_KEY);
+  const preserveDevices = options.includeDeviceBans ? null : safeStorageGet(DEVICE_REGISTRY_STORAGE_KEY);
+
+  const explicitKeys = [
+    OWNER_INIT_STORAGE_KEY,
+    OWNER_PROFILE_STORAGE_KEY,
+    TRUSTED_DEVICE_STORAGE_KEY,
+    LOCAL_USERS_STORAGE_KEY,
+    'ownerProfile',
+    'pendingUsers',
+    'failedAttempts',
+    'lifeos_vault',
+  ];
+
+  for (const key of explicitKeys) {
+    safeStorageRemove(key);
+  }
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const toDelete: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (!k) continue;
+        if (
+          k.startsWith('vault_') ||
+          k.startsWith('harun_') ||
+          k.startsWith('auth_') ||
+          k.includes('ownerProfile') ||
+          k.includes('pendingUsers') ||
+          k.includes('failedAttempts')
+        ) {
+          toDelete.push(k);
+        }
+      }
+      for (const k of toDelete) {
+        window.localStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // ignore storage restriction
+  }
+
+  if (preserveDeviceId) {
+    safeStorageSet(DEVICE_ID_STORAGE_KEY, preserveDeviceId);
+  }
+  if (!options.includeDeviceBans) {
+    if (preserveBanned) safeStorageSet(BANNED_DEVICES_STORAGE_KEY, preserveBanned);
+    if (preserveDevices) safeStorageSet(DEVICE_REGISTRY_STORAGE_KEY, preserveDevices);
+  }
+
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.clear();
+    }
+  } catch {
+    // ignore sessionStorage restriction
+  }
+}
+
+// ==================== UNIFIED SECURITY AUTH ENGINE ====================
+
+export const SecurityAuthEngine = {
+  getCurrentDeviceId,
+  detectDeviceProfile,
+  getLocalUsers,
+  findLocalUser,
+  getLocalOwner,
+  upsertLocalUser,
+  importLifeOsBackup: importBackupPackageToLocalStorage,
+  clearCachedAuthOnly: () => wipeAllLocalAuthAndVaultStorage({ includeDeviceBans: false }),
+  wipeAllLocalIncludingDevices: () => wipeAllLocalAuthAndVaultStorage({ includeDeviceBans: true }),
+
+  async checkCurrentDeviceBan(): Promise<{ isBanned: boolean; reason: string; deviceId: string }> {
+    const deviceId = getCurrentDeviceId();
+    const localBan = getLocalBannedDevice(deviceId);
+    if (localBan) {
+      return { isBanned: true, reason: localBan.reason || BANNED_DEVICE_ERROR, deviceId };
+    }
+    try {
+      const res = await fetchWithTimeout(`/api/auth/device-status?deviceId=${encodeURIComponent(deviceId)}`, {
+        timeoutMs: 4000,
+      });
+      if (res.ok && isJsonResponse(res)) {
+        const data = (await res.json()) as { isBanned?: boolean; reason?: string };
+        if (data.isBanned) {
+          const reason = data.reason || BANNED_DEVICE_ERROR;
+          const entries = readLocalBannedDevices();
+          if (!entries.some((e) => e.deviceId === deviceId)) {
+            entries.push({ deviceId, bannedAt: new Date().toISOString(), reason });
+            writeLocalBannedDevices(entries);
+          }
+          return { isBanned: true, reason, deviceId };
+        }
+      }
+    } catch {
+      // static / offline mode relies on local ban check
+    }
+    return { isBanned: false, reason: '', deviceId };
+  },
+
+  async bootstrap(): Promise<BootstrapResult> {
+    const deviceId = getCurrentDeviceId();
+    const localBan = getLocalBannedDevice(deviceId);
+
+    try {
+      const res = await fetchWithTimeout(`/api/auth/bootstrap?deviceId=${encodeURIComponent(deviceId)}`, {
+        timeoutMs: 5000,
+      });
+      if (res.ok && isJsonResponse(res)) {
+        const d = (await res.json()) as {
+          hasOwner?: boolean;
+          pendingCount?: number;
+          isBanned?: boolean;
+          banReason?: string;
+          activeDevicesCount?: number;
+        };
+        const serverHasOwner = Boolean(d.hasOwner);
+        const localOwner = getLocalOwner();
+        let resolvedHasOwner = serverHasOwner;
+
+        if (serverHasOwner) {
+          safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
+        } else if (localOwner) {
+          resolvedHasOwner = true;
+          safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
+        } else {
+          resolvedHasOwner = false;
+          safeStorageRemove(OWNER_INIT_STORAGE_KEY);
+          safeStorageRemove(OWNER_PROFILE_STORAGE_KEY);
+        }
+
+        const isBanned = Boolean(localBan || d.isBanned);
+        if (d.isBanned && !localBan) {
+          const entries = readLocalBannedDevices();
+          entries.push({
+            deviceId,
+            bannedAt: new Date().toISOString(),
+            reason: d.banReason || BANNED_DEVICE_ERROR,
+          });
+          writeLocalBannedDevices(entries);
+        }
+
+        const localActive = readLocalDevices().filter((dev) => dev.status === 'active').length;
+        return {
+          hasOwner: resolvedHasOwner,
+          pendingCount: d.pendingCount || 0,
+          isBanned,
+          banReason: localBan?.reason || d.banReason || BANNED_DEVICE_ERROR,
+          currentDeviceId: deviceId,
+          activeDevicesCount: Math.max(d.activeDevicesCount || 0, localActive),
+        };
+      }
+    } catch {
+      // static Vercel / offline fallback
+    }
+
+    const localOwnerFlag = Boolean(
+      getLocalOwner() || (safeStorageGet(OWNER_INIT_STORAGE_KEY) && safeStorageGet(OWNER_PROFILE_STORAGE_KEY))
+    );
+    const localActive = readLocalDevices().filter((dev) => dev.status === 'active').length;
+    const localPending = getLocalUsers().filter((u) => u.status === 'pending').length;
+
+    return {
+      hasOwner: localOwnerFlag,
+      pendingCount: localPending,
+      isBanned: Boolean(localBan),
+      banReason: localBan?.reason || BANNED_DEVICE_ERROR,
+      currentDeviceId: deviceId,
+      activeDevicesCount: localActive,
+    };
+  },
+
+  async initializeOwner(params: OwnerInitParams): Promise<OwnerInitResult> {
+    const banStatus = await this.checkCurrentDeviceBan();
+    if (banStatus.isBanned) {
+      throw new Error(BANNED_DEVICE_ERROR);
+    }
+
+    const deviceMeta = detectDeviceProfile();
+    const sessionId = createUniqueId('sess');
+
+    // Step 1: Rock-solid browser-safe Web Crypto (PBKDF2 100k SHA-256 + AES-256-GCM + fallback)
+    const salt = generateSaltHex(16);
+    const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(params.password, salt);
+    const words = generate12WordRecoveryKey();
+    const pin = generate6DigitPin();
+    const recoveryKeyHash = await sha256Hex(words.trim().toLowerCase());
+    const pinHash = await sha256Hex(pin);
+    const secA1Hash = await sha256Hex(params.secA1.trim().toLowerCase());
+    const secA2Hash = await sha256Hex(params.secA2.trim().toLowerCase());
+
+    const initialVault = createInitialVault(params.fullName.trim());
+    const encrypted = await encryptVaultJson(initialVault, vaultKey, initialVault.schemaVersion);
+
+    let userId = createUniqueId('usr');
+    let sessionToken = `local_${generateSaltHex(16)}`;
+    let finalFullName = params.fullName.trim();
+    let finalUsername = params.username.trim();
+    let finalEmail = params.email.trim().toLowerCase();
+    let storageQuotaMb = 1024;
+
+    // Step 2: Sync with Express API if available, otherwise proceed seamlessly on static Vercel
+    try {
+      const res = await fetchWithTimeout('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: finalFullName,
+          username: finalUsername,
+          email: finalEmail,
+          salt,
+          authVerifier,
+          recoveryKeyHash,
+          pinHash,
+          secQ1: params.secQ1.trim(),
+          secA1Hash,
+          secQ2: params.secQ2.trim(),
+          secA2Hash,
+          noteToHarun: 'Initial Owner Vault Setup',
+          device: {
+            ...deviceMeta,
+            sessionId,
+            trusted: true,
+            isPrimary: true,
+          },
+        }),
+        timeoutMs: 8000,
+      });
+
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as {
+          id?: string;
+          token?: string | null;
+          fullName?: string;
+          username?: string;
+          email?: string;
+          storageQuotaMb?: number;
+          error?: string;
+        };
+
+        if (!res.ok || !data.id || !data.token) {
+          throw new Error(data.error || 'Could not initialize Owner Vault.');
+        }
+
+        userId = data.id;
+        sessionToken = data.token;
+        finalFullName = data.fullName || finalFullName;
+        finalUsername = data.username || finalUsername;
+        finalEmail = (data.email || finalEmail).toLowerCase();
+        storageQuotaMb = data.storageQuotaMb || 1024;
+
+        await fetchWithTimeout(`/api/vault/${encodeURIComponent(userId)}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify(encrypted),
+          timeoutMs: 8000,
+        }).catch(() => {});
+      }
+    } catch (err) {
+      if (err instanceof Error && (err.message.includes('already exists') || err.message.includes('banned'))) {
+        throw err;
+      }
+      // Static domain (Vercel) fallback continues locally
+    }
+
+    const createdAt = new Date().toISOString();
+    const localRecord: LocalUserCredentialRecord = {
+      id: userId,
+      fullName: finalFullName,
+      username: finalUsername,
+      email: finalEmail,
+      role: 'owner',
+      status: 'approved',
+      salt,
+      authVerifier,
+      recoveryKeyHash,
+      pinHash,
+      secQ1: params.secQ1.trim(),
+      secA1Hash,
+      secQ2: params.secQ2.trim(),
+      secA2Hash,
+      storageQuotaMb,
+      createdAt,
+    };
+    upsertLocalUser(localRecord);
+    safeStorageSet(`vault_${userId}`, JSON.stringify(encrypted));
+    safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
+    safeStorageSet(
+      OWNER_PROFILE_STORAGE_KEY,
+      JSON.stringify({
+        id: userId,
+        fullName: finalFullName,
+        username: finalUsername,
+        email: finalEmail,
+        initializedAt: createdAt,
+      })
+    );
+
+    const ownerUser: UserProfile = {
+      id: userId,
+      fullName: finalFullName,
+      username: finalUsername,
+      email: finalEmail,
+      role: 'owner',
+      status: 'approved',
+      storageQuotaMb,
+      createdAt,
+    };
+
+    // Immediately register Device #1 (Primary Owner Device)
+    upsertLocalDeviceSession({
+      user: ownerUser,
+      sessionId,
+      status: 'active',
+      trusted: true,
+      isPrimary: true,
+      incrementLoginCount: true,
+    });
+
+    return {
+      user: ownerUser,
+      token: sessionToken,
+      vaultKey,
+      initialVault,
+      words,
+      pin,
+      secQ1: params.secQ1.trim(),
+      secQ2: params.secQ2.trim(),
+    };
+  },
+
+  async login(
+    identifier: string,
+    password: string,
+    trustedDevice: boolean
+  ): Promise<{ user: UserProfile; token: string; vaultKey: CryptoKey; preloadedVault?: VaultData }> {
+    // Enforce ban gate FIRST before credential lookup
+    const banStatus = await this.checkCurrentDeviceBan();
+    if (banStatus.isBanned) {
+      throw new Error(BANNED_DEVICE_ERROR);
+    }
+
+    const deviceMeta = detectDeviceProfile();
+    const sessionId = createUniqueId('sess');
+    let usedBackend = false;
+
+    try {
+      const initRes = await fetchWithTimeout('/api/auth/login-init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, deviceId: deviceMeta.deviceId }),
+        timeoutMs: 7000,
+      });
+
+      if (isJsonResponse(initRes)) {
+        const initData = (await initRes.json()) as {
+          id?: string;
+          salt?: string;
+          secQ1?: string;
+          secQ2?: string;
+          error?: string;
+          banned?: boolean;
+        };
+
+        if (initRes.status === 403 && initData.banned) {
+          throw new Error(BANNED_DEVICE_ERROR);
+        }
+
+        if (initRes.ok && initData.id && initData.salt) {
+          usedBackend = true;
+          const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(password, initData.salt);
+          const verifyRes = await fetchWithTimeout('/api/auth/login-verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: initData.id,
+              authVerifier,
+              device: {
+                ...deviceMeta,
+                sessionId,
+                trusted: trustedDevice,
+              },
+            }),
+            timeoutMs: 7000,
+          });
+
+          if (isJsonResponse(verifyRes)) {
+            const verifyData = (await verifyRes.json()) as {
+              token?: string;
+              user?: UserProfile;
+              error?: string;
+              banned?: boolean;
+            };
+            if (verifyRes.status === 403 && verifyData.banned) {
+              throw new Error(BANNED_DEVICE_ERROR);
+            }
+            if (!verifyRes.ok || !verifyData.token || !verifyData.user) {
+              throw new Error(verifyData.error || 'Unable to unlock vault.');
+            }
+
+            const existingLocal = findLocalUser(verifyData.user.email) || findLocalUser(verifyData.user.username);
+            upsertLocalUser({
+              id: verifyData.user.id,
+              fullName: verifyData.user.fullName,
+              username: verifyData.user.username,
+              email: verifyData.user.email,
+              role: verifyData.user.role,
+              status: verifyData.user.status,
+              salt: initData.salt,
+              authVerifier,
+              recoveryKeyHash: existingLocal?.recoveryKeyHash || '',
+              pinHash: existingLocal?.pinHash || '',
+              secQ1: initData.secQ1 || existingLocal?.secQ1 || '',
+              secA1Hash: existingLocal?.secA1Hash || '',
+              secQ2: initData.secQ2 || existingLocal?.secQ2 || '',
+              secA2Hash: existingLocal?.secA2Hash || '',
+              storageQuotaMb: verifyData.user.storageQuotaMb,
+              createdAt: verifyData.user.createdAt,
+            });
+
+            upsertLocalDeviceSession({
+              user: verifyData.user,
+              sessionId,
+              status: 'active',
+              trusted: trustedDevice,
+              isPrimary: verifyData.user.role === 'owner' && readLocalDevices().length === 0,
+              incrementLoginCount: true,
+            });
+
+            return { user: verifyData.user, token: verifyData.token, vaultKey };
+          }
+        } else if (initRes.status !== 404) {
+          throw new Error(initData.error || 'Account not found.');
+        }
+      }
+    } catch (err) {
+      if (usedBackend || (err instanceof Error && (err.message.includes('banned') || err.message.includes('Incorrect') || err.message.includes('Pending') || err.message.includes('Denied') || err.message.includes('Suspended') || err.message.includes('locked') || err.message.includes('Account not found')))) {
+        throw err;
+      }
+      // Static domain fallback continues below
+    }
+
+    const localUser = findLocalUser(identifier);
+    if (!localUser) {
+      throw new Error('Account not found.');
+    }
+    if (localUser.status === 'pending') {
+      throw new Error('Account Pending Approval — Waiting for Harun (Admin) to approve your access request.');
+    }
+    if (localUser.status === 'rejected' || localUser.status === 'suspended') {
+      throw new Error(
+        localUser.status === 'rejected' ? 'Access Denied by Administrator.' : 'Account Suspended by Administrator.'
+      );
+    }
+
+    let activeSalt = localUser.salt;
+    let vaultKey: CryptoKey;
+    let preloadedVault: VaultData | undefined;
+    let sessionToken = `local_${generateSaltHex(16)}`;
+    let profile: UserProfile = {
+      id: localUser.id,
+      fullName: localUser.fullName,
+      username: localUser.username,
+      email: localUser.email,
+      role: localUser.role,
+      status: localUser.status,
+      storageQuotaMb: localUser.storageQuotaMb,
+      createdAt: localUser.createdAt,
+    };
+
+    if (localUser.needsFirstLocalBind || !activeSalt || !localUser.authVerifier) {
+      activeSalt = generateSaltHex(16);
+      const derived = await deriveAuthAndVaultKeys(password, activeSalt);
+      vaultKey = derived.vaultKey;
+      upsertLocalUser({
+        ...localUser,
+        salt: activeSalt,
+        authVerifier: derived.authVerifier,
+        needsFirstLocalBind: false,
+      });
+
+      const rawVault = safeStorageGet(`vault_${localUser.id}`);
+      if (rawVault) {
+        try {
+          const parsedBlob = JSON.parse(rawVault) as EncryptedBlob;
+          const dec = await decryptVaultJson<Partial<VaultData>>(parsedBlob, vaultKey);
+          preloadedVault = migrateVaultSchema(dec);
+        } catch {
+          preloadedVault = createInitialVault(localUser.fullName);
+        }
+      } else {
+        preloadedVault = createInitialVault(localUser.fullName);
+      }
+
+      try {
+        const restoreRes = await fetchWithTimeout('/api/auth/restore-owner', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: localUser.id,
+            fullName: localUser.fullName,
+            username: localUser.username,
+            email: localUser.email,
+            salt: activeSalt,
+            authVerifier: derived.authVerifier,
+            recoveryKeyHash: localUser.recoveryKeyHash,
+            pinHash: localUser.pinHash,
+            secQ1: localUser.secQ1,
+            secA1Hash: localUser.secA1Hash,
+            secQ2: localUser.secQ2,
+            secA2Hash: localUser.secA2Hash,
+          }),
+          timeoutMs: 6000,
+        });
+        if (restoreRes.ok && isJsonResponse(restoreRes)) {
+          const rData = (await restoreRes.json()) as { token?: string; user?: UserProfile };
+          if (rData.token) sessionToken = rData.token;
+          if (rData.user) profile = rData.user;
+        }
+      } catch {
+        // static host fallback
+      }
+    } else {
+      const derived = await deriveAuthAndVaultKeys(password, activeSalt);
+      if (derived.authVerifier !== localUser.authVerifier) {
+        throw new Error('Incorrect master password.');
+      }
+      vaultKey = derived.vaultKey;
+    }
+
+    upsertLocalDeviceSession({
+      user: profile,
+      sessionId,
+      status: 'active',
+      trusted: trustedDevice,
+      isPrimary: profile.role === 'owner' && readLocalDevices().length === 0,
+      incrementLoginCount: true,
+    });
+
+    return { user: profile, token: sessionToken, vaultKey, preloadedVault };
+  },
+
+  async requestAccount(params: PublicRegisterParams): Promise<{
+    fullName: string;
+    username: string;
+    email: string;
+    words: string;
+    pin: string;
+    secQ1: string;
+    secQ2: string;
+  }> {
+    const banStatus = await this.checkCurrentDeviceBan();
+    if (banStatus.isBanned) {
+      throw new Error(BANNED_DEVICE_ERROR);
+    }
+
+    const deviceMeta = detectDeviceProfile();
+    const salt = generateSaltHex(16);
+    const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(params.password, salt);
+    const words = generate12WordRecoveryKey();
+    const pin = generate6DigitPin();
+    const recoveryKeyHash = await sha256Hex(words.trim().toLowerCase());
+    const pinHash = await sha256Hex(pin);
+    const secA1Hash = await sha256Hex(params.secA1.trim().toLowerCase());
+    const secA2Hash = await sha256Hex(params.secA2.trim().toLowerCase());
+
+    let userId = createUniqueId('usr');
+    let backendHandled = false;
+
+    try {
+      const res = await fetchWithTimeout('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: params.fullName.trim(),
+          username: params.username.trim(),
+          email: params.email.trim(),
+          salt,
+          authVerifier,
+          recoveryKeyHash,
+          pinHash,
+          secQ1: params.secQ1.trim(),
+          secA1Hash,
+          secQ2: params.secQ2.trim(),
+          secA2Hash,
+          noteToHarun: params.noteToHarun.trim(),
+          device: {
+            ...deviceMeta,
+            sessionId: null,
+            trusted: false,
+            isPrimary: false,
+          },
+        }),
+        timeoutMs: 8000,
+      });
+
+      if (isJsonResponse(res)) {
+        backendHandled = true;
+        const data = (await res.json()) as { id?: string; error?: string };
+        if (!res.ok || !data.id) {
+          throw new Error(data.error || 'Registration request failed.');
+        }
+        userId = data.id;
+      }
+    } catch (err) {
+      if (backendHandled || (err instanceof Error && (err.message.includes('exists') || err.message.includes('banned')))) {
+        throw err;
+      }
+    }
+
+    if (!backendHandled && (findLocalUser(params.email) || findLocalUser(params.username))) {
+      throw new Error('An account with this username or email already exists.');
+    }
+
+    const createdAt = new Date().toISOString();
+    upsertLocalUser({
+      id: userId,
+      fullName: params.fullName.trim(),
+      username: params.username.trim(),
+      email: params.email.trim().toLowerCase(),
+      role: 'member',
+      status: 'pending',
+      salt,
+      authVerifier,
+      recoveryKeyHash,
+      pinHash,
+      secQ1: params.secQ1.trim(),
+      secA1Hash,
+      secQ2: params.secQ2.trim(),
+      secA2Hash,
+      storageQuotaMb: 250,
+      createdAt,
+    });
+
+    const initial = createInitialVault(params.fullName.trim());
+    const enc = await encryptVaultJson(initial, vaultKey, initial.schemaVersion);
+    safeStorageSet(`vault_${userId}`, JSON.stringify(enc));
+
+    upsertLocalDeviceSession({
+      user: {
+        id: userId,
+        fullName: params.fullName.trim(),
+        username: params.username.trim(),
+        role: 'member',
+      },
+      sessionId: null,
+      status: 'logged_out',
+      trusted: false,
+      isPrimary: false,
+      incrementLoginCount: false,
+    });
+
+    return {
+      fullName: params.fullName.trim(),
+      username: params.username.trim(),
+      email: params.email.trim(),
+      words,
+      pin,
+      secQ1: params.secQ1.trim(),
+      secQ2: params.secQ2.trim(),
+    };
+  },
+
+  async checkApprovalStatus(
+    identifier: string
+  ): Promise<{ found: boolean; status?: string; username?: string; createdAt?: string }> {
+    try {
+      const res = await fetchWithTimeout('/api/auth/check-status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier }),
+        timeoutMs: 7000,
+      });
+      if (isJsonResponse(res)) {
+        return (await res.json()) as { found: boolean; status?: string; username?: string; createdAt?: string };
+      }
+    } catch {
+      // static fallback
+    }
+    const localUser = findLocalUser(identifier);
+    return localUser
+      ? { found: true, status: localUser.status, username: localUser.username, createdAt: localUser.createdAt }
+      : { found: false };
+  },
+
+  async lookupRecoveryQuestions(identifier: string): Promise<{ q1: string; q2: string }> {
+    try {
+      const res = await fetchWithTimeout('/api/auth/login-init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: identifier.trim(), deviceId: getCurrentDeviceId() }),
+        timeoutMs: 7000,
+      });
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as { secQ1?: string; secQ2?: string; error?: string };
+        if (res.ok) {
+          return {
+            q1: data.secQ1 || 'Security Question 1',
+            q2: data.secQ2 || 'Security Question 2',
+          };
+        }
+        if (res.status !== 404) {
+          throw new Error(data.error || 'No account found matching that email or username.');
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && !err.message.includes('fetch') && !err.message.includes('abort')) {
+        throw err;
+      }
+    }
+
+    const localUser = findLocalUser(identifier);
+    if (!localUser) {
+      throw new Error('No account found matching that email or username.');
+    }
+    return {
+      q1: localUser.secQ1 || 'Security Question 1',
+      q2: localUser.secQ2 || 'Security Question 2',
+    };
+  },
+
+  async resetPasswordWithRecovery(params: {
+    identifier: string;
+    method: 'key' | 'pin';
+    words: string;
+    pin: string;
+    ans1: string;
+    ans2: string;
+    newPassword: string;
+  }): Promise<void> {
+    const newSalt = generateSaltHex(16);
+    const { authVerifier: newAuthVerifier } = await deriveAuthAndVaultKeys(params.newPassword, newSalt);
+    const recoveryKeyHash = params.method === 'key' ? await sha256Hex(params.words.trim().toLowerCase()) : undefined;
+    const pinHash = params.method === 'pin' ? await sha256Hex(params.pin.trim()) : undefined;
+    const secA1Hash = params.method === 'pin' ? await sha256Hex(params.ans1.trim().toLowerCase()) : undefined;
+    const secA2Hash = params.method === 'pin' ? await sha256Hex(params.ans2.trim().toLowerCase()) : undefined;
+
+    let recoveredViaBackend = false;
+    try {
+      const res = await fetchWithTimeout('/api/auth/recover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          identifier: params.identifier.trim(),
+          method: params.method,
+          recoveryKeyHash,
+          pinHash,
+          secA1Hash,
+          secA2Hash,
+          newSalt,
+          newAuthVerifier,
+        }),
+        timeoutMs: 7000,
+      });
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as { ok?: boolean; error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || 'Recovery credentials did not match.');
+        }
+        recoveredViaBackend = true;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('did not match')) {
+        throw err;
+      }
+    }
+
+    const localUser = findLocalUser(params.identifier);
+    if (!recoveredViaBackend) {
+      if (!localUser) throw new Error('Account not found.');
+      const okKey = params.method === 'key' && recoveryKeyHash && localUser.recoveryKeyHash === recoveryKeyHash;
+      const okPin =
+        params.method === 'pin' &&
+        pinHash &&
+        secA1Hash &&
+        secA2Hash &&
+        localUser.pinHash === pinHash &&
+        localUser.secA1Hash === secA1Hash &&
+        localUser.secA2Hash === secA2Hash;
+      if (!okKey && !okPin) {
+        throw new Error('Recovery credentials did not match.');
+      }
+    }
+
+    if (localUser) {
+      upsertLocalUser({
+        ...localUser,
+        salt: newSalt,
+        authVerifier: newAuthVerifier,
+      });
+    }
+  },
+
+  async restoreOwnerVaultWithPassword(
+    rawText: string,
+    password: string
+  ): Promise<{ user: UserProfile; token: string; vaultKey: CryptoKey; vault: VaultData }> {
+    const banStatus = await this.checkCurrentDeviceBan();
+    if (banStatus.isBanned) {
+      throw new Error(BANNED_DEVICE_ERROR);
+    }
+
+    const imported = importBackupPackageToLocalStorage(rawText);
+    const activeSalt = imported.user.salt || generateSaltHex(16);
+    const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(password, activeSalt);
+
+    if (imported.hasFullCredentials && authVerifier !== imported.user.authVerifier) {
+      throw new Error('Incorrect Master Password for this .lifeos backup.');
+    }
+
+    let restoredVault = createInitialVault(imported.user.fullName);
+    try {
+      const raw = await decryptVaultJson<Partial<VaultData>>(imported.encryptedVault, vaultKey);
+      restoredVault = migrateVaultSchema(raw);
+    } catch {
+      // keep migrated blank vault if legacy backup lacked salt
+    }
+
+    const finalUserRecord: LocalUserCredentialRecord = {
+      ...imported.user,
+      salt: activeSalt,
+      authVerifier,
+      needsFirstLocalBind: false,
+    };
+    upsertLocalUser(finalUserRecord);
+
+    let finalToken = `local_${generateSaltHex(16)}`;
+    let finalUser: UserProfile = {
+      id: finalUserRecord.id,
+      fullName: finalUserRecord.fullName,
+      username: finalUserRecord.username,
+      email: finalUserRecord.email,
+      role: 'owner',
+      status: 'approved',
+      storageQuotaMb: 1024,
+      createdAt: finalUserRecord.createdAt,
+    };
+
+    try {
+      const res = await fetchWithTimeout('/api/auth/restore-owner', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: finalUserRecord.id,
+          fullName: finalUserRecord.fullName,
+          username: finalUserRecord.username,
+          email: finalUserRecord.email,
+          salt: activeSalt,
+          authVerifier,
+          recoveryKeyHash: finalUserRecord.recoveryKeyHash,
+          pinHash: finalUserRecord.pinHash,
+          secQ1: finalUserRecord.secQ1,
+          secA1Hash: finalUserRecord.secA1Hash,
+          secQ2: finalUserRecord.secQ2,
+          secA2Hash: finalUserRecord.secA2Hash,
+          encryptedVault: imported.encryptedVault,
+        }),
+        timeoutMs: 7000,
+      });
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as { token?: string; user?: UserProfile; error?: string };
+        if (!res.ok || !data.token || !data.user) {
+          throw new Error(data.error || 'Unable to restore owner vault.');
+        }
+        finalToken = data.token;
+        finalUser = data.user;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('exists')) {
+        throw err;
+      }
+    }
+
+    upsertLocalDeviceSession({
+      user: finalUser,
+      sessionId: createUniqueId('sess'),
+      status: 'active',
+      trusted: true,
+      isPrimary: true,
+      incrementLoginCount: true,
+    });
+
+    return { user: finalUser, token: finalToken, vaultKey, vault: restoredVault };
+  },
+
+  async factoryReset(user: UserProfile | null, token: string | null, password: string): Promise<void> {
+    const localMatch =
+      (user && findLocalUser(user.email)) ||
+      (user && findLocalUser(user.username)) ||
+      getLocalUsers().find((u) => u.id === user?.id);
+
+    let activeSalt = localMatch?.salt || '';
+    let expectedVerifier = localMatch?.authVerifier || '';
+
+    if ((!activeSalt || !expectedVerifier) && token && !token.startsWith('local_')) {
+      const credRes = await fetchWithTimeout('/api/auth/export-credentials', {
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 6000,
+      });
+      if (credRes.ok && isJsonResponse(credRes)) {
+        const data = (await credRes.json()) as { credentials?: { salt?: string; authVerifier?: string } };
+        activeSalt = data.credentials?.salt || '';
+        expectedVerifier = data.credentials?.authVerifier || '';
+      }
+    }
+
+    if (!activeSalt || !expectedVerifier) {
+      throw new Error('Could not locate credential verifier for this session.');
+    }
+
+    const { authVerifier } = await deriveAuthAndVaultKeys(password, activeSalt);
+    if (authVerifier !== expectedVerifier) {
+      throw new Error('Incorrect master password. Factory reset aborted.');
+    }
+
+    if (token && !token.startsWith('local_') && user?.role === 'owner') {
+      try {
+        const res = await fetchWithTimeout('/api/auth/factory-reset', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ authVerifier }),
+          timeoutMs: 7000,
+        });
+        if (isJsonResponse(res) && !res.ok) {
+          const errData = (await res.json()) as { error?: string };
+          throw new Error(errData.error || 'Server verification failed for factory reset.');
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('Incorrect')) throw err;
+      }
+    }
+
+    wipeAllLocalAuthAndVaultStorage({ includeDeviceBans: true });
+  },
+
+  // ==================== DEVICES MANAGER & LIVE SESSION CONTROL ====================
+
+  syncBannedDevicesFromVault(vaultBanned: BannedDeviceEntry[] = []): void {
+    if (!Array.isArray(vaultBanned) || vaultBanned.length === 0) return;
+    const local = readLocalBannedDevices();
+    const map = new Map<string, BannedDeviceEntry>();
+    local.forEach((b) => map.set(b.deviceId, b));
+    vaultBanned.forEach((b) => {
+      if (b.deviceId && !map.has(b.deviceId)) map.set(b.deviceId, b);
+    });
+    writeLocalBannedDevices(Array.from(map.values()));
+  },
+
+  getBannedDevicesList(): BannedDeviceEntry[] {
+    return readLocalBannedDevices();
+  },
+
+  ensureCurrentDeviceRegistered(user: UserProfile, trusted = true): DeviceRecord {
+    let sessId: string | null = null;
+    try {
+      sessId = sessionStorage.getItem(ACTIVE_SESSION_ID_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    if (!sessId) sessId = createUniqueId('sess');
+    return upsertLocalDeviceSession({
+      user,
+      sessionId: sessId,
+      status: 'active',
+      trusted,
+      isPrimary: user.role === 'owner' && readLocalDevices().length === 0,
+      incrementLoginCount: false,
+    });
+  },
+
+  async listDevices(token: string | null): Promise<DeviceRecord[]> {
+    const localDevices = readLocalDevices();
+    const localBanned = readLocalBannedDevices();
+
+    if (token && !token.startsWith('local_')) {
+      try {
+        const res = await fetchWithTimeout('/api/devices', {
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 6000,
+        });
+        if (res.ok && isJsonResponse(res)) {
+          const data = (await res.json()) as { devices?: DeviceRecord[]; bannedDevices?: BannedDeviceEntry[] };
+          if (Array.isArray(data.bannedDevices)) {
+            writeLocalBannedDevices(data.bannedDevices);
+          }
+          if (Array.isArray(data.devices)) {
+            writeLocalDevices(data.devices);
+            return data.devices;
+          }
+        }
+      } catch {
+        // fallback to local list
+      }
+    }
+
+    return localDevices.map((d) => {
+      const ban = localBanned.find((b) => b.deviceId === d.deviceId);
+      return ban
+        ? { ...d, status: 'banned', activeSessionId: null, bannedAt: ban.bannedAt, banReason: ban.reason }
+        : d;
+    });
+  },
+
+  async getActiveDevicesCount(token: string | null): Promise<number> {
+    const devices = await this.listDevices(token);
+    return devices.filter((d) => d.status === 'active').length;
+  },
+
+  async renameDevice(deviceId: string, deviceName: string, token: string | null): Promise<DeviceRecord[]> {
+    const cleanName = deviceName.trim();
+    if (!cleanName) return this.listDevices(token);
+
+    const devices = readLocalDevices().map((d) =>
+      d.deviceId === deviceId ? { ...d, deviceName: cleanName } : d
+    );
+    writeLocalDevices(devices);
+
+    if (token && !token.startsWith('local_')) {
+      await fetchWithTimeout('/api/devices/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'rename', deviceId, deviceName: cleanName }),
+        timeoutMs: 6000,
+      }).catch(() => {});
+    }
+    return this.listDevices(token);
+  },
+
+  async setDeviceTrusted(deviceId: string, trusted: boolean, token: string | null): Promise<DeviceRecord[]> {
+    const devices = readLocalDevices().map((d) =>
+      d.deviceId === deviceId ? { ...d, trusted } : d
+    );
+    writeLocalDevices(devices);
+
+    if (deviceId === getCurrentDeviceId()) {
+      safeStorageSet(TRUSTED_DEVICE_STORAGE_KEY, trusted ? '1' : '0');
+    }
+
+    if (token && !token.startsWith('local_')) {
+      await fetchWithTimeout('/api/devices/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'trust', deviceId, trusted }),
+        timeoutMs: 6000,
+      }).catch(() => {});
+    }
+    return this.listDevices(token);
+  },
+
+  async removeDeviceSession(deviceId: string, token: string | null): Promise<DeviceRecord[]> {
+    const devices = readLocalDevices().map((d) =>
+      d.deviceId === deviceId ? { ...d, status: 'logged_out' as const, activeSessionId: null } : d
+    );
+    writeLocalDevices(devices);
+
+    if (deviceId === getCurrentDeviceId()) {
+      try {
+        sessionStorage.removeItem(ACTIVE_SESSION_ID_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (token && !token.startsWith('local_')) {
+      await fetchWithTimeout('/api/devices/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'remove_session', deviceId }),
+        timeoutMs: 6000,
+      }).catch(() => {});
+    }
+    return this.listDevices(token);
+  },
+
+  async banDevice(deviceId: string, reason: string, token: string | null): Promise<{
+    devices: DeviceRecord[];
+    bannedDevices: BannedDeviceEntry[];
+  }> {
+    const now = new Date().toISOString();
+    const finalReason = reason.trim() || BANNED_DEVICE_ERROR;
+    const devices = readLocalDevices().map((d) =>
+      d.deviceId === deviceId
+        ? { ...d, status: 'banned' as const, activeSessionId: null, bannedAt: now, banReason: finalReason }
+        : d
+    );
+    writeLocalDevices(devices);
+
+    const target = devices.find((d) => d.deviceId === deviceId);
+    const banned = readLocalBannedDevices().filter((b) => b.deviceId !== deviceId);
+    banned.push({
+      deviceId,
+      deviceName: target?.deviceName,
+      bannedAt: now,
+      reason: finalReason,
+    });
+    writeLocalBannedDevices(banned);
+
+    if (token && !token.startsWith('local_')) {
+      await fetchWithTimeout('/api/devices/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'ban', deviceId, reason: finalReason }),
+        timeoutMs: 6000,
+      }).catch(() => {});
+    }
+
+    const updated = await this.listDevices(token);
+    return { devices: updated, bannedDevices: readLocalBannedDevices() };
+  },
+
+  async unbanDevice(deviceId: string, token: string | null): Promise<{
+    devices: DeviceRecord[];
+    bannedDevices: BannedDeviceEntry[];
+  }> {
+    const banned = readLocalBannedDevices().filter((b) => b.deviceId !== deviceId);
+    writeLocalBannedDevices(banned);
+
+    const devices = readLocalDevices().map((d) =>
+      d.deviceId === deviceId
+        ? { ...d, status: 'logged_out' as const, bannedAt: undefined, banReason: undefined }
+        : d
+    );
+    writeLocalDevices(devices);
+
+    if (token && !token.startsWith('local_')) {
+      await fetchWithTimeout('/api/devices/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'unban', deviceId }),
+        timeoutMs: 6000,
+      }).catch(() => {});
+    }
+
+    const updated = await this.listDevices(token);
+    return { devices: updated, bannedDevices: readLocalBannedDevices() };
+  },
+
+  async logoutAllOtherDevices(token: string | null): Promise<DeviceRecord[]> {
+    const currentId = getCurrentDeviceId();
+    const devices = readLocalDevices().map((d) =>
+      d.deviceId !== currentId && d.status !== 'banned'
+        ? { ...d, status: 'logged_out' as const, activeSessionId: null }
+        : d
+    );
+    writeLocalDevices(devices);
+
+    if (token && !token.startsWith('local_')) {
+      await fetchWithTimeout('/api/devices/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'logout_all_others', deviceId: currentId }),
+        timeoutMs: 6000,
+      }).catch(() => {});
+    }
+    return this.listDevices(token);
+  },
+
+  async lockCurrentDevice(token: string | null): Promise<void> {
+    const currentId = getCurrentDeviceId();
+    const devices = readLocalDevices().map((d) =>
+      d.deviceId === currentId && d.status !== 'banned'
+        ? { ...d, status: 'logged_out' as const, activeSessionId: null, lastActiveAt: new Date().toISOString() }
+        : d
+    );
+    writeLocalDevices(devices);
+
+    try {
+      sessionStorage.removeItem(ACTIVE_SESSION_ID_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+
+    if (token && !token.startsWith('local_')) {
+      await fetchWithTimeout('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ deviceId: currentId }),
+        timeoutMs: 4000,
+      }).catch(() => {});
+    }
+  },
+
+  async validateCurrentSession(token: string | null): Promise<{ valid: boolean; reason?: string }> {
+    const currentId = getCurrentDeviceId();
+    const localBan = getLocalBannedDevice(currentId);
+    if (localBan) {
+      return { valid: false, reason: BANNED_DEVICE_ERROR };
+    }
+
+    const localDev = readLocalDevices().find((d) => d.deviceId === currentId);
+    let currentSessionId: string | null = null;
+    try {
+      currentSessionId = sessionStorage.getItem(ACTIVE_SESSION_ID_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+
+    if (localDev) {
+      if (localDev.status === 'banned') {
+        return { valid: false, reason: BANNED_DEVICE_ERROR };
+      }
+      if (localDev.status === 'logged_out' || !localDev.activeSessionId) {
+        return { valid: false, reason: 'This device session was remotely logged out by the Administrator.' };
+      }
+    }
+
+    if (token && !token.startsWith('local_')) {
+      try {
+        const res = await fetchWithTimeout(`/api/auth/session-check?deviceId=${encodeURIComponent(currentId)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 4000,
+        });
+        if (isJsonResponse(res)) {
+          const data = (await res.json()) as { valid?: boolean; banned?: boolean; reason?: string };
+          if (res.status === 401 || res.status === 403 || data.valid === false) {
+            return {
+              valid: false,
+              reason: data.banned
+                ? BANNED_DEVICE_ERROR
+                : data.reason || 'Session ended remotely. Please log in again.',
+            };
+          }
+        }
+      } catch {
+        // network hiccup shouldn't force-lock offline
+      }
+    }
+
+    return { valid: true };
+  },
+};

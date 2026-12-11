@@ -39,19 +39,55 @@ interface UserRecord {
   approvedAt?: string;
 }
 
+interface DeviceRecord {
+  deviceId: string;
+  deviceName: string;
+  osBrowser: string;
+  platformType: 'mobile' | 'tablet' | 'desktop';
+  userId: string;
+  username: string;
+  userFullName: string;
+  role: 'owner' | 'member';
+  firstSeenAt: string;
+  lastActiveAt: string;
+  loginCount: number;
+  status: 'active' | 'logged_out' | 'banned';
+  trusted: boolean;
+  isPrimary?: boolean;
+  activeSessionId: string | null;
+  bannedAt?: string;
+  banReason?: string;
+}
+
+interface BannedDeviceEntry {
+  deviceId: string;
+  deviceName?: string;
+  bannedAt: string;
+  reason: string;
+}
+
 interface Registry {
   users: UserRecord[];
+  devices: DeviceRecord[];
+  bannedDevices: BannedDeviceEntry[];
 }
+
+const BANNED_DEVICE_MESSAGE = 'Access Blocked: This device has been banned by the Administrator';
 
 function readRegistry(): Registry {
   try {
     if (!fs.existsSync(REGISTRY_PATH)) {
-      return { users: [] };
+      return { users: [], devices: [], bannedDevices: [] };
     }
     const raw = fs.readFileSync(REGISTRY_PATH, 'utf8');
-    return JSON.parse(raw) as Registry;
+    const parsed = JSON.parse(raw) as Partial<Registry>;
+    return {
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+      devices: Array.isArray(parsed.devices) ? parsed.devices : [],
+      bannedDevices: Array.isArray(parsed.bannedDevices) ? parsed.bannedDevices : [],
+    };
   } catch {
-    return { users: [] };
+    return { users: [], devices: [], bannedDevices: [] };
   }
 }
 
@@ -59,16 +95,90 @@ function writeRegistry(reg: Registry): void {
   fs.writeFileSync(REGISTRY_PATH, JSON.stringify(reg, null, 2), 'utf8');
 }
 
-// Active session tokens (HMAC-like random token map in memory)
-const sessionTokens = new Map<string, { userId: string; role: 'owner' | 'member'; expiresAt: number }>();
+function isDeviceBannedInRegistry(reg: Registry, deviceId?: string): BannedDeviceEntry | undefined {
+  if (!deviceId) return undefined;
+  return reg.bannedDevices.find((b) => b.deviceId === deviceId);
+}
 
-function issueToken(userId: string, role: 'owner' | 'member'): string {
+function recordRegistryDevice(
+  reg: Registry,
+  user: UserRecord,
+  deviceInput: Partial<DeviceRecord> & { sessionId?: string | null },
+  status: 'active' | 'logged_out' | 'banned',
+  incrementLoginCount: boolean
+): void {
+  if (!deviceInput?.deviceId) return;
+  const now = new Date().toISOString();
+  const idx = reg.devices.findIndex((d) => d.deviceId === deviceInput.deviceId);
+  const existing = idx >= 0 ? reg.devices[idx] : null;
+  const ban = isDeviceBannedInRegistry(reg, deviceInput.deviceId);
+  const resolvedStatus = ban ? 'banned' : status;
+
+  const entry: DeviceRecord = {
+    deviceId: deviceInput.deviceId,
+    deviceName:
+      existing?.deviceName ||
+      deviceInput.deviceName ||
+      (deviceInput.isPrimary ? `${deviceInput.osBrowser || 'Primary Device'} (Primary)` : 'Authorized Device'),
+    osBrowser: deviceInput.osBrowser || existing?.osBrowser || 'Web Browser',
+    platformType: deviceInput.platformType || existing?.platformType || 'desktop',
+    userId: user.id,
+    username: user.username,
+    userFullName: user.fullName,
+    role: user.role,
+    firstSeenAt: existing?.firstSeenAt || now,
+    lastActiveAt: now,
+    loginCount: (existing?.loginCount || 0) + (incrementLoginCount ? 1 : 0),
+    status: resolvedStatus,
+    trusted: existing?.trusted ?? Boolean(deviceInput.trusted),
+    isPrimary: existing?.isPrimary ?? Boolean(deviceInput.isPrimary),
+    activeSessionId: resolvedStatus === 'active' ? deviceInput.sessionId || crypto.randomUUID() : null,
+    bannedAt: ban?.bannedAt || existing?.bannedAt,
+    banReason: ban?.reason || existing?.banReason,
+  };
+
+  if (idx >= 0) {
+    reg.devices[idx] = entry;
+  } else {
+    reg.devices.unshift(entry);
+  }
+}
+
+// Active session tokens (HMAC-like random token map in memory bound to optional deviceId)
+const sessionTokens = new Map<
+  string,
+  { userId: string; role: 'owner' | 'member'; deviceId?: string; sessionId?: string; expiresAt: number }
+>();
+
+function issueToken(userId: string, role: 'owner' | 'member', deviceId?: string, sessionId?: string): string {
   const token = crypto.randomBytes(32).toString('hex');
-  sessionTokens.set(token, { userId, role, expiresAt: Date.now() + 1000 * 60 * 60 * 12 });
+  sessionTokens.set(token, {
+    userId,
+    role,
+    deviceId,
+    sessionId,
+    expiresAt: Date.now() + 1000 * 60 * 60 * 12,
+  });
   return token;
 }
 
-function verifyToken(req: Request): { userId: string; role: 'owner' | 'member' } | null {
+function revokeTokensForDevice(deviceId: string): void {
+  for (const [tok, entry] of sessionTokens.entries()) {
+    if (entry.deviceId === deviceId) {
+      sessionTokens.delete(tok);
+    }
+  }
+}
+
+function revokeAllOtherDeviceTokens(keepDeviceId: string): void {
+  for (const [tok, entry] of sessionTokens.entries()) {
+    if (entry.deviceId && entry.deviceId !== keepDeviceId) {
+      sessionTokens.delete(tok);
+    }
+  }
+}
+
+function verifyToken(req: Request): { userId: string; role: 'owner' | 'member'; deviceId?: string } | null {
   const auth = req.headers.authorization;
   if (!auth?.startsWith('Bearer ')) return null;
   const token = auth.slice(7);
@@ -78,7 +188,19 @@ function verifyToken(req: Request): { userId: string; role: 'owner' | 'member' }
     sessionTokens.delete(token);
     return null;
   }
-  return { userId: entry.userId, role: entry.role };
+  if (entry.deviceId) {
+    const reg = readRegistry();
+    if (isDeviceBannedInRegistry(reg, entry.deviceId)) {
+      sessionTokens.delete(token);
+      return null;
+    }
+    const dev = reg.devices.find((d) => d.deviceId === entry.deviceId);
+    if (dev && (dev.status === 'logged_out' || dev.status === 'banned' || !dev.activeSessionId)) {
+      sessionTokens.delete(token);
+      return null;
+    }
+  }
+  return { userId: entry.userId, role: entry.role, deviceId: entry.deviceId };
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -158,25 +280,48 @@ app.use(express.json({ limit: '15mb' }));
 
 // ================== AUTH & ADMIN ROUTES ==================
 
-app.get('/api/auth/bootstrap', (_req: Request, res: Response) => {
+app.get('/api/auth/device-status', (req: Request, res: Response) => {
+  const deviceId = String(req.query.deviceId || '').trim();
+  const reg = readRegistry();
+  const ban = isDeviceBannedInRegistry(reg, deviceId);
+  res.json({
+    isBanned: Boolean(ban),
+    reason: ban ? ban.reason || BANNED_DEVICE_MESSAGE : '',
+  });
+});
+
+app.get('/api/auth/bootstrap', (req: Request, res: Response) => {
+  const deviceId = String(req.query.deviceId || '').trim();
   const reg = readRegistry();
   const owner = reg.users.find((u) => u.role === 'owner');
   const pendingCount = reg.users.filter((u) => u.status === 'pending').length;
+  const ban = isDeviceBannedInRegistry(reg, deviceId);
+  const activeDevicesCount = reg.devices.filter((d) => d.status === 'active').length;
   res.json({
     hasOwner: Boolean(owner),
     pendingCount,
     totalUsers: reg.users.length,
+    isBanned: Boolean(ban),
+    banReason: ban ? ban.reason || BANNED_DEVICE_MESSAGE : '',
+    activeDevicesCount,
   });
 });
 
 app.post('/api/auth/register', (req: Request, res: Response) => {
-  const body = req.body as Partial<UserRecord>;
+  const body = req.body as Partial<UserRecord> & {
+    device?: Partial<DeviceRecord> & { sessionId?: string | null };
+  };
   if (!body.fullName || !body.username || !body.email || !body.salt || !body.authVerifier) {
     res.status(400).json({ error: 'Missing required registration fields.' });
     return;
   }
 
   const reg = readRegistry();
+  if (body.device?.deviceId && isDeviceBannedInRegistry(reg, body.device.deviceId)) {
+    res.status(403).json({ banned: true, error: BANNED_DEVICE_MESSAGE });
+    return;
+  }
+
   const usernameLower = body.username.trim().toLowerCase();
   const emailLower = body.email.trim().toLowerCase();
 
@@ -212,6 +357,15 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
   };
 
   reg.users.push(newUser);
+  if (body.device?.deviceId) {
+    recordRegistryDevice(
+      reg,
+      newUser,
+      { ...body.device, isPrimary: isOwner },
+      isOwner ? 'active' : 'logged_out',
+      isOwner
+    );
+  }
   writeRegistry(reg);
 
   res.json({
@@ -222,18 +376,22 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     email: newUser.email,
     fullName: newUser.fullName,
     storageQuotaMb: newUser.storageQuotaMb,
-    token: isOwner ? issueToken(newUser.id, newUser.role) : null,
+    token: isOwner ? issueToken(newUser.id, newUser.role, body.device?.deviceId, body.device?.sessionId || undefined) : null,
   });
 });
 
 app.post('/api/auth/login-init', (req: Request, res: Response) => {
-  const { identifier } = req.body as { identifier?: string };
+  const { identifier, deviceId } = req.body as { identifier?: string; deviceId?: string };
+  const reg = readRegistry();
+  if (deviceId && isDeviceBannedInRegistry(reg, deviceId)) {
+    res.status(403).json({ banned: true, error: BANNED_DEVICE_MESSAGE });
+    return;
+  }
   if (!identifier) {
     res.status(400).json({ error: 'Enter your email or username.' });
     return;
   }
   const q = identifier.trim().toLowerCase();
-  const reg = readRegistry();
   const user = reg.users.find((u) => u.email.toLowerCase() === q || u.username.toLowerCase() === q);
   if (!user) {
     res.status(404).json({ error: 'Account not found.' });
@@ -255,12 +413,20 @@ app.post('/api/auth/login-init', (req: Request, res: Response) => {
 });
 
 app.post('/api/auth/login-verify', (req: Request, res: Response) => {
-  const { id, authVerifier } = req.body as { id?: string; authVerifier?: string };
+  const { id, authVerifier, device } = req.body as {
+    id?: string;
+    authVerifier?: string;
+    device?: Partial<DeviceRecord> & { sessionId?: string | null };
+  };
+  const reg = readRegistry();
+  if (device?.deviceId && isDeviceBannedInRegistry(reg, device.deviceId)) {
+    res.status(403).json({ banned: true, error: BANNED_DEVICE_MESSAGE });
+    return;
+  }
   if (!id || !authVerifier) {
     res.status(400).json({ error: 'Invalid credentials.' });
     return;
   }
-  const reg = readRegistry();
   const user = reg.users.find((u) => u.id === id);
   if (!user) {
     res.status(404).json({ error: 'Account not found.' });
@@ -292,9 +458,9 @@ app.post('/api/auth/login-verify', (req: Request, res: Response) => {
   // Reset failed attempts on valid password
   user.failedAttempts = 0;
   user.lockedUntil = 0;
-  writeRegistry(reg);
 
   if (user.status === 'pending') {
+    writeRegistry(reg);
     res.status(403).json({
       status: 'pending',
       error: 'Account Pending Approval — Waiting for Harun (Admin) to approve your access request.',
@@ -302,6 +468,7 @@ app.post('/api/auth/login-verify', (req: Request, res: Response) => {
     return;
   }
   if (user.status === 'rejected' || user.status === 'suspended') {
+    writeRegistry(reg);
     res.status(403).json({
       status: user.status,
       error: user.status === 'rejected' ? 'Access Denied by Administrator.' : 'Account Suspended by Administrator.',
@@ -309,7 +476,19 @@ app.post('/api/auth/login-verify', (req: Request, res: Response) => {
     return;
   }
 
-  const token = issueToken(user.id, user.role);
+  const sessionId = device?.sessionId || crypto.randomUUID();
+  if (device?.deviceId) {
+    recordRegistryDevice(
+      reg,
+      user,
+      { ...device, sessionId, isPrimary: user.role === 'owner' && reg.devices.length === 0 },
+      'active',
+      true
+    );
+  }
+  writeRegistry(reg);
+
+  const token = issueToken(user.id, user.role, device?.deviceId, sessionId);
   res.json({
     token,
     user: {
@@ -323,6 +502,42 @@ app.post('/api/auth/login-verify', (req: Request, res: Response) => {
       createdAt: user.createdAt,
     },
   });
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const tokenStr = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : '';
+  const bodyDeviceId = (req.body as { deviceId?: string } | undefined)?.deviceId;
+  const entry = tokenStr ? sessionTokens.get(tokenStr) : undefined;
+  const targetDeviceId = bodyDeviceId || entry?.deviceId;
+
+  if (tokenStr) sessionTokens.delete(tokenStr);
+  if (targetDeviceId) {
+    const reg = readRegistry();
+    const dev = reg.devices.find((d) => d.deviceId === targetDeviceId);
+    if (dev && dev.status !== 'banned') {
+      dev.status = 'logged_out';
+      dev.activeSessionId = null;
+      dev.lastActiveAt = new Date().toISOString();
+      writeRegistry(reg);
+    }
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/session-check', (req: Request, res: Response) => {
+  const deviceId = String(req.query.deviceId || '').trim();
+  const reg = readRegistry();
+  if (deviceId && isDeviceBannedInRegistry(reg, deviceId)) {
+    res.status(403).json({ valid: false, banned: true, reason: BANNED_DEVICE_MESSAGE });
+    return;
+  }
+  const session = verifyToken(req);
+  if (!session) {
+    res.status(401).json({ valid: false, reason: 'Session invalidated or expired. Please log in again.' });
+    return;
+  }
+  res.json({ valid: true });
 });
 
 app.post('/api/auth/check-status', (req: Request, res: Response) => {
@@ -629,6 +844,108 @@ app.post('/api/admin/decision', (req: Request, res: Response) => {
   }
   writeRegistry(reg);
   res.json({ ok: true });
+});
+
+// Devices Manager endpoints
+app.get('/api/devices', (req: Request, res: Response) => {
+  const session = verifyToken(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const reg = readRegistry();
+  const visibleDevices =
+    session.role === 'owner' ? reg.devices : reg.devices.filter((d) => d.userId === session.userId);
+  res.json({
+    devices: visibleDevices,
+    bannedDevices: session.role === 'owner' ? reg.bannedDevices : [],
+  });
+});
+
+app.post('/api/devices/action', (req: Request, res: Response) => {
+  const session = verifyToken(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const { action, deviceId, deviceName, trusted, reason } = req.body as {
+    action?: 'rename' | 'trust' | 'remove_session' | 'ban' | 'unban' | 'logout_all_others';
+    deviceId?: string;
+    deviceName?: string;
+    trusted?: boolean;
+    reason?: string;
+  };
+
+  const reg = readRegistry();
+
+  if (action === 'logout_all_others') {
+    if (session.role !== 'owner') {
+      res.status(403).json({ error: 'Owner access required.' });
+      return;
+    }
+    const keepId = deviceId || session.deviceId || '';
+    reg.devices = reg.devices.map((d) =>
+      d.deviceId !== keepId && d.status !== 'banned'
+        ? { ...d, status: 'logged_out', activeSessionId: null }
+        : d
+    );
+    revokeAllOtherDeviceTokens(keepId);
+    writeRegistry(reg);
+    res.json({ ok: true, devices: reg.devices, bannedDevices: reg.bannedDevices });
+    return;
+  }
+
+  if (!deviceId) {
+    res.status(400).json({ error: 'deviceId required.' });
+    return;
+  }
+
+  const target = reg.devices.find((d) => d.deviceId === deviceId);
+  const canModify = session.role === 'owner' || (target && target.userId === session.userId && action === 'rename');
+  if (!canModify) {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
+
+  if (action === 'rename' && target && deviceName?.trim()) {
+    target.deviceName = deviceName.trim();
+  } else if (action === 'trust' && target) {
+    target.trusted = Boolean(trusted);
+  } else if (action === 'remove_session') {
+    if (target && target.status !== 'banned') {
+      target.status = 'logged_out';
+      target.activeSessionId = null;
+    }
+    revokeTokensForDevice(deviceId);
+  } else if (action === 'ban') {
+    const now = new Date().toISOString();
+    const banReason = reason?.trim() || BANNED_DEVICE_MESSAGE;
+    if (target) {
+      target.status = 'banned';
+      target.activeSessionId = null;
+      target.bannedAt = now;
+      target.banReason = banReason;
+    }
+    reg.bannedDevices = reg.bannedDevices.filter((b) => b.deviceId !== deviceId);
+    reg.bannedDevices.push({
+      deviceId,
+      deviceName: target?.deviceName,
+      bannedAt: now,
+      reason: banReason,
+    });
+    revokeTokensForDevice(deviceId);
+  } else if (action === 'unban') {
+    reg.bannedDevices = reg.bannedDevices.filter((b) => b.deviceId !== deviceId);
+    if (target) {
+      target.status = 'logged_out';
+      target.bannedAt = undefined;
+      target.banReason = undefined;
+    }
+  }
+
+  writeRegistry(reg);
+  res.json({ ok: true, devices: reg.devices, bannedDevices: reg.bannedDevices });
 });
 
 app.get('/api/vault/:userId', (req: Request, res: Response) => {

@@ -554,6 +554,9 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
       aiVibe: 'adaptive',
       spruceVoiceName: '',
     },
+    security: {
+      bannedDevices: [],
+    },
   };
 }
 
@@ -576,5 +579,8 @@ export function migrateVaultSchema(raw: Partial<VaultData>): VaultData {
     },
     mirror: { ...base.mirror, ...(raw.mirror || {}) },
     settings: { ...base.settings, ...(raw.settings || {}) },
+    security: {
+      bannedDevices: Array.isArray(raw.security?.bannedDevices) ? raw.security.bannedDevices : [],
+    },
   };
 }

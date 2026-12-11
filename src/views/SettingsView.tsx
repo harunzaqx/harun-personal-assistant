@@ -8,6 +8,7 @@ import {
   EyeOff,
   Globe,
   Image as ImageIcon,
+  MonitorSmartphone,
   Palette,
   RefreshCw,
   Shield,
@@ -15,18 +16,29 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useVault } from '../context/VaultContext';
+import { SettingsTabId, useVault } from '../context/VaultContext';
 import { BrandLogo } from '../components/Logo';
+import { DevicesManager } from '../components/DevicesManager';
 import { SoundFX } from '../utils/soundfx';
 import { SettingsState, VaultData } from '../types/vault';
 import { migrateVaultSchema } from '../data/seedData';
-import { deriveAuthAndVaultKeys } from '../utils/crypto';
-import { findLocalUser, getLocalUsers, isJsonResponse, wipeAllLocalAuthAndVaultStorage } from '../utils/localAuth';
-import { fetchWithTimeout } from '../utils/safeWeb';
+import { SecurityAuthEngine } from '../utils/SecurityAuthEngine';
 
 export const SettingsView: React.FC = () => {
-  const { user, token, vault, updateVault, exportLifeOsBackup, runIntegrityCheck, saveStatus, lockSession } = useVault();
-  const [tab, setTab] = useState<'seo' | 'logo' | 'security' | 'status' | 'performance'>('seo');
+  const {
+    user,
+    token,
+    vault,
+    settingsTab,
+    setSettingsTab,
+    updateVault,
+    exportLifeOsBackup,
+    runIntegrityCheck,
+    saveStatus,
+    lockSession,
+  } = useVault();
+  const tab = settingsTab;
+  const setTab = (next: SettingsTabId) => setSettingsTab(next);
   const [healResult, setHealResult] = useState<{ ok: boolean; issues: string[] } | null>(null);
   const [mergeMsg, setMergeMsg] = useState('');
 
@@ -94,64 +106,7 @@ export const SettingsView: React.FC = () => {
 
     setFactoryBusy(true);
     try {
-      const localMatch =
-        (user && findLocalUser(user.email)) ||
-        (user && findLocalUser(user.username)) ||
-        getLocalUsers().find((u) => u.id === user?.id);
-
-      let activeSalt = localMatch?.salt || '';
-      let expectedVerifier = localMatch?.authVerifier || '';
-
-      if ((!activeSalt || !expectedVerifier) && token && !token.startsWith('local_')) {
-        const credRes = await fetchWithTimeout('/api/auth/export-credentials', {
-          headers: { Authorization: `Bearer ${token}` },
-          timeoutMs: 6000,
-        });
-        if (credRes.ok && isJsonResponse(credRes)) {
-          const data = (await credRes.json()) as {
-            credentials?: { salt?: string; authVerifier?: string };
-          };
-          activeSalt = data.credentials?.salt || '';
-          expectedVerifier = data.credentials?.authVerifier || '';
-        }
-      }
-
-      if (!activeSalt || !expectedVerifier) {
-        setFactoryError('Could not locate credential verifier for this session.');
-        setFactoryBusy(false);
-        return;
-      }
-
-      const { authVerifier } = await deriveAuthAndVaultKeys(factoryPassword, activeSalt);
-      if (authVerifier !== expectedVerifier) {
-        setFactoryError('Incorrect master password. Factory reset aborted.');
-        setFactoryBusy(false);
-        return;
-      }
-
-      if (token && !token.startsWith('local_') && user?.role === 'owner') {
-        try {
-          const res = await fetchWithTimeout('/api/auth/factory-reset', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({ authVerifier }),
-            timeoutMs: 7000,
-          });
-          if (isJsonResponse(res) && !res.ok) {
-            const errData = (await res.json()) as { error?: string };
-            setFactoryError(errData.error || 'Server verification failed for factory reset.');
-            setFactoryBusy(false);
-            return;
-          }
-        } catch {
-          // Proceed with local wipe if network/static host
-        }
-      }
-
-      wipeAllLocalAuthAndVaultStorage();
+      await SecurityAuthEngine.factoryReset(user, token, factoryPassword);
       setFactoryPassword('');
       setFactoryResetOpen(false);
       lockSession();
@@ -203,21 +158,22 @@ export const SettingsView: React.FC = () => {
 
       {mergeMsg && <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-xs text-emerald-300">{mergeMsg}</div>}
 
-      {/* 5 Plain-English Tabs */}
+      {/* 6 Plain-English Tabs */}
       <div className="flex flex-wrap gap-2">
         {[
           { id: 'seo', label: '1. Website Name, SEO & Info', icon: Globe },
           { id: 'logo', label: '2. Logo & Icon Studio', icon: Palette },
           { id: 'security', label: '3. Login & Security Controls', icon: Shield },
-          { id: 'status', label: '4. Status & System Checks', icon: Activity },
-          { id: 'performance', label: '5. Performance, Sound & Wallpapers', icon: Sliders },
+          { id: 'devices', label: '4. Devices Manager', icon: MonitorSmartphone },
+          { id: 'status', label: '5. Status & System Checks', icon: Activity },
+          { id: 'performance', label: '6. Performance, Sound & Wallpapers', icon: Sliders },
         ].map((t) => {
           const Icon = t.icon;
           return (
             <button
               key={t.id}
               type="button"
-              onClick={() => { SoundFX.click(); setTab(t.id as typeof tab); }}
+              onClick={() => { SoundFX.click(); setTab(t.id as SettingsTabId); }}
               className={`min-h-[42px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
                 tab === t.id ? 'bg-[#00F0FF] text-slate-950' : 'bg-white/5 text-slate-300 hover:bg-white/10'
               }`}
@@ -466,7 +422,10 @@ export const SettingsView: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 4: STATUS & SYSTEM INDICATORS + SELF-HEAL */}
+      {/* TAB 4: DEVICES MANAGER */}
+      {tab === 'devices' && <DevicesManager />}
+
+      {/* TAB 5: STATUS & SYSTEM INDICATORS + SELF-HEAL */}
       {tab === 'status' && (
         <div className="glass-panel rounded-2xl p-6 space-y-4 max-w-2xl">
           <label className="flex items-center justify-between p-3.5 rounded-xl bg-black/40 border border-white/10 cursor-pointer">

@@ -15,8 +15,7 @@ import { ArcadeStudio } from '../components/ArcadeGames';
 import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
-import { fetchWithTimeout } from '../utils/safeWeb';
-import { isJsonResponse } from '../utils/localAuth';
+import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
 
 const PIANO_NOTES = [
   { label: 'C4', freq: 261.63 },

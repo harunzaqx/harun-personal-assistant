@@ -4,8 +4,7 @@ import { useVault } from '../context/VaultContext';
 import { BUILTIN_QUOTES } from '../data/seedData';
 import { QuoteItem } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
-import { fetchWithTimeout, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
-import { isJsonResponse } from '../utils/localAuth';
+import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
 
 interface FeedArticle {
   id: string;

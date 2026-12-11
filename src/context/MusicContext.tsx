@@ -4,8 +4,7 @@ import { useVault } from './VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { getOfflineTrackSignature } from '../utils/offlineLyrics';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
-import { fetchWithTimeout, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
-import { isJsonResponse } from '../utils/localAuth';
+import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
 
 export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const EQ_PRESETS: Record<string, number[]> = {

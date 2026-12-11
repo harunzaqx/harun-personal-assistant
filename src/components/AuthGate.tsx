@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  Ban,
   CheckCircle2,
   Clock,
   Copy,
@@ -21,46 +22,17 @@ import {
   X,
 } from 'lucide-react';
 import { BrandLogo } from './Logo';
-import {
-  EncryptedBlob,
-  decryptVaultJson,
-  deriveAuthAndVaultKeys,
-  encryptVaultJson,
-  evaluatePasswordStrength,
-  generate12WordRecoveryKey,
-  generate6DigitPin,
-  generateSaltHex,
-  sha256Hex,
-} from '../utils/crypto';
+import { evaluatePasswordStrength } from '../utils/crypto';
 import { useVault } from '../context/VaultContext';
-import { UserProfile, VaultData } from '../types/vault';
-import { createInitialVault, migrateVaultSchema } from '../data/seedData';
 import { SoundFX } from '../utils/soundfx';
-import { fetchWithTimeout, safeStorageGet, safeStorageRemove, safeStorageSet } from '../utils/safeWeb';
+import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
 import {
-  LocalUserCredentialRecord,
+  BANNED_DEVICE_ERROR,
   OWNER_INIT_STORAGE_KEY,
-  OWNER_PROFILE_STORAGE_KEY,
+  OwnerInitResult,
+  SecurityAuthEngine,
   TRUSTED_DEVICE_STORAGE_KEY,
-  createLocalId,
-  findLocalUser,
-  getLocalOwner,
-  importBackupPackageToLocalStorage,
-  isJsonResponse,
-  upsertLocalUser,
-  wipeAllLocalAuthAndVaultStorage,
-} from '../utils/localAuth';
-
-interface PendingOwnerSession {
-  user: UserProfile;
-  token: string;
-  vaultKey: CryptoKey;
-  initialVault: VaultData;
-  words: string;
-  pin: string;
-  secQ1: string;
-  secQ2: string;
-}
+} from '../utils/SecurityAuthEngine';
 
 function downloadRecoveryFile(params: {
   fullName: string;
@@ -111,16 +83,19 @@ export const AuthGate: React.FC = () => {
   const { unlockSession, lockNotice, clearLockNotice } = useVault();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Determine whether an Owner Vault is initialized (synced with both localStorage & server)
+  // Unified AuthEngine Bootstrap & Device Ban Status
   const [bootstrapChecked, setBootstrapChecked] = useState(false);
   const [hasOwner, setHasOwner] = useState<boolean>(() =>
-    Boolean(safeStorageGet(OWNER_INIT_STORAGE_KEY) || getLocalOwner())
+    Boolean(safeStorageGet(OWNER_INIT_STORAGE_KEY) || SecurityAuthEngine.getLocalOwner())
   );
+  const [deviceBanned, setDeviceBanned] = useState(false);
+  const [deviceBanReason, setDeviceBanReason] = useState(BANNED_DEVICE_ERROR);
+  const [currentDeviceId, setCurrentDeviceId] = useState(() => SecurityAuthEngine.getCurrentDeviceId());
 
-  // Returning-user Auth Gate Tabs
+  // 3-Tab Auth Gate ('login' | 'register' | 'status')
   const [tab, setTab] = useState<'login' | 'register' | 'status'>('login');
 
-  // Login State
+  // Login Tab State (strictly empty defaults, zero hardcoded credentials)
   const [loginMode, setLoginMode] = useState<'email' | 'username'>('email');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -130,7 +105,7 @@ export const AuthGate: React.FC = () => {
     return saved === null ? true : saved === '1';
   });
 
-  // First-Time Owner Setup Wizard State (zero pre-filled values)
+  // First-Time Owner Setup Wizard State (3 steps, zero pre-filled credentials)
   const [ownerStep, setOwnerStep] = useState<1 | 2 | 3>(1);
   const [ownerName, setOwnerName] = useState('');
   const [ownerUsername, setOwnerUsername] = useState('');
@@ -143,10 +118,10 @@ export const AuthGate: React.FC = () => {
   const [ownerSecA1, setOwnerSecA1] = useState('');
   const [ownerSecQ2, setOwnerSecQ2] = useState('What is your childhood nickname?');
   const [ownerSecA2, setOwnerSecA2] = useState('');
-  const [pendingOwnerSession, setPendingOwnerSession] = useState<PendingOwnerSession | null>(null);
+  const [pendingOwnerSession, setPendingOwnerSession] = useState<OwnerInitResult | null>(null);
   const [savedRecoveryConfirmed, setSavedRecoveryConfirmed] = useState(false);
 
-  // Public Request Account State
+  // Public Request Account Tab State
   const [regName, setRegName] = useState('');
   const [regUsername, setRegUsername] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -169,7 +144,7 @@ export const AuthGate: React.FC = () => {
     secQ2: string;
   } | null>(null);
 
-  // Check Status State
+  // Check Status Tab State
   const [statusQuery, setStatusQuery] = useState('');
   const [statusResult, setStatusResult] = useState<{
     found: boolean;
@@ -178,9 +153,9 @@ export const AuthGate: React.FC = () => {
     createdAt?: string;
   } | null>(null);
 
-  // Password Recovery Modal State
+  // 3-Step Password Recovery Modal State
   const [recoveryModalOpen, setRecoveryModalOpen] = useState(false);
-  const [recStep, setRecStep] = useState<1 | 2>(1);
+  const [recStep, setRecStep] = useState<1 | 2 | 3>(1);
   const [recIdentifier, setRecIdentifier] = useState('');
   const [recLoadedQuestions, setRecLoadedQuestions] = useState<{ q1: string; q2: string } | null>(null);
   const [recMethod, setRecMethod] = useState<'key' | 'pin'>('key');
@@ -211,42 +186,13 @@ export const AuthGate: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    fetchWithTimeout('/api/auth/bootstrap', { timeoutMs: 5000 })
-      .then(async (r) => {
+    SecurityAuthEngine.bootstrap()
+      .then((state) => {
         if (!active) return;
-        if (!r.ok || !isJsonResponse(r)) {
-          // Static deployment (e.g. Vercel without Express backend): rely on localStorage owner credentials
-          const localFlag = Boolean(
-            getLocalOwner() || (safeStorageGet(OWNER_INIT_STORAGE_KEY) && safeStorageGet(OWNER_PROFILE_STORAGE_KEY))
-          );
-          setHasOwner(localFlag);
-          return;
-        }
-        const d = (await r.json()) as { hasOwner?: boolean };
-        const ownerExists = Boolean(d.hasOwner);
-        if (ownerExists) {
-          setHasOwner(true);
-          safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
-        } else {
-          // If user imported a local owner vault offline or on static build, honor local owner if present;
-          // otherwise show First-Time Owner Setup cleanly.
-          const localOwner = getLocalOwner();
-          if (localOwner) {
-            setHasOwner(true);
-            safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
-          } else {
-            setHasOwner(false);
-            safeStorageRemove(OWNER_INIT_STORAGE_KEY);
-            safeStorageRemove(OWNER_PROFILE_STORAGE_KEY);
-          }
-        }
-      })
-      .catch(() => {
-        if (!active) return;
-        const localFlag = Boolean(
-          getLocalOwner() || (safeStorageGet(OWNER_INIT_STORAGE_KEY) && safeStorageGet(OWNER_PROFILE_STORAGE_KEY))
-        );
-        setHasOwner(localFlag);
+        setHasOwner(state.hasOwner);
+        setDeviceBanned(state.isBanned);
+        setDeviceBanReason(state.banReason || BANNED_DEVICE_ERROR);
+        setCurrentDeviceId(state.currentDeviceId);
       })
       .finally(() => {
         if (active) setBootstrapChecked(true);
@@ -412,164 +358,29 @@ export const AuthGate: React.FC = () => {
 
     setLoading(true);
     try {
-      // 1. Run all SubtleCrypto PBKDF2 + SHA-256 + AES-GCM operations cleanly first
-      let salt = '';
-      let authVerifier = '';
-      let vaultKey: CryptoKey;
-      let words = '';
-      let pin = '';
-      let recoveryKeyHash = '';
-      let pinHash = '';
-      let secA1Hash = '';
-      let secA2Hash = '';
-      let initialVault: VaultData;
-      let encrypted: EncryptedBlob;
-
-      try {
-        salt = generateSaltHex(16);
-        const derived = await deriveAuthAndVaultKeys(ownerPassword, salt);
-        authVerifier = derived.authVerifier;
-        vaultKey = derived.vaultKey;
-        words = generate12WordRecoveryKey();
-        pin = generate6DigitPin();
-        recoveryKeyHash = await sha256Hex(words.trim().toLowerCase());
-        pinHash = await sha256Hex(pin);
-        secA1Hash = await sha256Hex(ownerSecA1.trim().toLowerCase());
-        secA2Hash = await sha256Hex(ownerSecA2.trim().toLowerCase());
-        initialVault = createInitialVault(ownerName.trim());
-        encrypted = await encryptVaultJson(initialVault, vaultKey, initialVault.schemaVersion);
-      } catch (cryptoErr) {
-        const detail = cryptoErr instanceof Error ? cryptoErr.message : 'SubtleCrypto unavailable';
-        setErrorMsg(`Cryptographic initialization failed: ${detail}`);
-        setLoading(false);
-        return;
-      }
-
-      // 2. Sync with backend API if running, or seamlessly initialize zero-knowledge local store on static domains (Vercel)
-      let userId = createLocalId();
-      let sessionToken = `local_${generateSaltHex(16)}`;
-      let finalFullName = ownerName.trim();
-      let finalUsername = ownerUsername.trim();
-      let finalEmail = ownerEmail.trim().toLowerCase();
-      let storageQuotaMb = 1024;
-
-      try {
-        const res = await fetchWithTimeout('/api/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fullName: finalFullName,
-            username: finalUsername,
-            email: finalEmail,
-            salt,
-            authVerifier,
-            recoveryKeyHash,
-            pinHash,
-            secQ1: ownerSecQ1.trim(),
-            secA1Hash,
-            secQ2: ownerSecQ2.trim(),
-            secA2Hash,
-            noteToHarun: 'Initial Owner Vault Setup',
-          }),
-          timeoutMs: 8000,
-        });
-
-        if (isJsonResponse(res)) {
-          const data = (await res.json()) as {
-            id?: string;
-            role?: 'owner' | 'member';
-            status?: 'approved' | 'pending';
-            token?: string | null;
-            fullName?: string;
-            username?: string;
-            email?: string;
-            storageQuotaMb?: number;
-            error?: string;
-          };
-
-          if (!res.ok || !data.id || !data.token) {
-            setErrorMsg(data.error || 'Could not initialize Owner Vault.');
-            setLoading(false);
-            return;
-          }
-
-          userId = data.id;
-          sessionToken = data.token;
-          finalFullName = data.fullName || finalFullName;
-          finalUsername = data.username || finalUsername;
-          finalEmail = (data.email || finalEmail).toLowerCase();
-          storageQuotaMb = data.storageQuotaMb || 1024;
-
-          await fetchWithTimeout(`/api/vault/${encodeURIComponent(userId)}`, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${sessionToken}`,
-            },
-            body: JSON.stringify(encrypted),
-            timeoutMs: 8000,
-          }).catch(() => {});
-        }
-      } catch {
-        // Static deployment / offline fallback: continue using zero-knowledge localStorage store
-      }
-
-      const localRecord: LocalUserCredentialRecord = {
-        id: userId,
-        fullName: finalFullName,
-        username: finalUsername,
-        email: finalEmail,
-        role: 'owner',
-        status: 'approved',
-        salt,
-        authVerifier,
-        recoveryKeyHash,
-        pinHash,
-        secQ1: ownerSecQ1.trim(),
-        secA1Hash,
-        secQ2: ownerSecQ2.trim(),
-        secA2Hash,
-        storageQuotaMb,
-        createdAt: new Date().toISOString(),
-      };
-      upsertLocalUser(localRecord);
-      safeStorageSet(`vault_${userId}`, JSON.stringify(encrypted));
-      safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
-      safeStorageSet(
-        OWNER_PROFILE_STORAGE_KEY,
-        JSON.stringify({
-          id: userId,
-          fullName: finalFullName,
-          username: finalUsername,
-          email: finalEmail,
-          initializedAt: localRecord.createdAt,
-        })
-      );
-
-      const ownerUser: UserProfile = {
-        id: userId,
-        fullName: finalFullName,
-        username: finalUsername,
-        email: finalEmail,
-        role: 'owner',
-        status: 'approved',
-        storageQuotaMb,
-        createdAt: localRecord.createdAt,
-      };
+      const result = await SecurityAuthEngine.initializeOwner({
+        fullName: ownerName,
+        username: ownerUsername,
+        email: ownerEmail,
+        password: ownerPassword,
+        secQ1: ownerSecQ1,
+        secA1: ownerSecA1,
+        secQ2: ownerSecQ2,
+        secA2: ownerSecA2,
+      });
 
       SoundFX.chime();
       setSavedRecoveryConfirmed(false);
-      setPendingOwnerSession({
-        user: ownerUser,
-        token: sessionToken,
-        vaultKey,
-        initialVault,
-        words,
-        pin,
-        secQ1: ownerSecQ1.trim(),
-        secQ2: ownerSecQ2.trim(),
-      });
+      setPendingOwnerSession(result);
       setOwnerStep(3);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to initialize Owner Vault.';
+      if (msg.includes('banned')) {
+        setDeviceBanned(true);
+        setDeviceBanReason(msg);
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -591,7 +402,7 @@ export const AuthGate: React.FC = () => {
     );
   };
 
-  // ==================== DIRECT .LIFEOS / .JSON IMPORT -> LOGIN GATE ====================
+  // ==================== DIRECT .LIFEOS IMPORT -> LOGIN GATE ====================
 
   const handleDirectLifeOsImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -605,9 +416,8 @@ export const AuthGate: React.FC = () => {
 
     try {
       const rawText = await file.text();
-      const imported = importBackupPackageToLocalStorage(rawText);
+      const imported = SecurityAuthEngine.importLifeOsBackup(rawText);
 
-      // Sync to backend API in the background if Express server is present and credentials exist
       if (imported.hasFullCredentials) {
         await fetchWithTimeout('/api/auth/restore-owner', {
           method: 'POST',
@@ -628,7 +438,11 @@ export const AuthGate: React.FC = () => {
             encryptedVault: imported.encryptedVault,
           }),
           timeoutMs: 6000,
-        }).catch(() => {});
+        })
+          .then(async (r) => {
+            if (!isJsonResponse(r)) return;
+          })
+          .catch(() => {});
       }
 
       SoundFX.chime();
@@ -650,7 +464,7 @@ export const AuthGate: React.FC = () => {
 
   const handleClearCachedAndStartFresh = () => {
     SoundFX.click();
-    wipeAllLocalAuthAndVaultStorage();
+    SecurityAuthEngine.clearCachedAuthOnly();
     setIdentifier('');
     setPassword('');
     setOwnerName('');
@@ -680,186 +494,17 @@ export const AuthGate: React.FC = () => {
     setInfoMsg('');
     setLoading(true);
     try {
-      let usedBackend = false;
-
-      try {
-        const initRes = await fetchWithTimeout('/api/auth/login-init', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ identifier }),
-          timeoutMs: 7000,
-        });
-
-        if (isJsonResponse(initRes)) {
-          const initData = (await initRes.json()) as {
-            id?: string;
-            salt?: string;
-            secQ1?: string;
-            secQ2?: string;
-            error?: string;
-          };
-
-          if (initRes.ok && initData.id && initData.salt) {
-            usedBackend = true;
-            const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(password, initData.salt);
-            const verifyRes = await fetchWithTimeout('/api/auth/login-verify', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ id: initData.id, authVerifier }),
-              timeoutMs: 7000,
-            });
-
-            if (isJsonResponse(verifyRes)) {
-              const verifyData = (await verifyRes.json()) as {
-                token?: string;
-                user?: UserProfile;
-                error?: string;
-              };
-              if (!verifyRes.ok || !verifyData.token || !verifyData.user) {
-                setErrorMsg(verifyData.error || 'Unable to unlock vault.');
-                setLoading(false);
-                return;
-              }
-
-              // Keep local zero-knowledge record synced for cross-domain / offline fallback
-              const existingLocal = findLocalUser(verifyData.user.email) || findLocalUser(verifyData.user.username);
-              upsertLocalUser({
-                id: verifyData.user.id,
-                fullName: verifyData.user.fullName,
-                username: verifyData.user.username,
-                email: verifyData.user.email,
-                role: verifyData.user.role,
-                status: verifyData.user.status,
-                salt: initData.salt,
-                authVerifier,
-                recoveryKeyHash: existingLocal?.recoveryKeyHash || '',
-                pinHash: existingLocal?.pinHash || '',
-                secQ1: initData.secQ1 || existingLocal?.secQ1 || '',
-                secA1Hash: existingLocal?.secA1Hash || '',
-                secQ2: initData.secQ2 || existingLocal?.secQ2 || '',
-                secA2Hash: existingLocal?.secA2Hash || '',
-                storageQuotaMb: verifyData.user.storageQuotaMb,
-                createdAt: verifyData.user.createdAt,
-              });
-
-              SoundFX.chime();
-              await unlockSession(verifyData.user, verifyData.token, vaultKey);
-              return;
-            }
-          } else if (initRes.status !== 404) {
-            setErrorMsg(initData.error || 'Account not found.');
-            setLoading(false);
-            return;
-          }
-        }
-      } catch {
-        // Backend unreachable or static deployment: verify against local zero-knowledge store
-      }
-
-      if (!usedBackend) {
-        const localUser = findLocalUser(identifier);
-        if (!localUser) {
-          setErrorMsg('Account not found.');
-          setLoading(false);
-          return;
-        }
-        if (localUser.status === 'pending') {
-          setErrorMsg('Account Pending Approval — Waiting for Harun (Admin) to approve your access request.');
-          setLoading(false);
-          return;
-        }
-        if (localUser.status === 'rejected' || localUser.status === 'suspended') {
-          setErrorMsg(
-            localUser.status === 'rejected' ? 'Access Denied by Administrator.' : 'Account Suspended by Administrator.'
-          );
-          setLoading(false);
-          return;
-        }
-
-        let activeSalt = localUser.salt;
-        let vaultKey: CryptoKey;
-        let preloaded: VaultData | undefined;
-        let sessionToken = `local_${generateSaltHex(16)}`;
-        let profile: UserProfile = {
-          id: localUser.id,
-          fullName: localUser.fullName,
-          username: localUser.username,
-          email: localUser.email,
-          role: localUser.role,
-          status: localUser.status,
-          storageQuotaMb: localUser.storageQuotaMb,
-          createdAt: localUser.createdAt,
-        };
-
-        if (localUser.needsFirstLocalBind || !activeSalt || !localUser.authVerifier) {
-          // Legacy .lifeos backup without embedded salt/authVerifier: bind password cleanly on first login
-          activeSalt = generateSaltHex(16);
-          const derived = await deriveAuthAndVaultKeys(password, activeSalt);
-          vaultKey = derived.vaultKey;
-          const updatedRecord: LocalUserCredentialRecord = {
-            ...localUser,
-            salt: activeSalt,
-            authVerifier: derived.authVerifier,
-            needsFirstLocalBind: false,
-          };
-          upsertLocalUser(updatedRecord);
-
-          const rawVault = safeStorageGet(`vault_${localUser.id}`);
-          if (rawVault) {
-            try {
-              const parsedBlob = JSON.parse(rawVault) as EncryptedBlob;
-              const dec = await decryptVaultJson<Partial<VaultData>>(parsedBlob, vaultKey);
-              preloaded = migrateVaultSchema(dec);
-            } catch {
-              preloaded = createInitialVault(localUser.fullName);
-            }
-          } else {
-            preloaded = createInitialVault(localUser.fullName);
-          }
-
-          try {
-            const restoreRes = await fetchWithTimeout('/api/auth/restore-owner', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                id: localUser.id,
-                fullName: localUser.fullName,
-                username: localUser.username,
-                email: localUser.email,
-                salt: activeSalt,
-                authVerifier: derived.authVerifier,
-                recoveryKeyHash: localUser.recoveryKeyHash,
-                pinHash: localUser.pinHash,
-                secQ1: localUser.secQ1,
-                secA1Hash: localUser.secA1Hash,
-                secQ2: localUser.secQ2,
-                secA2Hash: localUser.secA2Hash,
-              }),
-              timeoutMs: 6000,
-            });
-            if (restoreRes.ok && isJsonResponse(restoreRes)) {
-              const rData = (await restoreRes.json()) as { token?: string; user?: UserProfile };
-              if (rData.token) sessionToken = rData.token;
-              if (rData.user) profile = rData.user;
-            }
-          } catch {
-            // static host fallback
-          }
-        } else {
-          const derived = await deriveAuthAndVaultKeys(password, activeSalt);
-          if (derived.authVerifier !== localUser.authVerifier) {
-            setErrorMsg('Incorrect master password.');
-            setLoading(false);
-            return;
-          }
-          vaultKey = derived.vaultKey;
-        }
-
-        SoundFX.chime();
-        await unlockSession(profile, sessionToken, vaultKey, preloaded);
-      }
+      const result = await SecurityAuthEngine.login(identifier, password, trustedDevice);
+      SoundFX.chime();
+      await unlockSession(result.user, result.token, result.vaultKey, result.preloadedVault);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Connection error while verifying credentials.');
+      const msg = err instanceof Error ? err.message : 'Unable to unlock vault.';
+      if (msg.includes('banned')) {
+        setDeviceBanned(true);
+        setDeviceBanReason(msg);
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -888,100 +533,27 @@ export const AuthGate: React.FC = () => {
 
     setLoading(true);
     try {
-      const salt = generateSaltHex(16);
-      const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(regPassword, salt);
-      const words = generate12WordRecoveryKey();
-      const pin = generate6DigitPin();
-      const recoveryKeyHash = await sha256Hex(words.trim().toLowerCase());
-      const pinHash = await sha256Hex(pin);
-      const secA1Hash = await sha256Hex(regSecA1.trim().toLowerCase());
-      const secA2Hash = await sha256Hex(regSecA2.trim().toLowerCase());
-
-      let userId = createLocalId();
-      let backendDone = false;
-
-      try {
-        const res = await fetchWithTimeout('/api/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fullName: regName.trim(),
-            username: regUsername.trim(),
-            email: regEmail.trim(),
-            salt,
-            authVerifier,
-            recoveryKeyHash,
-            pinHash,
-            secQ1: regSecQ1.trim(),
-            secA1Hash,
-            secQ2: regSecQ2.trim(),
-            secA2Hash,
-            noteToHarun: regNote.trim(),
-          }),
-          timeoutMs: 8000,
-        });
-
-        if (isJsonResponse(res)) {
-          backendDone = true;
-          const data = (await res.json()) as {
-            id?: string;
-            role?: 'owner' | 'member';
-            status?: 'approved' | 'pending';
-            error?: string;
-          };
-
-          if (!res.ok || !data.id) {
-            setErrorMsg(data.error || 'Registration request failed.');
-            setLoading(false);
-            return;
-          }
-          userId = data.id;
-        }
-      } catch {
-        // static host fallback
-      }
-
-      if (!backendDone && findLocalUser(regEmail) && findLocalUser(regUsername)) {
-        setErrorMsg('An account with this username or email already exists.');
-        setLoading(false);
-        return;
-      }
-
-      upsertLocalUser({
-        id: userId,
-        fullName: regName.trim(),
-        username: regUsername.trim(),
-        email: regEmail.trim().toLowerCase(),
-        role: 'member',
-        status: 'pending',
-        salt,
-        authVerifier,
-        recoveryKeyHash,
-        pinHash,
-        secQ1: regSecQ1.trim(),
-        secA1Hash,
-        secQ2: regSecQ2.trim(),
-        secA2Hash,
-        storageQuotaMb: 250,
-        createdAt: new Date().toISOString(),
+      const recoveryBundle = await SecurityAuthEngine.requestAccount({
+        fullName: regName,
+        username: regUsername,
+        email: regEmail,
+        password: regPassword,
+        secQ1: regSecQ1,
+        secA1: regSecA1,
+        secQ2: regSecQ2,
+        secA2: regSecA2,
+        noteToHarun: regNote,
       });
-
-      const initial = createInitialVault(regName.trim());
-      const enc = await encryptVaultJson(initial, vaultKey, initial.schemaVersion);
-      safeStorageSet(`vault_${userId}`, JSON.stringify(enc));
-
       SoundFX.chime();
-      setIssuedMemberRecovery({
-        fullName: regName.trim(),
-        username: regUsername.trim(),
-        email: regEmail.trim(),
-        words,
-        pin,
-        secQ1: regSecQ1.trim(),
-        secQ2: regSecQ2.trim(),
-      });
-    } catch {
-      setErrorMsg('Failed to submit account request.');
+      setIssuedMemberRecovery(recoveryBundle);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to submit account request.';
+      if (msg.includes('banned')) {
+        setDeviceBanned(true);
+        setDeviceBanReason(msg);
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -995,36 +567,16 @@ export const AuthGate: React.FC = () => {
     setErrorMsg('');
     setLoading(true);
     try {
-      const res = await fetchWithTimeout('/api/auth/check-status', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: statusQuery }),
-        timeoutMs: 7000,
-      });
-      if (isJsonResponse(res)) {
-        const data = await res.json();
-        setStatusResult(data);
-        return;
-      }
-      const localUser = findLocalUser(statusQuery);
-      setStatusResult(
-        localUser
-          ? { found: true, status: localUser.status, username: localUser.username, createdAt: localUser.createdAt }
-          : { found: false }
-      );
+      const result = await SecurityAuthEngine.checkApprovalStatus(statusQuery);
+      setStatusResult(result);
     } catch {
-      const localUser = findLocalUser(statusQuery);
-      if (localUser) {
-        setStatusResult({ found: true, status: localUser.status, username: localUser.username, createdAt: localUser.createdAt });
-      } else {
-        setErrorMsg('Unable to check approval status right now.');
-      }
+      setErrorMsg('Unable to check approval status right now.');
     } finally {
       setLoading(false);
     }
   };
 
-  // ==================== PASSWORD RECOVERY MODAL ====================
+  // ==================== 3-STEP PASSWORD RECOVERY MODAL ====================
 
   const openRecoveryModal = () => {
     SoundFX.click();
@@ -1051,54 +603,29 @@ export const AuthGate: React.FC = () => {
     }
     setLoading(true);
     try {
-      const res = await fetchWithTimeout('/api/auth/login-init', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: recIdentifier.trim() }),
-        timeoutMs: 7000,
-      });
-      if (isJsonResponse(res)) {
-        const data = (await res.json()) as { secQ1?: string; secQ2?: string; error?: string };
-        if (res.ok) {
-          setRecLoadedQuestions({
-            q1: data.secQ1 || 'Security Question 1',
-            q2: data.secQ2 || 'Security Question 2',
-          });
-          setRecStep(2);
-          return;
-        }
-        if (res.status !== 404) {
-          setRecError(data.error || 'No account found matching that email or username.');
-          setLoading(false);
-          return;
-        }
-      }
-
-      const localUser = findLocalUser(recIdentifier);
-      if (!localUser) {
-        setRecError('No account found matching that email or username.');
-        setLoading(false);
-        return;
-      }
-      setRecLoadedQuestions({
-        q1: localUser.secQ1 || 'Security Question 1',
-        q2: localUser.secQ2 || 'Security Question 2',
-      });
+      const qs = await SecurityAuthEngine.lookupRecoveryQuestions(recIdentifier);
+      setRecLoadedQuestions(qs);
       setRecStep(2);
-    } catch {
-      const localUser = findLocalUser(recIdentifier);
-      if (localUser) {
-        setRecLoadedQuestions({
-          q1: localUser.secQ1 || 'Security Question 1',
-          q2: localUser.secQ2 || 'Security Question 2',
-        });
-        setRecStep(2);
-      } else {
-        setRecError('Unable to locate account right now.');
-      }
+    } catch (err) {
+      setRecError(err instanceof Error ? err.message : 'Unable to locate account right now.');
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleRecoveryStep2Continue = (e: React.FormEvent) => {
+    e.preventDefault();
+    SoundFX.click();
+    setRecError('');
+    if (recMethod === 'key' && recWords.trim().split(/\s+/).length < 6) {
+      setRecError('Please enter your complete 12-Word Master Recovery Key.');
+      return;
+    }
+    if (recMethod === 'pin' && (!recPin.trim() || !recA1.trim() || !recA2.trim())) {
+      setRecError('Please enter your 6-Digit Emergency PIN and both security question answers.');
+      return;
+    }
+    setRecStep(3);
   };
 
   const handleRecoverSubmit = async (e: React.FormEvent) => {
@@ -1117,74 +644,15 @@ export const AuthGate: React.FC = () => {
 
     setLoading(true);
     try {
-      const newSalt = generateSaltHex(16);
-      const { authVerifier: newAuthVerifier } = await deriveAuthAndVaultKeys(recNewPassword, newSalt);
-      const recoveryKeyHash = recMethod === 'key' ? await sha256Hex(recWords.trim().toLowerCase()) : undefined;
-      const pinHash = recMethod === 'pin' ? await sha256Hex(recPin.trim()) : undefined;
-      const secA1Hash = recMethod === 'pin' ? await sha256Hex(recA1.trim().toLowerCase()) : undefined;
-      const secA2Hash = recMethod === 'pin' ? await sha256Hex(recA2.trim().toLowerCase()) : undefined;
-
-      let recoveredViaBackend = false;
-      try {
-        const res = await fetchWithTimeout('/api/auth/recover', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            identifier: recIdentifier.trim(),
-            method: recMethod,
-            recoveryKeyHash,
-            pinHash,
-            secA1Hash,
-            secA2Hash,
-            newSalt,
-            newAuthVerifier,
-          }),
-          timeoutMs: 7000,
-        });
-
-        if (isJsonResponse(res)) {
-          const data = (await res.json()) as { ok?: boolean; error?: string };
-          if (!res.ok) {
-            setRecError(data.error || 'Recovery credentials did not match.');
-            setLoading(false);
-            return;
-          }
-          recoveredViaBackend = true;
-        }
-      } catch {
-        // static host fallback
-      }
-
-      const localUser = findLocalUser(recIdentifier);
-      if (!recoveredViaBackend) {
-        if (!localUser) {
-          setRecError('Account not found.');
-          setLoading(false);
-          return;
-        }
-        const okKey = recMethod === 'key' && recoveryKeyHash && localUser.recoveryKeyHash === recoveryKeyHash;
-        const okPin =
-          recMethod === 'pin' &&
-          pinHash &&
-          secA1Hash &&
-          secA2Hash &&
-          localUser.pinHash === pinHash &&
-          localUser.secA1Hash === secA1Hash &&
-          localUser.secA2Hash === secA2Hash;
-        if (!okKey && !okPin) {
-          setRecError('Recovery credentials did not match.');
-          setLoading(false);
-          return;
-        }
-      }
-
-      if (localUser) {
-        upsertLocalUser({
-          ...localUser,
-          salt: newSalt,
-          authVerifier: newAuthVerifier,
-        });
-      }
+      await SecurityAuthEngine.resetPasswordWithRecovery({
+        identifier: recIdentifier,
+        method: recMethod,
+        words: recWords,
+        pin: recPin,
+        ans1: recA1,
+        ans2: recA2,
+        newPassword: recNewPassword,
+      });
 
       SoundFX.chime();
       setRecoveryModalOpen(false);
@@ -1192,8 +660,8 @@ export const AuthGate: React.FC = () => {
       setPassword('');
       setTab('login');
       setInfoMsg('Master Password reset cleanly! Sign in with your new password.');
-    } catch {
-      setRecError('Error while resetting password.');
+    } catch (err) {
+      setRecError(err instanceof Error ? err.message : 'Error while resetting password.');
     } finally {
       setLoading(false);
     }
@@ -1225,86 +693,20 @@ export const AuthGate: React.FC = () => {
     setLoading(true);
     try {
       const text = await restoreFile.text();
-      const imported = importBackupPackageToLocalStorage(text);
-
-      const activeSalt = imported.user.salt || generateSaltHex(16);
-      const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(restorePassword, activeSalt);
-
-      if (imported.hasFullCredentials && authVerifier !== imported.user.authVerifier) {
-        setRestoreError('Incorrect Master Password for this .lifeos backup.');
-        setLoading(false);
-        return;
-      }
-
-      let restoredVault: VaultData = createInitialVault(imported.user.fullName);
-      try {
-        const raw = await decryptVaultJson<Partial<VaultData>>(imported.encryptedVault, vaultKey);
-        restoredVault = migrateVaultSchema(raw);
-      } catch {
-        // Re-anchor cleanly if legacy backup lacked salt
-      }
-
-      const finalUserRecord: LocalUserCredentialRecord = {
-        ...imported.user,
-        salt: activeSalt,
-        authVerifier,
-        needsFirstLocalBind: false,
-      };
-      upsertLocalUser(finalUserRecord);
-
-      let finalToken = `local_${generateSaltHex(16)}`;
-      let finalUser: UserProfile = {
-        id: finalUserRecord.id,
-        fullName: finalUserRecord.fullName,
-        username: finalUserRecord.username,
-        email: finalUserRecord.email,
-        role: 'owner',
-        status: 'approved',
-        storageQuotaMb: 1024,
-        createdAt: finalUserRecord.createdAt,
-      };
-
-      try {
-        const res = await fetchWithTimeout('/api/auth/restore-owner', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: finalUserRecord.id,
-            fullName: finalUserRecord.fullName,
-            username: finalUserRecord.username,
-            email: finalUserRecord.email,
-            salt: activeSalt,
-            authVerifier,
-            recoveryKeyHash: finalUserRecord.recoveryKeyHash,
-            pinHash: finalUserRecord.pinHash,
-            secQ1: finalUserRecord.secQ1,
-            secA1Hash: finalUserRecord.secA1Hash,
-            secQ2: finalUserRecord.secQ2,
-            secA2Hash: finalUserRecord.secA2Hash,
-            encryptedVault: imported.encryptedVault,
-          }),
-          timeoutMs: 7000,
-        });
-        if (isJsonResponse(res)) {
-          const data = (await res.json()) as { token?: string; user?: UserProfile; error?: string };
-          if (!res.ok || !data.token || !data.user) {
-            setRestoreError(data.error || 'Unable to restore owner vault.');
-            setLoading(false);
-            return;
-          }
-          finalToken = data.token;
-          finalUser = data.user;
-        }
-      } catch {
-        // static deployment fallback
-      }
-
+      const restored = await SecurityAuthEngine.restoreOwnerVaultWithPassword(text, restorePassword);
       setHasOwner(true);
       setRestoreModalOpen(false);
       SoundFX.chime();
-      await unlockSession(finalUser, finalToken, vaultKey, restoredVault);
-    } catch {
-      setRestoreError('Invalid or corrupted .lifeos backup file.');
+      await unlockSession(restored.user, restored.token, restored.vaultKey, restored.vault);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid or corrupted .lifeos backup file.';
+      if (msg.includes('banned')) {
+        setRestoreModalOpen(false);
+        setDeviceBanned(true);
+        setDeviceBanReason(msg);
+      } else {
+        setRestoreError(msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -1349,11 +751,47 @@ export const AuthGate: React.FC = () => {
         {!bootstrapChecked ? (
           <div className="py-10 flex flex-col items-center justify-center gap-3 text-center">
             <div className="w-9 h-9 rounded-full border-2 border-[#00F0FF]/30 border-t-[#00F0FF] animate-spin" />
-            <p className="text-sm text-slate-300">Verifying zero-trust vault state...</p>
+            <p className="text-sm text-slate-300">Verifying zero-trust vault &amp; device status...</p>
+          </div>
+        ) : deviceBanned ? (
+          /* ================================================================
+             BANNED DEVICE ACCESS BLOCKED SCREEN
+             ================================================================ */
+          <div className="py-4 space-y-4">
+            <div className="p-5 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-center space-y-3">
+              <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-400/40 flex items-center justify-center mx-auto">
+                <Ban className="w-6 h-6 text-rose-400" />
+              </div>
+              <h1 className="font-display text-lg font-extrabold text-rose-200">
+                Access Blocked: This device has been banned by the Administrator
+              </h1>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {deviceBanReason}
+              </p>
+              <div className="p-2.5 rounded-xl bg-black/50 border border-white/10 text-[11px] font-mono text-slate-400 break-all">
+                Device ID: {currentDeviceId}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                SoundFX.click();
+                setLoading(true);
+                const state = await SecurityAuthEngine.bootstrap();
+                setDeviceBanned(state.isBanned);
+                setDeviceBanReason(state.banReason || BANNED_DEVICE_ERROR);
+                setLoading(false);
+              }}
+              disabled={loading}
+              className="auth-btn w-full rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-slate-200 text-xs font-semibold"
+            >
+              <RotateCcw className="w-4 h-4 shrink-0" />
+              {loading ? 'Checking Device Status...' : 'Re-Check Device Access Status'}
+            </button>
           </div>
         ) : !hasOwner ? (
           /* ================================================================
-             AUTOMATIC FIRST-TIME OWNER SETUP WIZARD
+             FIRST-TIME OWNER SETUP WIZARD (DEVICE #1 AUTO-REGISTERED)
              ================================================================ */
           <div>
             <div className="mb-5 p-4 rounded-2xl bg-gradient-to-br from-[#00F0FF]/12 to-[#F5B041]/10 border border-[#00F0FF]/30">
@@ -1364,10 +802,9 @@ export const AuthGate: React.FC = () => {
                 Initialize Harun&apos;s Vault
               </h1>
               <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                Bind the Supreme Owner vault on this deployment. Your Master Password never leaves your browser in plaintext.
+                Bind your Supreme Owner vault and register this browser as Device #1 (Primary Owner Device).
               </p>
 
-              {/* 3-Step Visual Stepper */}
               <div className="grid grid-cols-3 gap-2 mt-3.5">
                 {[
                   { step: 1, label: '1. Identity' },
@@ -1418,7 +855,7 @@ export const AuthGate: React.FC = () => {
               <form onSubmit={handleOwnerStep1Next} autoComplete="off">
                 <div className="auth-field">
                   <label htmlFor="owner-fullname" className="auth-label">
-                    Owner Full Name / Display Name
+                    Full Name
                   </label>
                   <div className="auth-input-row">
                     <input
@@ -1436,7 +873,7 @@ export const AuthGate: React.FC = () => {
 
                 <div className="auth-field">
                   <label htmlFor="owner-username" className="auth-label">
-                    Owner Username
+                    Username
                   </label>
                   <div className="auth-input-row">
                     <input
@@ -1454,7 +891,7 @@ export const AuthGate: React.FC = () => {
 
                 <div className="auth-field">
                   <label htmlFor="owner-email" className="auth-label">
-                    Owner Email Address
+                    Email Address
                   </label>
                   <div className="auth-input-row">
                     <input
@@ -1684,7 +1121,7 @@ export const AuthGate: React.FC = () => {
               <div className="space-y-4">
                 <div className="p-4 rounded-2xl bg-emerald-500/12 border border-emerald-400/35">
                   <div className="font-display font-bold text-emerald-300 text-sm mb-1">
-                    Owner Vault Encrypted & Bound
+                    Owner Vault Encrypted &amp; Device #1 Registered
                   </div>
                   <p className="text-xs text-slate-300 leading-relaxed">
                     Save your <strong>12-Word Master Recovery Key</strong> and <strong>6-Digit Emergency PIN</strong> offline right now before entering your Sanctuary.
@@ -1778,7 +1215,6 @@ export const AuthGate: React.FC = () => {
               </div>
             )}
 
-            {/* Secondary Direct Password-Unlock Restore Modal Option & Clear Cache Reset */}
             {ownerStep !== 3 && (
               <div className="mt-5 pt-4 border-t border-white/10 flex flex-col items-center gap-1.5">
                 <button
@@ -1805,7 +1241,6 @@ export const AuthGate: React.FC = () => {
              RETURNING-USER & PUBLIC AUTH GATE (3 WELL-SPACED TABS)
              ================================================================ */
           <div>
-            {/* 3-Tab Switcher (wraps cleanly on 320px, 1 row on 400px+) */}
             <div className="flex flex-wrap gap-1.5 p-1.5 rounded-2xl bg-black/45 border border-white/10 mb-5">
               <button
                 type="button"
@@ -1935,7 +1370,6 @@ export const AuthGate: React.FC = () => {
                   {loading ? 'Deriving PBKDF2 Key...' : 'Unlock Vault'}
                 </button>
 
-                {/* Device Trust Pill + Forgot Password + Reset Cache Link */}
                 <div className="mt-4 flex flex-col items-center gap-2">
                   <button
                     type="button"
@@ -2273,7 +1707,7 @@ export const AuthGate: React.FC = () => {
 
             {/* TAB 3: CHECK APPROVAL STATUS */}
             {tab === 'status' && (
-              <form onSubmit={handleCheckStatus}>
+              <form onSubmit={handleCheckStatus} autoComplete="off">
                 <div className="auth-field">
                   <label htmlFor="status-query" className="auth-label">
                     Username or Email Address
@@ -2283,6 +1717,7 @@ export const AuthGate: React.FC = () => {
                       id="status-query"
                       type="text"
                       required
+                      autoComplete="off"
                       value={statusQuery}
                       onChange={(e) => setStatusQuery(e.target.value)}
                       placeholder="Enter your registered email or username"
@@ -2338,7 +1773,7 @@ export const AuthGate: React.FC = () => {
       </div>
 
       {/* ================================================================
-           DEDICATED ZERO-OVERLAP PASSWORD RECOVERY MODAL
+           DEDICATED 3-STEP ZERO-OVERLAP PASSWORD RECOVERY MODAL
            ================================================================ */}
       {recoveryModalOpen && (
         <div
@@ -2349,7 +1784,7 @@ export const AuthGate: React.FC = () => {
           className="auth-modal-overlay"
         >
           <div className="auth-card glass-panel rounded-3xl p-5 sm:p-7 shadow-2xl border border-white/20">
-            <div className="flex items-center justify-between gap-3 mb-5">
+            <div className="flex items-center justify-between gap-3 mb-4">
               <div className="flex items-center gap-2.5 min-w-0">
                 <KeyRound className="w-5 h-5 text-[#F5B041] shrink-0" />
                 <h2 id="recovery-modal-title" className="font-display text-base sm:text-lg font-bold text-white truncate">
@@ -2366,6 +1801,28 @@ export const AuthGate: React.FC = () => {
               </button>
             </div>
 
+            {/* 3-Step Recovery Progress Indicator */}
+            <div className="grid grid-cols-3 gap-1.5 mb-4">
+              {[
+                { step: 1, label: '1. Account' },
+                { step: 2, label: '2. Verify Key' },
+                { step: 3, label: '3. New Pass' },
+              ].map((s) => (
+                <div
+                  key={s.step}
+                  className={`py-1.5 px-2 rounded-lg text-center text-[11px] font-semibold border ${
+                    recStep === s.step
+                      ? 'bg-[#00F0FF]/20 border-[#00F0FF] text-[#00F0FF]'
+                      : recStep > s.step
+                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                      : 'bg-black/35 border-white/10 text-slate-400'
+                  }`}
+                >
+                  {s.label}
+                </div>
+              ))}
+            </div>
+
             {recError && (
               <div className="mb-4 p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/30 text-rose-200 text-sm flex items-start gap-2.5">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -2373,10 +1830,10 @@ export const AuthGate: React.FC = () => {
               </div>
             )}
 
-            {recStep === 1 ? (
+            {recStep === 1 && (
               <form onSubmit={handleRecoveryLookup} autoComplete="off">
                 <p className="text-xs text-slate-300 mb-4 leading-relaxed">
-                  Step 1 of 2: Enter your registered Email or Username to load your cryptographic recovery options.
+                  Step 1 of 3: Enter your registered Email or Username to load your cryptographic recovery options.
                 </p>
 
                 <div className="auth-field">
@@ -2402,14 +1859,18 @@ export const AuthGate: React.FC = () => {
                   disabled={loading}
                   className="auth-btn w-full rounded-xl bg-gradient-to-r from-[#00F0FF] to-[#0EA5E9] text-slate-950 font-bold"
                 >
-                  {loading ? 'Locating Account...' : 'Continue to Verification'}
+                  {loading ? 'Locating Account...' : 'Continue to Key Verification'}
                   <ArrowRight className="w-4 h-4 shrink-0" />
                 </button>
               </form>
-            ) : (
-              <form onSubmit={handleRecoverSubmit} autoComplete="off">
+            )}
+
+            {recStep === 2 && (
+              <form onSubmit={handleRecoveryStep2Continue} autoComplete="off">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4 p-3 rounded-xl bg-black/45 border border-white/10">
-                  <span className="text-xs text-slate-300 truncate">Account: <strong className="text-white">{recIdentifier}</strong></span>
+                  <span className="text-xs text-slate-300 truncate">
+                    Account: <strong className="text-white">{recIdentifier}</strong>
+                  </span>
                   <button
                     type="button"
                     onClick={() => {
@@ -2527,6 +1988,34 @@ export const AuthGate: React.FC = () => {
                   </>
                 )}
 
+                <div className="flex flex-wrap gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      SoundFX.click();
+                      setRecStep(1);
+                    }}
+                    className="auth-btn flex-1 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-slate-200 font-semibold px-4"
+                  >
+                    <ArrowLeft className="w-4 h-4" /> Back
+                  </button>
+                  <button
+                    type="submit"
+                    className="auth-btn flex-[2] rounded-xl bg-gradient-to-r from-[#00F0FF] to-[#0EA5E9] text-slate-950 font-bold px-4"
+                  >
+                    Continue to New Password
+                    <ArrowRight className="w-4 h-4 shrink-0" />
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {recStep === 3 && (
+              <form onSubmit={handleRecoverSubmit} autoComplete="off">
+                <p className="text-xs text-slate-300 mb-4 leading-relaxed">
+                  Step 3 of 3: Choose a strong new Master Password (10+ chars, upper, lower, number, symbol).
+                </p>
+
                 <div className="auth-field">
                   <div className="auth-label-row">
                     <label htmlFor="rec-new-pass" className="auth-label">
@@ -2584,14 +2073,26 @@ export const AuthGate: React.FC = () => {
                   </div>
                 </div>
 
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="auth-btn w-full rounded-xl bg-gradient-to-r from-[#F5B041] to-[#D97706] text-slate-950 font-bold"
-                >
-                  <KeyRound className="w-4 h-4 shrink-0" />
-                  {loading ? 'Re-keying Vault...' : 'Reset Master Password'}
-                </button>
+                <div className="flex flex-wrap gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      SoundFX.click();
+                      setRecStep(2);
+                    }}
+                    className="auth-btn flex-1 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-slate-200 font-semibold px-4"
+                  >
+                    <ArrowLeft className="w-4 h-4" /> Back
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="auth-btn flex-[2] rounded-xl bg-gradient-to-r from-[#F5B041] to-[#D97706] text-slate-950 font-bold px-4"
+                  >
+                    <KeyRound className="w-4 h-4 shrink-0" />
+                    {loading ? 'Re-keying Vault...' : 'Reset Master Password'}
+                  </button>
+                </div>
               </form>
             )}
           </div>

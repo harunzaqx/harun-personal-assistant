@@ -46,3 +46,8 @@ export async function fetchWithTimeout(
     clearTimeout(timer);
   }
 }
+
+export function isJsonResponse(res: Response): boolean {
+  const ct = res.headers.get('content-type') || '';
+  return ct.toLowerCase().includes('application/json');
+}

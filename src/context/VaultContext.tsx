@@ -4,8 +4,8 @@ import { EncryptedBlob, decryptVaultJson, encryptVaultJson } from '../utils/cryp
 import { createInitialVault, migrateVaultSchema } from '../data/seedData';
 import { SoundFX } from '../utils/soundfx';
 import { getShashemenePrayerTimes } from '../utils/ethiopianDate';
-import { fetchWithTimeout, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
-import { getLocalUsers, isJsonResponse, upsertLocalUser } from '../utils/localAuth';
+import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
+import { SecurityAuthEngine } from '../utils/SecurityAuthEngine';
 
 export interface ExecutiveMetrics {
   semesterEarned: number;
@@ -28,12 +28,17 @@ export interface ExecutiveMetrics {
   salahConflicts: Array<{ taskTitle: string; taskTime: string; prayerName: string; prayerTime: string }>;
 }
 
+export type SettingsTabId = 'seo' | 'logo' | 'security' | 'devices' | 'status' | 'performance';
+
 interface VaultContextValue {
   user: UserProfile | null;
   token: string | null;
   vault: VaultData | null;
   activeView: ViewId;
   setActiveView: (v: ViewId) => void;
+  settingsTab: SettingsTabId;
+  setSettingsTab: (t: SettingsTabId) => void;
+  openDevicesManager: () => void;
   unlockSession: (user: UserProfile, token: string, key: CryptoKey, loadedVault?: VaultData) => Promise<void>;
   lockSession: (reason?: string) => void;
   updateVault: (updater: (prev: VaultData) => VaultData) => void;
@@ -46,6 +51,8 @@ interface VaultContextValue {
   clearLockNotice: () => void;
   pendingApprovalCount: number;
   refreshPendingCount: () => Promise<void>;
+  activeDevicesCount: number;
+  refreshDevicesCount: () => Promise<void>;
   metrics: ExecutiveMetrics;
   exportLifeOsBackup: () => Promise<void>;
   markBackupCompleted: () => void;
@@ -62,11 +69,13 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const vaultKeyRef = useRef<CryptoKey | null>(null);
 
   const [activeView, setActiveViewState] = useState<ViewId>('dashboard');
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('seo');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [activeUploadsCount, setActiveUploadsCount] = useState(0);
   const [isPrivacyBlurred, setIsPrivacyBlurred] = useState(false);
   const [lockNotice, setLockNotice] = useState('');
   const [pendingApprovalCount, setPendingApprovalCount] = useState(0);
+  const [activeDevicesCount, setActiveDevicesCount] = useState(1);
 
   const lastActivityRef = useRef<number>(Date.now());
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -83,6 +92,15 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, []);
 
+  const refreshDevicesCount = useCallback(async () => {
+    try {
+      const count = await SecurityAuthEngine.getActiveDevicesCount(token);
+      setActiveDevicesCount(count);
+    } catch {
+      // ignore
+    }
+  }, [token]);
+
   useEffect(() => {
     refreshPendingCount();
   }, [refreshPendingCount]);
@@ -90,6 +108,13 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const setActiveView = useCallback((v: ViewId) => {
     SoundFX.swoosh();
     setActiveViewState(v);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openDevicesManager = useCallback(() => {
+    SoundFX.swoosh();
+    setSettingsTab('devices');
+    setActiveViewState('settings');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
@@ -179,9 +204,13 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         await persistEncryptedVault(loaded, loggedInUser, sessionToken, key);
       }
 
+      SecurityAuthEngine.syncBannedDevicesFromVault(loaded.security?.bannedDevices);
+      SecurityAuthEngine.ensureCurrentDeviceRegistered(loggedInUser);
       SoundFX.muted = !loaded.settings.soundFxEnabled;
       setVault(loaded);
       setActiveViewState('dashboard');
+      const activeCnt = await SecurityAuthEngine.getActiveDevicesCount(sessionToken);
+      setActiveDevicesCount(Math.max(1, activeCnt));
       if (loggedInUser.role === 'owner') {
         refreshPendingCount();
       }
@@ -189,15 +218,20 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [persistEncryptedVault, refreshPendingCount]
   );
 
-  const lockSession = useCallback((reason = '') => {
-    SoundFX.lock();
-    vaultKeyRef.current = null;
-    setVault(null);
-    setUser(null);
-    setToken(null);
-    setIsPrivacyBlurred(false);
-    if (reason) setLockNotice(reason);
-  }, []);
+  const lockSession = useCallback(
+    (reason = '') => {
+      SoundFX.lock();
+      const activeTok = token;
+      vaultKeyRef.current = null;
+      setVault(null);
+      setUser(null);
+      setToken(null);
+      setIsPrivacyBlurred(false);
+      if (reason) setLockNotice(reason);
+      SecurityAuthEngine.lockCurrentDevice(activeTok).catch(() => {});
+    },
+    [token]
+  );
 
   const updateVault = useCallback(
     (updater: (prev: VaultData) => VaultData) => {
@@ -261,6 +295,21 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     window.addEventListener('mousemove', bumpActivity, { passive: true });
     document.addEventListener('visibilitychange', onVisibilityChange);
 
+    const checkSessionValidity = async () => {
+      const check = await SecurityAuthEngine.validateCurrentSession(token);
+      if (!check.valid) {
+        lockSession(check.reason || 'Session ended by Administrator.');
+      }
+    };
+
+    const onStorageSync = (ev: StorageEvent) => {
+      if (ev.key === 'harun_device_registry' || ev.key === 'harun_banned_devices') {
+        checkSessionValidity();
+        refreshDevicesCount();
+      }
+    };
+    window.addEventListener('storage', onStorageSync);
+
     const interval = setInterval(() => {
       if (activeUploadsCount > 0) {
         lastActivityRef.current = Date.now(); // Keep-alive while uploading/syncing
@@ -272,20 +321,27 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }, 5000);
 
+    const heartbeatInterval = setInterval(() => {
+      checkSessionValidity();
+      refreshDevicesCount();
+    }, 15000);
+
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('pointerdown', bumpActivity);
       window.removeEventListener('mousemove', bumpActivity);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('storage', onStorageSync);
       clearInterval(interval);
+      clearInterval(heartbeatInterval);
     };
-  }, [activeUploadsCount, lockSession, vault]);
+  }, [activeUploadsCount, lockSession, refreshDevicesCount, token, vault]);
 
   const exportLifeOsBackup = useCallback(async () => {
     if (!vault || !user || !vaultKeyRef.current) return;
     const encrypted = await encryptVaultJson(vault, vaultKeyRef.current, vault.schemaVersion);
 
-    let credentials = getLocalUsers().find(
+    let credentials = SecurityAuthEngine.getLocalUsers().find(
       (u) => u.id === user.id || u.email.toLowerCase() === user.email.toLowerCase()
     );
 
@@ -299,7 +355,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const data = (await res.json()) as { credentials?: typeof credentials };
           if (data.credentials) {
             credentials = data.credentials;
-            upsertLocalUser(data.credentials);
+            SecurityAuthEngine.upsertLocalUser(data.credentials);
           }
         }
       } catch {
@@ -507,6 +563,9 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         vault,
         activeView,
         setActiveView,
+        settingsTab,
+        setSettingsTab,
+        openDevicesManager,
         unlockSession,
         lockSession,
         updateVault,
@@ -519,6 +578,8 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         clearLockNotice,
         pendingApprovalCount,
         refreshPendingCount,
+        activeDevicesCount,
+        refreshDevicesCount,
         metrics,
         exportLifeOsBackup,
         markBackupCompleted,

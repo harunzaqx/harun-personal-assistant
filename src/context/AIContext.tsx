@@ -4,8 +4,7 @@ import { AIVibeMode } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
 import { getNextPrayerCountdown } from '../utils/ethiopianDate';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
-import { fetchWithTimeout } from '../utils/safeWeb';
-import { isJsonResponse } from '../utils/localAuth';
+import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
 
 interface AIContextValue {
   isSpeaking: boolean;

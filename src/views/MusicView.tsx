@@ -20,8 +20,7 @@ import { useVault } from '../context/VaultContext';
 import { TrackItem } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
 import { getOfflineTrackSignature, parseOfflineTrackMeta } from '../utils/offlineLyrics';
-import { fetchWithTimeout } from '../utils/safeWeb';
-import { isJsonResponse } from '../utils/localAuth';
+import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
 
 export const MusicView: React.FC = () => {
   const { vault, updateVault, incrementUpload, decrementUpload } = useVault();
