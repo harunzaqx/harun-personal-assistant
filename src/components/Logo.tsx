@@ -15,13 +15,13 @@ export const BrandLogo: React.FC<LogoProps> = ({ settings, size = 36, showWordma
   const customImg = settings?.customLogoDataUrl;
 
   return (
-    <div className="flex items-center gap-3 shrink-0 select-none">
+    <div className="flex items-center gap-2 sm:gap-3 min-w-0 max-w-full select-none">
       {customImg ? (
         <img
           src={customImg}
           alt="Brand Crest"
           style={{ width: size, height: size }}
-          className="rounded-xl object-cover border border-white/15"
+          className="rounded-xl object-cover border border-white/15 shrink-0"
         />
       ) : (
         <svg
@@ -31,6 +31,7 @@ export const BrandLogo: React.FC<LogoProps> = ({ settings, size = 36, showWordma
           fill="none"
           xmlns="http://www.w3.org/2000/svg"
           aria-label="Harun Obsidian Prism Crest"
+          className="shrink-0"
         >
           <defs>
             <linearGradient id="crestCyan" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -91,9 +92,9 @@ export const BrandLogo: React.FC<LogoProps> = ({ settings, size = 36, showWordma
         </svg>
       )}
       {showWordmark && (
-        <div className="leading-none whitespace-nowrap">
-          <div className="font-display text-sm font-extrabold tracking-[0.14em] text-white">HARUN</div>
-          <div className="text-[10px] font-medium tracking-[0.16em] text-slate-400">PERSONAL ASSISTANT</div>
+        <div className="min-w-0 flex-1 overflow-hidden leading-none">
+          <div className="font-display text-[clamp(11px,3.2vw,15px)] font-extrabold tracking-[0.12em] text-white whitespace-nowrap truncate">HARUN</div>
+          <div className="text-[clamp(8.5px,2.2vw,10px)] font-medium tracking-[0.12em] text-slate-400 whitespace-nowrap truncate">PERSONAL ASSISTANT</div>
         </div>
       )}
     </div>

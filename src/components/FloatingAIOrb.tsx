@@ -11,21 +11,21 @@ export const FloatingAIOrb: React.FC = () => {
 
   if (activeView === 'ai') return null;
 
-  // Position cleanly above the docked MiniPlayer whenever a track is loaded
-  const bottomPosClass = currentTrack ? 'bottom-[152px] lg:bottom-24' : 'bottom-[74px] lg:bottom-6';
+  // Position cleanly above the bottom nav (84px) or docked MiniPlayer (152px)
+  const bottomPosClass = currentTrack ? 'bottom-[152px] lg:bottom-24' : 'bottom-[84px] lg:bottom-6';
 
   return (
-    <div className={`fixed ${bottomPosClass} right-4 z-floating flex items-center gap-2 no-print transition-all duration-200`}>
+    <div className={`fixed ${bottomPosClass} right-4 z-[210] flex items-center gap-2 no-print transition-all duration-200`}>
       <button
         type="button"
         onClick={toggleVoiceCall}
         title={isVoiceCallActive ? 'End Voice Call with Spruce' : 'Quick Voice Call with Spruce'}
-        className={`w-12 h-12 rounded-full shadow-2xl border flex items-center justify-center cursor-pointer transition ${
+        className={`w-[46px] h-[46px] rounded-full shadow-2xl border flex items-center justify-center cursor-pointer transition ${
           isVoiceCallActive
-            ? 'bg-rose-500 border-rose-300 text-white scale-110'
+            ? 'bg-rose-500 border-rose-300 text-white scale-110 opacity-100'
             : isSpeaking
-            ? 'bg-[#F5B041] border-amber-200 text-slate-950'
-            : 'bg-[#0A101F]/90 border-[#00F0FF]/50 text-[#00F0FF] hover:scale-105'
+            ? 'bg-[#F5B041] border-amber-200 text-slate-950 opacity-100'
+            : 'bg-[#0A101F]/90 border-[#00F0FF]/50 text-[#00F0FF] opacity-80 hover:opacity-100 hover:scale-105'
         }`}
       >
         {isVoiceCallActive ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}

@@ -56,7 +56,7 @@
 
 /* Global Zero-Overlap Content Clearance & Flex/Grid Text Wrap Guards */
 #mainContent {
-  padding-bottom: 140px;
+  padding-bottom: 145px;
 }
 
 @media (min-width: 1024px) {

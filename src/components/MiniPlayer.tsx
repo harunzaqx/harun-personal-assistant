@@ -226,7 +226,7 @@ export const MiniPlayer: React.FC = () => {
   return (
     <>
       {/* FLOATING DOCKED MINI-PLAYER */}
-      <div className="fixed bottom-16 lg:bottom-4 left-3 right-3 lg:left-[276px] lg:right-6 z-floating no-print">
+      <div className="fixed bottom-[68px] lg:bottom-4 left-3 right-3 lg:left-[276px] lg:right-6 z-[190] lg:z-floating no-print">
         <div className="glass-panel rounded-2xl px-3.5 py-2.5 shadow-2xl border border-[#00F0FF]/25 flex items-center gap-3">
           {/* Album Art / Expand Trigger */}
           <button
