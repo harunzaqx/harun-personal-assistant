@@ -1,0 +1,295 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    overflow-x: hidden;
+    background-color: #06080F;
+    color: #F1F5F9;
+    font-family: 'Manrope', 'Noto Sans Ethiopic', -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Plus Jakarta Sans', 'Noto Sans Ethiopic', sans-serif;
+    text-wrap: balance;
+  }
+
+  .font-mono, .tabular-nums {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Midnight Obsidian Glassmorphism Surfaces */
+.glass-panel {
+  background: rgba(15, 22, 38, 0.72);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.glass-panel-subtle {
+  background: rgba(12, 18, 32, 0.56);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+/* Tactile Interactive Control */
+.tactile-card {
+  cursor: pointer;
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms ease, background-color 180ms ease;
+}
+.tactile-card:hover {
+  border-color: rgba(0, 240, 255, 0.32);
+}
+.tactile-card:active {
+  transform: scale(0.985);
+}
+
+/* Global Zero-Overlap Content Clearance & Flex/Grid Text Wrap Guards */
+#mainContent {
+  padding-bottom: 140px;
+}
+
+@media (min-width: 1024px) {
+  #mainContent {
+    padding-bottom: 96px;
+  }
+}
+
+#mainContent .glass-panel,
+#mainContent .glass-panel-subtle,
+#mainContent .tactile-card {
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+/* Z-Index Strict Hierarchy */
+.z-base { z-index: 1; }
+.z-topbar { z-index: 100; }
+.z-nav { z-index: 200; }
+.z-floating { z-index: 300; }
+.z-modal { z-index: 400; }
+.z-panic { z-index: 9999; }
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(6, 8, 15, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 240, 255, 0.4);
+}
+
+/* Privacy Blur when Tab Switched */
+.privacy-blur-active {
+  filter: blur(24px) brightness(0.4);
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Print & PDF Reports Mode */
+@media print {
+  body {
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .glass-panel, .glass-panel-subtle {
+    background: #FFFFFF !important;
+    border: 1px solid #CBD5E1 !important;
+    backdrop-filter: none !important;
+    color: #0F172A !important;
+  }
+  .block-print-vault {
+    display: none !important;
+  }
+}
+
+@keyframes spinSlow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.animate-spin-slow {
+  animation: spinSlow 14s linear infinite;
+}
+
+/* ================================================================
+   ZERO-OVERLAP AUTH GATE, OWNER SETUP WIZARD & RECOVERY MODAL
+   ================================================================ */
+#authGate,
+.auth-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom)) 16px;
+}
+
+#authGate {
+  background-color: #06080F;
+}
+
+.auth-modal-overlay {
+  z-index: 10000;
+  background: rgba(3, 5, 11, 0.82);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.auth-aurora-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.auth-card {
+  margin: auto;
+  max-width: 440px;
+  width: 100%;
+  position: relative;
+  z-index: 2;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+  width: 100%;
+  min-width: 0;
+}
+
+.auth-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.auth-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #CBD5E1;
+  line-height: 1.35;
+}
+
+.auth-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  width: 100%;
+  padding: 0 12px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.54);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.auth-input-row:focus-within {
+  border-color: #00F0FF;
+  box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.16);
+}
+
+.auth-input {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 44px;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #F8FAFC;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.auth-input::placeholder {
+  color: #64748B;
+}
+
+.auth-eye-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  margin-right: -8px;
+  border: none;
+  background: transparent;
+  color: #94A3B8;
+  cursor: pointer;
+  border-radius: 10px;
+  transition: color 150ms ease, background-color 150ms ease;
+}
+
+.auth-eye-btn:hover {
+  color: #FFFFFF;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.auth-textarea {
+  width: 100%;
+  min-height: 82px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.54);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #F8FAFC;
+  font-size: 16px;
+  line-height: 1.4;
+  resize: vertical;
+  outline: none;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.auth-textarea:focus {
+  border-color: #00F0FF;
+  box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.16);
+}
+
+.auth-textarea::placeholder {
+  color: #64748B;
+}
+
+.auth-btn {
+  min-height: 44px;
+  font-size: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+}
+

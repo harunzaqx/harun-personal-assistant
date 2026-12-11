@@ -1,0 +1,6 @@
+{
+  "name": "Harun Personal Assistant",
+  "description": "Private Life OS, Voice AI Companion, Media Hub & Executive Manager built for Harun.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

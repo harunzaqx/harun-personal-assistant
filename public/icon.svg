@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00F0FF"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5B041"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#06080F"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)"/>
+  <!-- Double-lined hexagonal obsidian shield -->
+  <polygon points="256,36 446,146 446,366 256,476 66,366 66,146" fill="#0A101D" stroke="rgba(255,255,255,0.22)" stroke-width="6"/>
+  <polygon points="256,56 428,156 428,356 256,456 84,356 84,156" fill="#06080F" stroke="url(#cyanGrad)" stroke-width="2.5" stroke-opacity="0.65"/>
+  <!-- Vertically split diamond prism -->
+  <polygon points="256,104 148,256 256,408" fill="url(#cyanGrad)" fill-opacity="0.22" stroke="url(#cyanGrad)" stroke-width="3"/>
+  <polygon points="256,104 364,256 256,408" fill="url(#goldGrad)" fill-opacity="0.22" stroke="url(#goldGrad)" stroke-width="3"/>
+  <!-- Architectural H monogram -->
+  <rect x="174" y="168" width="28" height="176" rx="6" fill="url(#cyanGrad)"/>
+  <rect x="310" y="168" width="28" height="176" rx="6" fill="url(#goldGrad)"/>
+  <rect x="202" y="244" width="108" height="24" rx="4" fill="#F8FAFC"/>
+  <!-- Four-point North Star spark on crossbar -->
+  <path d="M256 214 L264 246 L296 256 L264 266 L256 298 L248 266 L216 256 L248 246 Z" fill="#FFFFFF"/>
+</svg>
