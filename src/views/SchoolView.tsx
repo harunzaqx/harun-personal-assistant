@@ -1,25 +1,107 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Award, Calculator, Calendar, History, Plus, Printer, Sparkles, TrendingUp, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Award,
+  Calculator,
+  Calendar,
+  History,
+  Pencil,
+  Plus,
+  Printer,
+  Sparkles,
+  Trash2,
+  TrendingUp,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import { useVault } from '../context/VaultContext';
-import { AssessmentCategory, SubjectRecord } from '../types/vault';
+import { AssessmentCategory, AssessmentReason, ScoreLogEntry, SubjectRecord } from '../types/vault';
 import { StudySuite } from '../components/StudySuite';
 import { SoundFX } from '../utils/soundfx';
+import { toEthiopianDate } from '../utils/ethiopianDate';
 
-const ASSESSMENT_CATEGORIES: Array<{ value: AssessmentCategory; short: string }> = [
-  { value: 'Quiz / Class Test', short: 'Quiz / Test' },
-  { value: 'Midterm Exam', short: 'Mid Exam' },
-  { value: 'Assignment / Project', short: 'Assignment' },
-  { value: 'Class Work', short: 'Class Work' },
-  { value: 'Exercise Book Mark', short: 'Exercise Book' },
-  { value: 'Make-Up / Participation Mark', short: 'Make-Up / Part.' },
-  { value: 'Final Exam', short: 'Final Exam' },
-  { value: 'Custom / Other', short: 'Other' },
+const ASSESSMENT_REASONS: AssessmentReason[] = [
+  'Mid Exam',
+  'Quiz / Test',
+  'Assignment',
+  'Class Work',
+  'Exercise Book Mark',
+  'Make-Up / Attendance Mark',
+  'Final Exam',
+  'Custom Reason',
 ];
 
-const CATEGORY_SHORT_MAP: Record<AssessmentCategory, string> = ASSESSMENT_CATEGORIES.reduce(
-  (acc, item) => ({ ...acc, [item.value]: item.short }),
-  {} as Record<AssessmentCategory, string>
-);
+function normalizeReason(entry: ScoreLogEntry): AssessmentReason {
+  const raw = (entry.reason || entry.category || '').trim();
+  if (raw === 'Midterm Exam' || raw === 'Mid Exam') return 'Mid Exam';
+  if (raw === 'Quiz / Class Test' || raw === 'Quiz / Test') return 'Quiz / Test';
+  if (raw === 'Assignment / Project' || raw === 'Assignment') return 'Assignment';
+  if (raw === 'Class Work') return 'Class Work';
+  if (raw === 'Exercise Book Mark') return 'Exercise Book Mark';
+  if (raw === 'Make-Up / Participation Mark' || raw === 'Make-Up / Attendance Mark') {
+    return 'Make-Up / Attendance Mark';
+  }
+  if (raw === 'Final Exam') return 'Final Exam';
+  if (raw === 'Custom / Other' || raw === 'Custom Reason') return 'Custom Reason';
+  const lbl = (entry.label || '').toLowerCase();
+  if (lbl.includes('mid')) return 'Mid Exam';
+  if (lbl.includes('quiz') || lbl.includes('test')) return 'Quiz / Test';
+  if (lbl.includes('final')) return 'Final Exam';
+  if (lbl.includes('essay') || lbl.includes('assign') || lbl.includes('project')) return 'Assignment';
+  return 'Custom Reason';
+}
+
+function getEntryOutOf(entry: ScoreLogEntry): number {
+  const raw = typeof entry.outOf === 'number' ? entry.outOf : entry.possible;
+  return Number.isFinite(raw) ? Math.max(0, raw) : 0;
+}
+
+function getEntryGet(entry: ScoreLogEntry): number {
+  const raw = typeof entry.get === 'number' ? entry.get : entry.earned;
+  return Number.isFinite(raw) ? Math.max(0, raw) : 0;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function formatSafeEthDate(dateStr?: string): string {
+  if (!dateStr || dateStr === 'Today') {
+    return toEthiopianDate(new Date()).formatted;
+  }
+  const m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) {
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    if (!Number.isNaN(dt.getTime())) return toEthiopianDate(dt).formatted;
+  }
+  const parsed = new Date(dateStr);
+  return Number.isNaN(parsed.getTime()) ? '' : toEthiopianDate(parsed).formatted;
+}
+
+function computeSubjectStats(subj: SubjectRecord) {
+  const hasHistory = subj.history.length > 0;
+  const totalGet = round2(
+    hasHistory
+      ? subj.history.reduce((sum, h) => sum + getEntryGet(h), 0)
+      : Math.max(0, subj.earnedPoints)
+  );
+  const totalOutOf = round2(
+    hasHistory
+      ? subj.history.reduce((sum, h) => sum + getEntryOutOf(h), 0)
+      : Math.max(0, subj.possiblePointsSoFar)
+  );
+  const totalLoss = round2(Math.max(0, totalOutOf - totalGet));
+  const remainingPoints = round2(Math.max(0, 100 - totalOutOf));
+  const currentAvgPct = totalOutOf > 0 ? Math.round((totalGet / totalOutOf) * 1000) / 10 : 0;
+  const maxAverage = round2(Math.min(100, totalGet + remainingPoints));
+  return {
+    totalGet,
+    totalOutOf,
+    totalLoss,
+    remainingPoints,
+    currentAvgPct,
+    maxAverage,
+  };
+}
 
 function evaluateScoreExpression(raw: string): { ok: boolean; value: number } {
   const cleaned = raw
@@ -112,14 +194,18 @@ export const SchoolView: React.FC = () => {
   const [showAddSubj, setShowAddSubj] = useState(false);
   const [newSubjName, setNewSubjName] = useState('');
 
-  // Quick Update Points inside Subject Drawer
-  const [earnedInput, setEarnedInput] = useState(0);
-  const [possibleInput, setPossibleInput] = useState(0);
-  const [assessLabel, setAssessLabel] = useState('');
-  const [assessCategory, setAssessCategory] = useState<AssessmentCategory>('Quiz / Class Test');
-  const [historyFilter, setHistoryFilter] = useState<'All' | AssessmentCategory>('All');
+  // Structured Assessment Form (Reason, Out Of, Get, On, By)
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [reasonInput, setReasonInput] = useState<AssessmentReason>('Mid Exam');
+  const [customReasonText, setCustomReasonText] = useState('');
+  const [outOfInput, setOutOfInput] = useState<number>(20);
+  const [getInput, setGetInput] = useState<number>(15);
+  const [dateInput, setDateInput] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [teacherInput, setTeacherInput] = useState<string>('');
+  const [historyFilter, setHistoryFilter] = useState<'All' | AssessmentReason>('All');
   const [calcOpen, setCalcOpen] = useState(false);
   const [calcExpr, setCalcExpr] = useState('');
+  const [formError, setFormError] = useState('');
 
   // Past Year Form
   const [pyLabel, setPyLabel] = useState('');
@@ -224,74 +310,180 @@ export const SchoolView: React.FC = () => {
     });
   }, [tab, vault]);
 
+  const rememberedTeachers = useMemo(() => {
+    const set = new Set<string>();
+    const all = [...(vault?.subjects || []), ...(vault?.nextSemesterSubjects || [])];
+    for (const s of all) {
+      if (s.defaultTeacherName?.trim()) set.add(s.defaultTeacherName.trim());
+      for (const h of s.history) {
+        if (h.teacherName?.trim()) set.add(h.teacherName.trim());
+      }
+    }
+    return Array.from(set);
+  }, [vault?.nextSemesterSubjects, vault?.subjects]);
+
   if (!vault) return null;
+
+  const getLastTeacherForSubject = (subj: SubjectRecord): string => {
+    if (subj.defaultTeacherName?.trim()) return subj.defaultTeacherName.trim();
+    for (let i = subj.history.length - 1; i >= 0; i--) {
+      const t = subj.history[i].teacherName?.trim();
+      if (t) return t;
+    }
+    return '';
+  };
 
   const openSubjectModal = (subj: SubjectRecord, nextSem: boolean) => {
     SoundFX.click();
     setSelectedSubject(subj);
     setIsNextMode(nextSem);
-    setEarnedInput(subj.earnedPoints);
-    setPossibleInput(subj.possiblePointsSoFar);
-    setAssessCategory('Quiz / Class Test');
+    setEditingEntryId(null);
+    setReasonInput('Mid Exam');
+    setCustomReasonText('');
+    setOutOfInput(20);
+    setGetInput(15);
+    setDateInput(new Date().toISOString().slice(0, 10));
+    setTeacherInput(getLastTeacherForSubject(subj));
     setHistoryFilter('All');
     setCalcOpen(false);
     setCalcExpr('');
+    setFormError('');
   };
 
   const calcEval = evaluateScoreExpression(calcExpr);
 
-  const saveSubjectPoints = () => {
-    if (!selectedSubject) return;
-    SoundFX.chime();
-    const safePossible = Math.min(100, Math.max(earnedInput, possibleInput));
-    const safeEarned = Math.min(safePossible, Math.max(0, earnedInput));
-
-    const shouldAddHistory =
-      Boolean(assessLabel.trim()) ||
-      safeEarned !== selectedSubject.earnedPoints ||
-      safePossible !== selectedSubject.possiblePointsSoFar;
-
-    const newLogEntry = shouldAddHistory
-      ? {
-          id: `log_${Date.now()}`,
-          label: assessLabel.trim() || assessCategory,
-          category: assessCategory,
-          earned: safeEarned,
-          possible: safePossible,
-          date: new Date().toISOString().slice(0, 10),
-        }
-      : null;
-
-    const updatedHistory = newLogEntry ? [...selectedSubject.history, newLogEntry] : selectedSubject.history;
+  const commitHistoryUpdate = (
+    subjectId: string,
+    updatedHistory: ScoreLogEntry[],
+    rememberedTeacher?: string
+  ) => {
+    const totalGet = round2(updatedHistory.reduce((sum, h) => sum + getEntryGet(h), 0));
+    const totalOutOf = round2(updatedHistory.reduce((sum, h) => sum + getEntryOutOf(h), 0));
 
     const updater = (list: SubjectRecord[]) =>
       list.map((s) =>
-        s.id === selectedSubject.id
+        s.id === subjectId
           ? {
               ...s,
-              earnedPoints: safeEarned,
-              possiblePointsSoFar: safePossible,
-              history: newLogEntry ? [...s.history, newLogEntry] : s.history,
+              earnedPoints: totalGet,
+              possiblePointsSoFar: totalOutOf,
+              defaultTeacherName: rememberedTeacher?.trim() ? rememberedTeacher.trim() : s.defaultTeacherName,
+              history: updatedHistory,
             }
           : s
       );
 
-    updateVault((prev) => ({
-      ...prev,
-      subjects: isNextMode ? prev.subjects : updater(prev.subjects),
-      nextSemesterSubjects: isNextMode ? updater(prev.nextSemesterSubjects) : prev.nextSemesterSubjects,
-    }));
-    setAssessLabel('');
+    updateVault((prev) => {
+      const nextSubjects = isNextMode ? prev.subjects : updater(prev.subjects);
+      const nextSemSubjects = isNextMode ? updater(prev.nextSemesterSubjects) : prev.nextSemesterSubjects;
+
+      let nextRank = prev.estimatedClassRank;
+      if (!isNextMode) {
+        const semEarned = nextSubjects.reduce((acc, s) => acc + s.earnedPoints, 0);
+        const semPossible = nextSubjects.reduce((acc, s) => acc + s.possiblePointsSoFar, 0);
+        const avgPct = semPossible > 0 ? (semEarned / semPossible) * 100 : 0;
+        nextRank = Math.max(
+          1,
+          Math.min(prev.classSize, Math.round(1 + ((100 - avgPct) / 100) * Math.max(1, prev.classSize * 0.45)))
+        );
+      }
+
+      return {
+        ...prev,
+        subjects: nextSubjects,
+        nextSemesterSubjects: nextSemSubjects,
+        estimatedClassRank: nextRank,
+      };
+    });
+
     setSelectedSubject((prev) =>
-      prev
+      prev && prev.id === subjectId
         ? {
             ...prev,
-            earnedPoints: safeEarned,
-            possiblePointsSoFar: safePossible,
+            earnedPoints: totalGet,
+            possiblePointsSoFar: totalOutOf,
+            defaultTeacherName: rememberedTeacher?.trim() ? rememberedTeacher.trim() : prev.defaultTeacherName,
             history: updatedHistory,
           }
-        : null
+        : prev
     );
+  };
+
+  const handleSaveAssessment = () => {
+    if (!selectedSubject) return;
+    const safeOutOf = round2(Number(outOfInput));
+    const safeGet = round2(Number(getInput));
+
+    if (!Number.isFinite(safeOutOf) || safeOutOf <= 0) {
+      setFormError('Out Of must be greater than 0.');
+      return;
+    }
+    if (!Number.isFinite(safeGet) || safeGet < 0 || safeGet > safeOutOf) {
+      setFormError(`Get must be between 0 and Out Of (${safeOutOf}).`);
+      return;
+    }
+
+    setFormError('');
+    SoundFX.chime();
+
+    const cleanDate = dateInput.trim() || new Date().toISOString().slice(0, 10);
+    const cleanTeacher = teacherInput.trim();
+    const displayReason =
+      reasonInput === 'Custom Reason'
+        ? customReasonText.trim() || 'Custom Reason'
+        : reasonInput;
+    const entryLabel =
+      customReasonText.trim() && reasonInput !== 'Custom Reason'
+        ? `${reasonInput} — ${customReasonText.trim()}`
+        : displayReason;
+
+    const entryPayload: ScoreLogEntry = {
+      id: editingEntryId || `log_${Date.now()}`,
+      label: entryLabel,
+      reason: displayReason,
+      category: reasonInput as AssessmentCategory,
+      earned: safeGet,
+      possible: safeOutOf,
+      get: safeGet,
+      outOf: safeOutOf,
+      date: cleanDate,
+      teacherName: cleanTeacher || undefined,
+    };
+
+    const updatedHistory = editingEntryId
+      ? selectedSubject.history.map((h) => (h.id === editingEntryId ? entryPayload : h))
+      : [...selectedSubject.history, entryPayload];
+
+    commitHistoryUpdate(selectedSubject.id, updatedHistory, cleanTeacher);
+    setEditingEntryId(null);
+    setCustomReasonText('');
+  };
+
+  const handleStartEditEntry = (entry: ScoreLogEntry) => {
+    SoundFX.click();
+    const normReason = normalizeReason(entry);
+    setEditingEntryId(entry.id);
+    setReasonInput(normReason);
+    if (normReason === 'Custom Reason') {
+      setCustomReasonText(entry.reason && entry.reason !== 'Custom Reason' ? entry.reason : entry.label || '');
+    } else if (entry.label && entry.label.startsWith(`${normReason} — `)) {
+      setCustomReasonText(entry.label.slice(`${normReason} — `.length));
+    } else {
+      setCustomReasonText('');
+    }
+    setOutOfInput(getEntryOutOf(entry));
+    setGetInput(getEntryGet(entry));
+    setDateInput(entry.date || new Date().toISOString().slice(0, 10));
+    setTeacherInput(entry.teacherName || getLastTeacherForSubject(selectedSubject!));
+    setFormError('');
+  };
+
+  const handleDeleteEntry = (entryId: string) => {
+    if (!selectedSubject) return;
+    SoundFX.click();
+    const updatedHistory = selectedSubject.history.filter((h) => h.id !== entryId);
+    if (editingEntryId === entryId) setEditingEntryId(null);
+    commitHistoryUpdate(selectedSubject.id, updatedHistory);
   };
 
   const totalNextTarget = vault.nextSemesterSubjects.reduce((a, s) => a + s.targetScore, 0);
@@ -388,27 +580,31 @@ export const SchoolView: React.FC = () => {
         <div className="space-y-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             {activeSubjects.map((s) => {
-              const pct = s.possiblePointsSoFar > 0 ? Math.round((s.earnedPoints / s.possiblePointsSoFar) * 1000) / 10 : s.targetScore;
-              const lost = Math.max(0, s.possiblePointsSoFar - s.earnedPoints);
-              const remaining = Math.max(0, 100 - s.possiblePointsSoFar);
-              const ceiling = s.earnedPoints + remaining;
+              const stats = computeSubjectStats(s);
+              const pct = stats.totalOutOf > 0 ? stats.currentAvgPct : s.targetScore;
               const ringOffset = 157 - (157 * Math.min(100, pct)) / 100;
+              const getBarPct = Math.min(100, stats.totalGet);
+              const lossBarPct = Math.min(100 - getBarPct, stats.totalLoss);
+              const teacher = getLastTeacherForSubject(s);
 
               return (
                 <button
                   key={s.id}
                   type="button"
                   onClick={() => openSubjectModal(s, tab === 'next')}
-                  className="glass-panel rounded-2xl p-4 text-left tactile-card space-y-3"
+                  className="glass-panel rounded-2xl p-4 text-left tactile-card space-y-2.5"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="font-display font-bold text-white text-sm">{s.name}</div>
+                    <div className="min-w-0">
+                      <div className="font-display font-bold text-white text-sm truncate">{s.name}</div>
                       <div className="text-[11px] text-slate-400 font-mono">
-                        {s.earnedPoints} / {s.possiblePointsSoFar} pts
+                        {stats.totalGet} / {stats.totalOutOf} pts
                       </div>
+                      {teacher && (
+                        <div className="text-[10px] text-slate-400 truncate mt-0.5">By: {teacher}</div>
+                      )}
                     </div>
-                    <svg width="56" height="56" viewBox="0 0 60 60">
+                    <svg width="56" height="56" viewBox="0 0 60 60" className="shrink-0">
                       <circle cx="30" cy="30" r="25" fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth="5" />
                       <circle
                         cx="30"
@@ -427,13 +623,18 @@ export const SchoolView: React.FC = () => {
                       </text>
                     </svg>
                   </div>
+                  {/* Progress bar out of 100: Get (cyan) + Loss (rose) + Remaining (track) */}
+                  <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden flex">
+                    <div className="h-full bg-[#00F0FF]" style={{ width: `${getBarPct}%` }} />
+                    <div className="h-full bg-rose-400/75" style={{ width: `${lossBarPct}%` }} />
+                  </div>
                   <div className="grid grid-cols-3 gap-1 text-[10px] font-mono text-slate-400 border-t border-white/10 pt-2">
-                    <span>Lost: <strong className="text-rose-300">{lost}</strong></span>
-                    <span>Left: <strong className="text-[#00F0FF]">{remaining}</strong></span>
-                    <span>Max: <strong className="text-emerald-300">{ceiling}</strong></span>
+                    <span>Loss: <strong className="text-rose-300">-{stats.totalLoss}</strong></span>
+                    <span>Left: <strong className="text-[#00F0FF]">{stats.remainingPoints}</strong></span>
+                    <span>Max: <strong className="text-emerald-300">{stats.maxAverage}%</strong></span>
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    Chapters: {s.chaptersCompleted}/{s.totalChapters} · Tap to update
+                    {s.history.length} assessments · Tap to log/edit
                   </div>
                 </button>
               );
@@ -548,269 +749,481 @@ export const SchoolView: React.FC = () => {
         </div>
       )}
 
-      {/* DEEP-DIVE SUBJECT MODAL ("EARNED OUT OF HOW MANY") */}
-      {selectedSubject && (
-        <div className="fixed inset-0 z-modal bg-black/80 backdrop-blur-md flex items-start sm:items-center justify-center overflow-y-auto p-4">
-          <div className="glass-panel rounded-3xl p-5 sm:p-6 w-full max-w-xl my-auto space-y-4 border border-[#00F0FF]/30">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h3 className="font-display text-xl font-bold text-white truncate">{selectedSubject.name}</h3>
-                <p className="text-xs text-slate-400">“Points Earned Out of How Many” Road to 100%</p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    SoundFX.click();
-                    setCalcOpen((o) => !o);
-                  }}
-                  title="Toggle Inline Score Calculator"
-                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${
-                    calcOpen
-                      ? 'bg-[#00F0FF] border-[#00F0FF] text-slate-950'
-                      : 'bg-white/5 border-white/15 text-[#00F0FF] hover:bg-white/10'
-                  }`}
-                >
-                  <Calculator className="w-3.5 h-3.5" />
-                  <span>Calc (🧮)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedSubject(null)}
-                  aria-label="Close Subject Modal"
-                  className="min-w-[40px] min-h-[40px] rounded-xl bg-white/10 flex items-center justify-center cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
+      {/* DEEP-DIVE SUBJECT MODAL (REASON / OUT OF / GET / ON / BY -> LOSS, REMAINING & MAX AVG) */}
+      {selectedSubject && (() => {
+        const modalStats = computeSubjectStats(selectedSubject);
+        const previewOutOf = Number.isFinite(outOfInput) ? Math.max(0, outOfInput) : 0;
+        const previewGet = Number.isFinite(getInput) ? Math.max(0, getInput) : 0;
+        const previewPct = previewOutOf > 0 ? Math.round((previewGet / previewOutOf) * 1000) / 10 : 0;
+        const previewLoss = round2(Math.max(0, previewOutOf - previewGet));
+        const selectedEthDate = formatSafeEthDate(dateInput);
+        const modalGetPct = Math.min(100, modalStats.totalGet);
+        const modalLossPct = Math.min(100 - modalGetPct, modalStats.totalLoss);
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Points Earned So Far</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step="0.5"
-                  value={earnedInput}
-                  onChange={(e) => setEarnedInput(Number(e.target.value))}
-                  className="w-full min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Out of Points Assessed So Far</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step="0.5"
-                  value={possibleInput}
-                  onChange={(e) => setPossibleInput(Number(e.target.value))}
-                  className="w-full min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-white"
-                />
-              </div>
-            </div>
-
-            {/* INLINE MINI SCORE CALCULATOR */}
-            {calcOpen && (
-              <div className="p-3.5 rounded-2xl bg-[#06080F]/90 border border-[#00F0FF]/35 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-[#00F0FF] flex items-center gap-1.5">
-                    <Calculator className="w-3.5 h-3.5" /> Inline Score Calculator
-                  </span>
-                  <span className="font-mono text-xs font-bold text-white">
-                    {calcEval.ok ? `= ${calcEval.value}` : calcExpr.trim() ? 'Invalid expr' : '= 0'}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={calcExpr}
-                    onChange={(e) => setCalcExpr(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && calcEval.ok) {
-                        e.preventDefault();
-                        setCalcExpr(String(calcEval.value));
-                      }
-                    }}
-                    placeholder="Type e.g. 14 + 28 + 8.5"
-                    className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl bg-black/60 border border-white/15 font-mono text-xs text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setCalcExpr('')}
-                    className="min-h-[40px] px-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-mono text-slate-300 hover:bg-white/10 cursor-pointer"
-                  >
-                    C
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCalcExpr((prev) => prev.slice(0, -1))}
-                    className="min-h-[40px] px-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-mono text-slate-300 hover:bg-white/10 cursor-pointer"
-                  >
-                    ⌫
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-5 gap-1.5">
-                  {['7', '8', '9', '+', '-', '4', '5', '6', '×', '÷', '1', '2', '3', '0', '.'].map((key) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => {
-                        SoundFX.click();
-                        const token = key === '+' || key === '-' || key === '×' || key === '÷' ? ` ${key} ` : key;
-                        setCalcExpr((prev) => `${prev}${token}`);
-                      }}
-                      className="min-h-[34px] rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 font-mono text-xs font-semibold text-white cursor-pointer"
-                    >
-                      {key}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="grid grid-cols-3 gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    disabled={!calcEval.ok}
-                    onClick={() => {
-                      if (!calcEval.ok) return;
-                      SoundFX.click();
-                      setCalcExpr(String(calcEval.value));
-                    }}
-                    className="min-h-[36px] rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-40 text-white font-mono text-xs font-bold cursor-pointer"
-                  >
-                    = Eval
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!calcEval.ok}
-                    onClick={() => {
-                      if (!calcEval.ok) return;
-                      SoundFX.chime();
-                      setEarnedInput(Math.max(0, Math.min(100, calcEval.value)));
-                    }}
-                    className="min-h-[36px] rounded-xl bg-[#00F0FF]/15 border border-[#00F0FF]/45 text-[#00F0FF] font-bold text-xs disabled:opacity-40 cursor-pointer hover:bg-[#00F0FF]/25"
-                  >
-                    Fill Earned
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!calcEval.ok}
-                    onClick={() => {
-                      if (!calcEval.ok) return;
-                      SoundFX.chime();
-                      setPossibleInput(Math.max(0, Math.min(100, calcEval.value)));
-                    }}
-                    className="min-h-[36px] rounded-xl bg-[#F5B041]/15 border border-[#F5B041]/45 text-[#F5B041] font-bold text-xs disabled:opacity-40 cursor-pointer hover:bg-[#F5B041]/25"
-                  >
-                    Fill Out Of
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* ASSESSMENT TYPE SELECTOR ("WHAT IS IT?") */}
-            <div className="space-y-1.5">
+        return (
+          <div className="fixed inset-0 z-modal bg-black/80 backdrop-blur-md flex items-start sm:items-center justify-center overflow-y-auto p-4">
+            <div className="glass-panel rounded-3xl p-5 sm:p-6 w-full max-w-2xl my-auto space-y-4 border border-[#00F0FF]/30">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-semibold text-slate-300">Assessment Type (“What Is It?”)</label>
-                <span className="text-[11px] font-mono text-[#00F0FF]">{CATEGORY_SHORT_MAP[assessCategory]}</span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {ASSESSMENT_CATEGORIES.map((cat) => {
-                  const active = assessCategory === cat.value;
-                  return (
-                    <button
-                      key={cat.value}
-                      type="button"
-                      onClick={() => {
-                        SoundFX.click();
-                        setAssessCategory(cat.value);
-                      }}
-                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
-                        active
-                          ? 'bg-[#00F0FF] border-[#00F0FF] text-slate-950 font-bold'
-                          : 'bg-black/40 border-white/10 text-slate-300 hover:border-white/25'
-                      }`}
-                    >
-                      {cat.value}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <input
-              type="text"
-              value={assessLabel}
-              onChange={(e) => setAssessLabel(e.target.value)}
-              placeholder={`Optional label (defaults to "${assessCategory}" when score updates)...`}
-              className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
-            />
-
-            <button
-              type="button"
-              onClick={saveSubjectPoints}
-              className="w-full min-h-[44px] rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Sparkles className="w-4 h-4" /> Save Score & Recalculate Road to 100%
-            </button>
-
-            <canvas ref={trendCanvasRef} width={460} height={140} className="w-full h-36 rounded-xl bg-black/50 border border-white/10" />
-
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-slate-300">Assessment History</div>
-                <div className="flex flex-wrap gap-1">
+                <div className="min-w-0">
+                  <h3 className="font-display text-xl font-bold text-white truncate">{selectedSubject.name}</h3>
+                  <p className="text-xs text-slate-400">
+                    Assessment Engine: Reason · Out Of · Get · On · By → Loss, Remaining &amp; Max Average
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setHistoryFilter('All')}
-                    className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer ${
-                      historyFilter === 'All' ? 'bg-[#00F0FF] text-slate-950' : 'bg-white/5 text-slate-400'
+                    onClick={() => {
+                      SoundFX.click();
+                      setCalcOpen((o) => !o);
+                    }}
+                    title="Toggle Inline Score Calculator"
+                    className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${
+                      calcOpen
+                        ? 'bg-[#00F0FF] border-[#00F0FF] text-slate-950'
+                        : 'bg-white/5 border-white/15 text-[#00F0FF] hover:bg-white/10'
                     }`}
                   >
-                    All
+                    <Calculator className="w-3.5 h-3.5" />
+                    <span>Calc (🧮)</span>
                   </button>
-                  {ASSESSMENT_CATEGORIES.filter((cat) =>
-                    selectedSubject.history.some((h) => (h.category || 'Custom / Other') === cat.value)
-                  ).map((cat) => (
-                    <button
-                      key={cat.value}
-                      type="button"
-                      onClick={() => setHistoryFilter(cat.value)}
-                      className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer ${
-                        historyFilter === cat.value ? 'bg-[#F5B041] text-slate-950' : 'bg-white/5 text-slate-400'
-                      }`}
-                    >
-                      {cat.short}
-                    </button>
-                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSubject(null)}
+                    aria-label="Close Subject Modal"
+                    className="min-w-[40px] min-h-[40px] rounded-xl bg-white/10 flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
                 </div>
               </div>
-              {selectedSubject.history
-                .filter((h) => historyFilter === 'All' || (h.category || 'Custom / Other') === historyFilter)
-                .map((h) => {
-                  const badge = h.category ? CATEGORY_SHORT_MAP[h.category] : 'Assessment';
-                  return (
-                    <div key={h.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="px-2 py-0.5 rounded-md bg-[#F5B041]/15 border border-[#F5B041]/35 text-[#F5B041] font-mono text-[10px] shrink-0">
-                          [{badge}]
-                        </span>
-                        <span className="text-white truncate">{h.label}</span>
-                      </div>
-                      <span className="font-mono text-[#00F0FF] shrink-0">
-                        {h.earned}/{h.possible} ({h.date})
+
+              {/* CUMULATIVE SUBJECT TOTALS STRIP (OUT OF 100) */}
+              <div className="p-3.5 rounded-2xl bg-black/45 border border-white/10 space-y-2.5">
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center">
+                  <div className="p-2 rounded-xl bg-white/5">
+                    <div className="text-[10px] text-slate-400">Total Get</div>
+                    <div className="font-mono text-sm font-bold text-[#00F0FF]">{modalStats.totalGet}</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/5">
+                    <div className="text-[10px] text-slate-400">Out Of</div>
+                    <div className="font-mono text-sm font-bold text-white">{modalStats.totalOutOf}</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/5">
+                    <div className="text-[10px] text-slate-400">Total Loss</div>
+                    <div className="font-mono text-sm font-bold text-rose-300">-{modalStats.totalLoss}</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/5">
+                    <div className="text-[10px] text-slate-400">Remaining</div>
+                    <div className="font-mono text-sm font-bold text-[#F5B041]">{modalStats.remainingPoints}</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/5">
+                    <div className="text-[10px] text-slate-400">Current Avg</div>
+                    <div className="font-mono text-sm font-bold text-white">{modalStats.currentAvgPct}%</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-emerald-500/10 border border-emerald-400/25">
+                    <div className="text-[10px] text-emerald-300">Max Avg</div>
+                    <div className="font-mono text-sm font-bold text-emerald-300">{modalStats.maxAverage}%</div>
+                  </div>
+                </div>
+                <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden flex">
+                  <div className="h-full bg-[#00F0FF]" style={{ width: `${modalGetPct}%` }} />
+                  <div className="h-full bg-rose-400/80" style={{ width: `${modalLossPct}%` }} />
+                </div>
+                <div className="text-[11px] text-slate-400 flex flex-wrap justify-between gap-2 font-mono">
+                  <span>{modalStats.totalGet} pts earned / {modalStats.totalOutOf} assessed</span>
+                  <span>{modalStats.remainingPoints} pts left → {modalStats.maxAverage}% max possible final score</span>
+                </div>
+              </div>
+
+              {/* 1. REASON (SELECTABLE PILLS) */}
+              <div className="space-y-2 p-3.5 rounded-2xl bg-black/35 border border-white/10">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-white">
+                    {editingEntryId ? 'Editing Assessment Entry' : 'Add Assessment Entry'}
+                  </span>
+                  {editingEntryId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingEntryId(null);
+                        setCustomReasonText('');
+                        setFormError('');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-white/10 text-[11px] text-slate-200 cursor-pointer"
+                    >
+                      Cancel Edit
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-300">1. Reason</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {ASSESSMENT_REASONS.map((r) => {
+                      const active = reasonInput === r;
+                      return (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => {
+                            SoundFX.click();
+                            setReasonInput(r);
+                          }}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                            active
+                              ? 'bg-[#00F0FF] border-[#00F0FF] text-slate-950 font-bold'
+                              : 'bg-black/40 border-white/10 text-slate-300 hover:border-white/25'
+                          }`}
+                        >
+                          {r}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="text"
+                    value={customReasonText}
+                    onChange={(e) => setCustomReasonText(e.target.value)}
+                    placeholder={
+                      reasonInput === 'Custom Reason'
+                        ? 'Enter custom reason (e.g. Lab Practical, Oral Exam)...'
+                        : `Optional topic note for ${reasonInput} (e.g. Chapter 4)...`
+                    }
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                  />
+                </div>
+
+                {/* 2. OUT OF & 3. GET */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">2. Out Of (Max Points)</label>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={100}
+                      step="0.5"
+                      value={outOfInput}
+                      onChange={(e) => setOutOfInput(Number(e.target.value))}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">3. Get (Points Scored)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="0.5"
+                      value={getInput}
+                      onChange={(e) => setGetInput(Number(e.target.value))}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-sm text-white"
+                    />
+                  </div>
+                </div>
+
+                {/* LIVE PER-ENTRY INSTANT FEEDBACK */}
+                <div className="px-3 py-2 rounded-xl bg-[#06080F]/80 border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                  <span className="text-slate-300">
+                    Entry Score: <strong className="text-[#00F0FF]">{previewGet}/{previewOutOf} ({previewPct}%)</strong>
+                  </span>
+                  <span className={previewGet > previewOutOf ? 'text-rose-400 font-bold' : 'text-rose-300'}>
+                    {previewGet > previewOutOf
+                      ? `Get cannot exceed Out Of (${previewOutOf})`
+                      : `Loss: -${previewLoss} pts lost`}
+                  </span>
+                </div>
+
+                {/* INLINE MINI SCORE CALCULATOR */}
+                {calcOpen && (
+                  <div className="p-3.5 rounded-2xl bg-[#06080F]/95 border border-[#00F0FF]/35 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-[#00F0FF] flex items-center gap-1.5">
+                        <Calculator className="w-3.5 h-3.5" /> Inline Score Calculator
+                      </span>
+                      <span className="font-mono text-xs font-bold text-white">
+                        {calcEval.ok ? `= ${calcEval.value}` : calcExpr.trim() ? 'Invalid expr' : '= 0'}
                       </span>
                     </div>
-                  );
-                })}
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={calcExpr}
+                        onChange={(e) => setCalcExpr(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && calcEval.ok) {
+                            e.preventDefault();
+                            setCalcExpr(String(calcEval.value));
+                          }
+                        }}
+                        placeholder="Type e.g. 14 + 28 + 8.5"
+                        className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl bg-black/60 border border-white/15 font-mono text-xs text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setCalcExpr('')}
+                        className="min-h-[40px] px-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-mono text-slate-300 hover:bg-white/10 cursor-pointer"
+                      >
+                        C
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCalcExpr((prev) => prev.slice(0, -1))}
+                        className="min-h-[40px] px-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-mono text-slate-300 hover:bg-white/10 cursor-pointer"
+                      >
+                        ⌫
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {['7', '8', '9', '+', '-', '4', '5', '6', '×', '÷', '1', '2', '3', '0', '.'].map((key) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => {
+                            SoundFX.click();
+                            const token = key === '+' || key === '-' || key === '×' || key === '÷' ? ` ${key} ` : key;
+                            setCalcExpr((prev) => `${prev}${token}`);
+                          }}
+                          className="min-h-[34px] rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 font-mono text-xs font-semibold text-white cursor-pointer"
+                        >
+                          {key}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={!calcEval.ok}
+                        onClick={() => {
+                          if (!calcEval.ok) return;
+                          SoundFX.click();
+                          setCalcExpr(String(calcEval.value));
+                        }}
+                        className="min-h-[36px] rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-40 text-white font-mono text-xs font-bold cursor-pointer"
+                      >
+                        = Eval
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!calcEval.ok}
+                        onClick={() => {
+                          if (!calcEval.ok) return;
+                          SoundFX.chime();
+                          setGetInput(Math.max(0, Math.min(100, calcEval.value)));
+                        }}
+                        className="min-h-[36px] rounded-xl bg-[#00F0FF]/15 border border-[#00F0FF]/45 text-[#00F0FF] font-bold text-xs disabled:opacity-40 cursor-pointer hover:bg-[#00F0FF]/25"
+                      >
+                        Fill Get
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!calcEval.ok}
+                        onClick={() => {
+                          if (!calcEval.ok) return;
+                          SoundFX.chime();
+                          setOutOfInput(Math.max(0.5, Math.min(100, calcEval.value)));
+                        }}
+                        className="min-h-[36px] rounded-xl bg-[#F5B041]/15 border border-[#F5B041]/45 text-[#F5B041] font-bold text-xs disabled:opacity-40 cursor-pointer hover:bg-[#F5B041]/25"
+                      >
+                        Fill Out Of
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* 4. ON (DATE) & 5. BY (TEACHER NAME) */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">4. On (Date)</label>
+                    <input
+                      type="date"
+                      value={dateInput}
+                      onChange={(e) => setDateInput(e.target.value)}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white"
+                    />
+                    {selectedEthDate && (
+                      <div className="text-[10px] font-mono text-[#F5B041] mt-1">
+                        {dateInput} · {selectedEthDate}
+                      </div>
+                    )}
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">5. By (Teacher Name)</label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        list="harun-teacher-suggestions"
+                        value={teacherInput}
+                        onChange={(e) => setTeacherInput(e.target.value)}
+                        placeholder="e.g. Mr. Dawit / Teacher Kebede"
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                      />
+                      <datalist id="harun-teacher-suggestions">
+                        {rememberedTeachers.map((t) => (
+                          <option key={t} value={t} />
+                        ))}
+                      </datalist>
+                    </div>
+                    {rememberedTeachers.length > 0 && (
+                      <div className="flex flex-wrap gap-1 mt-1">
+                        {rememberedTeachers.slice(0, 4).map((t) => (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => setTeacherInput(t)}
+                            className="px-2 py-0.5 rounded-md bg-white/5 hover:bg-white/15 border border-white/10 text-[10px] text-slate-300 flex items-center gap-1 cursor-pointer"
+                          >
+                            <UserCheck className="w-2.5 h-2.5 text-[#00F0FF]" /> {t}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {formError && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/40 text-xs text-rose-200">
+                    {formError}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleSaveAssessment}
+                  className="w-full min-h-[44px] rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  {editingEntryId
+                    ? 'Update Assessment & Recalculate Subject Totals'
+                    : 'Save Assessment & Recalculate Road to 100%'}
+                </button>
+              </div>
+
+              <canvas ref={trendCanvasRef} width={460} height={140} className="w-full h-36 rounded-xl bg-black/50 border border-white/10" />
+
+              {/* ASSESSMENT HISTORY */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-slate-300">
+                    Assessment History ({selectedSubject.history.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setHistoryFilter('All')}
+                      className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer ${
+                        historyFilter === 'All' ? 'bg-[#00F0FF] text-slate-950' : 'bg-white/5 text-slate-400'
+                      }`}
+                    >
+                      All
+                    </button>
+                    {ASSESSMENT_REASONS.filter((r) =>
+                      selectedSubject.history.some((h) => normalizeReason(h) === r)
+                    ).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => setHistoryFilter(r)}
+                        className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer ${
+                          historyFilter === r ? 'bg-[#F5B041] text-slate-950' : 'bg-white/5 text-slate-400'
+                        }`}
+                      >
+                        {r}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {selectedSubject.history.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-black/40 border border-white/10 text-center text-xs text-slate-400">
+                    No assessments recorded yet. Add your first assessment above to calculate Loss, Remaining &amp; Max Average.
+                  </div>
+                ) : (
+                  selectedSubject.history
+                    .filter((h) => historyFilter === 'All' || normalizeReason(h) === historyFilter)
+                    .map((h) => {
+                      const entryOutOf = getEntryOutOf(h);
+                      const entryGet = getEntryGet(h);
+                      const entryPct = entryOutOf > 0 ? Math.round((entryGet / entryOutOf) * 1000) / 10 : 0;
+                      const entryLoss = round2(Math.max(0, entryOutOf - entryGet));
+                      const displayReason = h.reason || (h.label && h.label !== 'Assessment' ? h.label : normalizeReason(h));
+                      const entryDate = h.date || 'Today';
+                      const ethBadge = formatSafeEthDate(h.date);
+                      const entryTeacher = h.teacherName?.trim() || 'Not specified';
+
+                      return (
+                        <div
+                          key={h.id}
+                          className={`p-3 rounded-xl bg-black/45 border flex items-start justify-between gap-2.5 text-xs ${
+                            editingEntryId === h.id ? 'border-[#00F0FF]' : 'border-white/10'
+                          }`}
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="text-slate-100 leading-relaxed flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                              <span>
+                                <span className="text-slate-400">Reason:</span>{' '}
+                                <strong className="text-[#F5B041]">{displayReason}</strong>
+                              </span>
+                              <span className="text-slate-500">•</span>
+                              <span className="font-mono">
+                                <span className="text-slate-400">Out Of:</span>{' '}
+                                <strong className="text-white">{entryOutOf}</strong>
+                              </span>
+                              <span className="text-slate-500">•</span>
+                              <span className="font-mono">
+                                <span className="text-slate-400">Get:</span>{' '}
+                                <strong className="text-[#00F0FF]">{entryGet} ({entryPct}%)</strong>
+                              </span>
+                              <span className="text-slate-500">•</span>
+                              <span className="font-mono">
+                                <span className="text-slate-400">Loss:</span>{' '}
+                                <strong className="text-rose-300">-{entryLoss} pts</strong>
+                              </span>
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-400 flex flex-wrap items-center gap-x-1.5">
+                              <span>
+                                On: <span className="text-slate-200">{entryDate}</span>
+                                {ethBadge ? ` (${ethBadge})` : ''}
+                              </span>
+                              <span>•</span>
+                              <span>
+                                By: <span className="text-slate-200">{entryTeacher}</span>
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditEntry(h)}
+                              title="Edit assessment"
+                              aria-label="Edit assessment"
+                              className="min-w-[32px] min-h-[32px] rounded-lg bg-white/5 hover:bg-[#00F0FF]/20 text-slate-300 hover:text-[#00F0FF] flex items-center justify-center cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteEntry(h.id)}
+                              title="Delete assessment"
+                              aria-label="Delete assessment"
+                              className="min-w-[32px] min-h-[32px] rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 flex items-center justify-center cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ADD SUBJECT MODAL */}
       {showAddSubj && (

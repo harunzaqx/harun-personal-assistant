@@ -10,8 +10,8 @@ export const CORE_SUBJECTS_DEFAULT: SubjectRecord[] = [
     totalChapters: 12,
     targetScore: 95,
     history: [
-      { id: 'm1', label: 'Quiz 1 — Limits & Derivatives', category: 'Quiz / Class Test', earned: 14, possible: 15, date: '2026-10-12' },
-      { id: 'm2', label: 'Midterm Exam', category: 'Midterm Exam', earned: 28, possible: 33, date: '2026-11-18' },
+      { id: 'm1', label: 'Quiz 1 — Limits & Derivatives', reason: 'Quiz / Test', category: 'Quiz / Test', earned: 14, possible: 15, get: 14, outOf: 15, date: '2026-10-12' },
+      { id: 'm2', label: 'Midterm Exam', reason: 'Mid Exam', category: 'Mid Exam', earned: 28, possible: 33, get: 28, outOf: 33, date: '2026-11-18' },
     ],
     notes: 'Master integration techniques and vector geometry before finals.',
   },

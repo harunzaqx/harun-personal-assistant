@@ -55,23 +55,35 @@ export interface SecurityVaultState {
   bannedDevices: BannedDeviceEntry[];
 }
 
+export type AssessmentReason =
+  | 'Mid Exam'
+  | 'Quiz / Test'
+  | 'Assignment'
+  | 'Class Work'
+  | 'Exercise Book Mark'
+  | 'Make-Up / Attendance Mark'
+  | 'Final Exam'
+  | 'Custom Reason';
+
 export type AssessmentCategory =
+  | AssessmentReason
   | 'Quiz / Class Test'
   | 'Midterm Exam'
   | 'Assignment / Project'
-  | 'Class Work'
-  | 'Exercise Book Mark'
   | 'Make-Up / Participation Mark'
-  | 'Final Exam'
   | 'Custom / Other';
 
 export interface ScoreLogEntry {
   id: string;
   label: string;
+  reason?: string;
   category?: AssessmentCategory;
   earned: number;
   possible: number;
+  get?: number;
+  outOf?: number;
   date: string;
+  teacherName?: string;
 }
 
 export interface SubjectRecord {
@@ -82,6 +94,7 @@ export interface SubjectRecord {
   chaptersCompleted: number;
   totalChapters: number;
   targetScore: number;
+  defaultTeacherName?: string;
   history: ScoreLogEntry[];
   notes: string;
 }
