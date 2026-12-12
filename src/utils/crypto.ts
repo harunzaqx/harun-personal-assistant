@@ -29,13 +29,10 @@ function utf8Bytes(input: string): Uint8Array<ArrayBuffer> {
 
 function fillRandomBytes(arr: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
   const gCrypto = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
-  if (gCrypto && typeof gCrypto.getRandomValues === 'function') {
-    gCrypto.getRandomValues(arr);
-    return arr;
+  if (!gCrypto || typeof gCrypto.getRandomValues !== 'function') {
+    throw new Error('Cryptographically secure random generator is unavailable in this environment.');
   }
-  for (let i = 0; i < arr.length; i++) {
-    arr[i] = Math.floor(Math.random() * 256);
-  }
+  gCrypto.getRandomValues(arr);
   return arr;
 }
 
@@ -338,22 +335,31 @@ const RECOVERY_WORDS = [
 
 export function generate12WordRecoveryKey(): string {
   const buf = new Uint32Array(12);
-  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(buf);
-  } else {
-    for (let i = 0; i < buf.length; i++) buf[i] = Math.floor(Math.random() * 0xffffffff);
+  if (typeof globalThis === 'undefined' || !globalThis.crypto?.getRandomValues) {
+    throw new Error('Secure random number generator unavailable for recovery key creation.');
   }
+  globalThis.crypto.getRandomValues(buf);
   return Array.from(buf, (n) => RECOVERY_WORDS[n % RECOVERY_WORDS.length]).join(' ');
 }
 
 export function generate6DigitPin(): string {
   const buf = new Uint32Array(1);
-  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(buf);
-  } else {
-    buf[0] = Math.floor(Math.random() * 0xffffffff);
+  if (typeof globalThis === 'undefined' || !globalThis.crypto?.getRandomValues) {
+    throw new Error('Secure random number generator unavailable for PIN creation.');
   }
+  globalThis.crypto.getRandomValues(buf);
   return String(100000 + (buf[0] % 900000));
+}
+
+export function constantTimeEqual(a: string, b: string): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0 && a.length > 0;
 }
 
 export function evaluatePasswordStrength(pw: string): {

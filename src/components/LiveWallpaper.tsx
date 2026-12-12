@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { SettingsState, WallpaperId } from '../types/vault';
 import { resolveEffectiveWallpaperId } from '../utils/wallpapers';
+import { sanitizeImageUrl } from '../utils/sanitize';
 
 interface Particle {
   x: number;
@@ -470,14 +471,16 @@ export const LiveWallpaper: React.FC<{ settings: SettingsState }> = ({ settings 
     };
   }, [effectiveId, intensity, settings.customWallpaperUrl, settings.performanceMode, speed, timeSyncTick]);
 
+  const safeCustomWallpaper = sanitizeImageUrl(settings.customWallpaperUrl);
+
   return (
     <>
-      {effectiveId === 'custom' && settings.customWallpaperUrl ? (
+      {effectiveId === 'custom' && safeCustomWallpaper ? (
         <div
           id="liveWallpaperCanvas"
           className="fixed inset-0 z-0 pointer-events-none bg-cover bg-center transition-all duration-500"
           style={{
-            backgroundImage: `url(${settings.customWallpaperUrl})`,
+            backgroundImage: `url("${safeCustomWallpaper.replace(/"/g, '%22')}")`,
             opacity: Math.max(0.15, Math.min(0.8, 1 - dimOpacity * 0.7)),
             filter: blurPx > 0 ? `blur(${blurPx}px)` : undefined,
           }}

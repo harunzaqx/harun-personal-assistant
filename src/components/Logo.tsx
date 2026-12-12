@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { SettingsState } from '../types/vault';
+import { sanitizeHexColor, sanitizeImageUrl } from '../utils/sanitize';
 
 interface LogoProps {
   settings?: Partial<SettingsState>;
@@ -8,11 +9,11 @@ interface LogoProps {
 }
 
 export const BrandLogo: React.FC<LogoProps> = ({ settings, size = 36, showWordmark = true }) => {
-  const primary = settings?.logoPrimaryColor || '#00F0FF';
-  const secondary = settings?.logoSecondaryColor || '#F5B041';
+  const primary = sanitizeHexColor(settings?.logoPrimaryColor, '#00F0FF');
+  const secondary = sanitizeHexColor(settings?.logoSecondaryColor, '#F5B041');
   const monogram = (settings?.logoMonogram || 'H').slice(0, 2).toUpperCase();
   const preset = settings?.logoPreset || 'prism';
-  const customImg = settings?.customLogoDataUrl;
+  const customImg = sanitizeImageUrl(settings?.customLogoDataUrl);
 
   return (
     <div className="flex items-center gap-2 sm:gap-3 min-w-0 max-w-full select-none">
@@ -118,10 +119,11 @@ export const DynamicHeadUpdater: React.FC<{ settings: SettingsState }> = ({ sett
     }
 
     // Dynamic SVG Favicon
-    const primary = settings.logoPrimaryColor || '#00F0FF';
-    const secondary = settings.logoSecondaryColor || '#F5B041';
-    const svgIcon = settings.customLogoDataUrl
-      ? settings.customLogoDataUrl
+    const primary = sanitizeHexColor(settings.logoPrimaryColor, '#00F0FF');
+    const secondary = sanitizeHexColor(settings.logoSecondaryColor, '#F5B041');
+    const safeCustom = sanitizeImageUrl(settings.customLogoDataUrl);
+    const svgIcon = safeCustom
+      ? safeCustom
       : `data:image/svg+xml,${encodeURIComponent(
           `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect width="120" height="120" rx="26" fill="#06080F"/><polygon points="60,8 108,34 108,86 60,112 12,86 12,34" fill="#0A101D" stroke="${primary}" stroke-width="3"/><rect x="40" y="38" width="8" height="44" rx="2" fill="${primary}"/><rect x="72" y="38" width="8" height="44" rx="2" fill="${secondary}"/><rect x="48" y="57" width="24" height="6" fill="#FFF"/></svg>`
         )}`;

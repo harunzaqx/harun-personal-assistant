@@ -1,8 +1,10 @@
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import dns from 'dns/promises';
+import net from 'net';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
@@ -11,10 +13,59 @@ dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const VAULTS_DIR = path.join(DATA_DIR, 'vaults');
+const VAULTS_DIR = path.resolve(DATA_DIR, 'vaults');
 const REGISTRY_PATH = path.join(DATA_DIR, 'registry.json');
 
 fs.mkdirSync(VAULTS_DIR, { recursive: true });
+
+app.set('trust proxy', 1);
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'geolocation=(), camera=(), microphone=(self)');
+  next();
+});
+
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+const SAFE_USERNAME_RE = /^[a-zA-Z0-9_.-]{3,28}$/;
+const SAFE_MEDIA_PARAM_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const LOCKOUT_SCHEDULE = [0, 0, 0, 30, 60, 300, 900];
+
+function resolveSafeVaultPath(userId: string): string | null {
+  if (!SAFE_ID_RE.test(userId)) return null;
+  const resolved = path.resolve(VAULTS_DIR, `${userId}.json`);
+  if (!resolved.startsWith(VAULTS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function safeTimingEqual(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+const ipRateBuckets = new Map<string, number[]>();
+function rateLimitAuth(maxRequests = 25, windowMs = 60_000) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const recent = (ipRateBuckets.get(ip) || []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      res.status(429).json({ error: 'Too many authentication requests. Please wait a minute and try again.' });
+      return;
+    }
+    recent.push(now);
+    ipRateBuckets.set(ip, recent);
+    if (ipRateBuckets.size > 5000) {
+      for (const [k, v] of ipRateBuckets.entries()) {
+        if (v.every((ts) => now - ts >= windowMs)) ipRateBuckets.delete(k);
+      }
+    }
+    next();
+  };
+}
 
 interface UserRecord {
   id: string;
@@ -216,23 +267,76 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function isPrivateOrReservedIp(ipRaw: string): boolean {
+  const ip = ipRaw.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!ip) return true;
+
+  if (ip.startsWith('::ffff:')) {
+    return isPrivateOrReservedIp(ip.slice(7));
+  }
+
+  const version = net.isIP(ip);
+  if (version === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+
+  if (version === 6) {
+    if (ip === '::' || ip === '::1') return true;
+    if (ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
+    return false;
+  }
+
+  return true;
+}
+
 function isSafeExternalUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
-    const host = u.hostname.toLowerCase();
+    if (u.username || u.password) return false;
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     if (
+      !host ||
       host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '0.0.0.0' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('172.16.') ||
-      host.endsWith('.internal')
+      host === 'metadata.google.internal' ||
+      host.endsWith('.internal') ||
+      host.endsWith('.local') ||
+      host.endsWith('.localhost')
     ) {
       return false;
     }
+    if (net.isIP(host) > 0 && isPrivateOrReservedIp(host)) {
+      return false;
+    }
+    if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+      return false;
+    }
     return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isSafeExternalUrlAsync(rawUrl: string): Promise<boolean> {
+  if (!isSafeExternalUrl(rawUrl)) return false;
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (net.isIP(host) > 0) {
+      return !isPrivateOrReservedIp(host);
+    }
+    const records = await dns.lookup(host, { all: true });
+    if (!records || records.length === 0) return false;
+    return records.every((rec) => !isPrivateOrReservedIp(rec.address));
   } catch {
     return false;
   }
@@ -246,6 +350,29 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, ms = 4500):
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchSafeExternal(
+  rawUrl: string,
+  init: RequestInit = {},
+  ms = 8000,
+  maxRedirects = 3
+): Promise<globalThis.Response> {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!(await isSafeExternalUrlAsync(currentUrl))) {
+      throw new Error('Blocked unsafe external target.');
+    }
+    const resp = await fetchWithTimeout(currentUrl, { ...init, redirect: 'manual' }, ms);
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) return resp;
+      currentUrl = new URL(loc, currentUrl).toString();
+      continue;
+    }
+    return resp;
+  }
+  throw new Error('Too many redirects.');
 }
 
 // Audius node cache
@@ -307,12 +434,23 @@ app.get('/api/auth/bootstrap', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/auth/register', (req: Request, res: Response) => {
+app.post('/api/auth/register', rateLimitAuth(15, 60_000), (req: Request, res: Response) => {
   const body = req.body as Partial<UserRecord> & {
     device?: Partial<DeviceRecord> & { sessionId?: string | null };
   };
   if (!body.fullName || !body.username || !body.email || !body.salt || !body.authVerifier) {
     res.status(400).json({ error: 'Missing required registration fields.' });
+    return;
+  }
+
+  const trimmedUsername = body.username.trim();
+  const emailLower = body.email.trim().toLowerCase();
+  if (!SAFE_USERNAME_RE.test(trimmedUsername)) {
+    res.status(400).json({ error: 'Invalid username format.' });
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLower) || emailLower.length > 120) {
+    res.status(400).json({ error: 'Invalid email address.' });
     return;
   }
 
@@ -322,8 +460,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     return;
   }
 
-  const usernameLower = body.username.trim().toLowerCase();
-  const emailLower = body.email.trim().toLowerCase();
+  const usernameLower = trimmedUsername.toLowerCase();
 
   if (reg.users.some((u) => u.username.toLowerCase() === usernameLower || u.email.toLowerCase() === emailLower)) {
     res.status(409).json({ error: 'An account with this username or email already exists.' });
@@ -335,8 +472,8 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
 
   const newUser: UserRecord = {
     id: crypto.randomUUID(),
-    fullName: body.fullName.trim(),
-    username: body.username.trim(),
+    fullName: body.fullName.trim().slice(0, 100),
+    username: trimmedUsername,
     email: emailLower,
     role: isOwner ? 'owner' : 'member',
     status: isOwner ? 'approved' : 'pending',
@@ -344,11 +481,11 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     authVerifier: body.authVerifier,
     recoveryKeyHash: body.recoveryKeyHash || '',
     pinHash: body.pinHash || '',
-    secQ1: body.secQ1 || 'Favorite place?',
+    secQ1: (body.secQ1 || 'Favorite place?').slice(0, 200),
     secA1Hash: body.secA1Hash || '',
-    secQ2: body.secQ2 || 'Childhood dream?',
+    secQ2: (body.secQ2 || 'Childhood dream?').slice(0, 200),
     secA2Hash: body.secA2Hash || '',
-    noteToHarun: (body.noteToHarun || '').trim(),
+    noteToHarun: (body.noteToHarun || '').trim().slice(0, 500),
     storageQuotaMb: isOwner ? 1024 : 250,
     failedAttempts: 0,
     lockedUntil: 0,
@@ -380,7 +517,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/auth/login-init', (req: Request, res: Response) => {
+app.post('/api/auth/login-init', rateLimitAuth(25, 60_000), (req: Request, res: Response) => {
   const { identifier, deviceId } = req.body as { identifier?: string; deviceId?: string };
   const reg = readRegistry();
   if (deviceId && isDeviceBannedInRegistry(reg, deviceId)) {
@@ -412,7 +549,7 @@ app.post('/api/auth/login-init', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/auth/login-verify', (req: Request, res: Response) => {
+app.post('/api/auth/login-verify', rateLimitAuth(25, 60_000), (req: Request, res: Response) => {
   const { id, authVerifier, device } = req.body as {
     id?: string;
     authVerifier?: string;
@@ -438,10 +575,9 @@ app.post('/api/auth/login-verify', (req: Request, res: Response) => {
     return;
   }
 
-  if (user.authVerifier !== authVerifier) {
+  if (!safeTimingEqual(user.authVerifier, authVerifier)) {
     user.failedAttempts += 1;
-    const lockSchedule = [0, 0, 0, 30, 60, 300, 900];
-    const penaltySecs = lockSchedule[Math.min(user.failedAttempts, lockSchedule.length - 1)] || 900;
+    const penaltySecs = LOCKOUT_SCHEDULE[Math.min(user.failedAttempts, LOCKOUT_SCHEDULE.length - 1)] || 900;
     if (penaltySecs > 0) {
       user.lockedUntil = Date.now() + penaltySecs * 1000;
     }
@@ -540,7 +676,7 @@ app.get('/api/auth/session-check', (req: Request, res: Response) => {
   res.json({ valid: true });
 });
 
-app.post('/api/auth/check-status', (req: Request, res: Response) => {
+app.post('/api/auth/check-status', rateLimitAuth(25, 60_000), (req: Request, res: Response) => {
   const { identifier } = req.body as { identifier?: string };
   if (!identifier) {
     res.status(400).json({ error: 'Enter your email or username.' });
@@ -561,7 +697,7 @@ app.post('/api/auth/check-status', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/auth/recover', (req: Request, res: Response) => {
+app.post('/api/auth/recover', rateLimitAuth(15, 60_000), (req: Request, res: Response) => {
   const {
     identifier,
     method,
@@ -595,23 +731,37 @@ app.post('/api/auth/recover', (req: Request, res: Response) => {
     return;
   }
 
+  if (user.lockedUntil && Date.now() < user.lockedUntil) {
+    const secs = Math.ceil((user.lockedUntil - Date.now()) / 1000);
+    res.status(429).json({ error: `Vault temporarily locked. Try again in ${secs}s.` });
+    return;
+  }
+
   let verified = false;
-  if (method === 'key' && recoveryKeyHash && user.recoveryKeyHash === recoveryKeyHash) {
+  if (method === 'key' && safeTimingEqual(user.recoveryKeyHash, recoveryKeyHash)) {
     verified = true;
   } else if (
     method === 'pin' &&
-    pinHash &&
-    secA1Hash &&
-    secA2Hash &&
-    user.pinHash === pinHash &&
-    user.secA1Hash === secA1Hash &&
-    user.secA2Hash === secA2Hash
+    safeTimingEqual(user.pinHash, pinHash) &&
+    safeTimingEqual(user.secA1Hash, secA1Hash) &&
+    safeTimingEqual(user.secA2Hash, secA2Hash)
   ) {
     verified = true;
   }
 
   if (!verified) {
-    res.status(403).json({ error: 'Recovery credentials did not match.' });
+    user.failedAttempts += 1;
+    const penaltySecs = LOCKOUT_SCHEDULE[Math.min(user.failedAttempts, LOCKOUT_SCHEDULE.length - 1)] || 900;
+    if (penaltySecs > 0) {
+      user.lockedUntil = Date.now() + penaltySecs * 1000;
+    }
+    writeRegistry(reg);
+    res.status(403).json({
+      error:
+        penaltySecs > 0
+          ? `Recovery credentials did not match. Locked for ${penaltySecs}s.`
+          : 'Recovery credentials did not match.',
+    });
     return;
   }
 
@@ -658,7 +808,7 @@ app.get('/api/auth/export-credentials', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
+app.post('/api/auth/restore-owner', rateLimitAuth(10, 60_000), (req: Request, res: Response) => {
   const {
     id,
     fullName,
@@ -686,11 +836,18 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
     secA1Hash?: string;
     secQ2?: string;
     secA2Hash?: string;
-    encryptedVault?: unknown;
+    encryptedVault?: { iv?: unknown; ciphertext?: unknown };
   };
 
   if (!username || !email || !salt || !authVerifier) {
     res.status(400).json({ error: 'Invalid backup metadata.' });
+    return;
+  }
+
+  const cleanUsername = username.trim();
+  const cleanEmail = email.trim().toLowerCase();
+  if (!SAFE_USERNAME_RE.test(cleanUsername) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    res.status(400).json({ error: 'Invalid backup account profile.' });
     return;
   }
 
@@ -701,20 +858,27 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
     return;
   }
 
+  const safeOwnerId = id && SAFE_ID_RE.test(id.trim()) ? id.trim() : crypto.randomUUID();
+  const safeVaultFile = resolveSafeVaultPath(safeOwnerId);
+  if (!safeVaultFile) {
+    res.status(400).json({ error: 'Invalid vault identifier.' });
+    return;
+  }
+
   const owner: UserRecord = {
-    id: id && id.trim() ? id.trim() : crypto.randomUUID(),
-    fullName: fullName || 'Owner',
-    username: username.trim(),
-    email: email.trim().toLowerCase(),
+    id: safeOwnerId,
+    fullName: (fullName || 'Owner').trim().slice(0, 100),
+    username: cleanUsername,
+    email: cleanEmail,
     role: 'owner',
     status: 'approved',
     salt,
     authVerifier,
     recoveryKeyHash: recoveryKeyHash || '',
     pinHash: pinHash || '',
-    secQ1: secQ1 || 'Restored Owner Vault',
+    secQ1: (secQ1 || 'Restored Owner Vault').slice(0, 200),
     secA1Hash: secA1Hash || '',
-    secQ2: secQ2 || 'Restored Owner Vault',
+    secQ2: (secQ2 || 'Restored Owner Vault').slice(0, 200),
     secA2Hash: secA2Hash || '',
     noteToHarun: 'Restored from backup',
     storageQuotaMb: 1024,
@@ -727,8 +891,8 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
   reg.users.push(owner);
   writeRegistry(reg);
 
-  if (encryptedVault) {
-    fs.writeFileSync(path.join(VAULTS_DIR, `${owner.id}.json`), JSON.stringify(encryptedVault), 'utf8');
+  if (encryptedVault && typeof encryptedVault.iv === 'string' && typeof encryptedVault.ciphertext === 'string') {
+    fs.writeFileSync(safeVaultFile, JSON.stringify(encryptedVault), 'utf8');
   }
 
   res.json({
@@ -746,23 +910,31 @@ app.post('/api/auth/restore-owner', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/auth/factory-reset', (req: Request, res: Response) => {
+app.post('/api/auth/factory-reset', rateLimitAuth(10, 60_000), (req: Request, res: Response) => {
   const session = verifyToken(req);
   if (!session || session.role !== 'owner') {
     res.status(403).json({ error: 'Owner authentication required.' });
     return;
   }
 
-  const { authVerifier } = req.body as { authVerifier?: string };
-  if (!authVerifier) {
-    res.status(400).json({ error: 'Master Password verification required.' });
+  const { authVerifier, pinHash, confirmPhrase } = req.body as {
+    authVerifier?: string;
+    pinHash?: string;
+    confirmPhrase?: string;
+  };
+  if (!authVerifier || !pinHash || confirmPhrase?.trim() !== 'DELETE MY VAULT') {
+    res.status(400).json({ error: 'Master Password, 6-Digit Emergency PIN, and DELETE MY VAULT phrase are required.' });
     return;
   }
 
   const reg = readRegistry();
   const owner = reg.users.find((u) => u.id === session.userId && u.role === 'owner');
-  if (!owner || owner.authVerifier !== authVerifier) {
+  if (!owner || !safeTimingEqual(owner.authVerifier, authVerifier)) {
     res.status(401).json({ error: 'Incorrect master password.' });
+    return;
+  }
+  if (owner.pinHash && !safeTimingEqual(owner.pinHash, pinHash)) {
+    res.status(401).json({ error: 'Incorrect 6-Digit Emergency PIN.' });
     return;
   }
 
@@ -954,7 +1126,11 @@ app.get('/api/vault/:userId', (req: Request, res: Response) => {
     res.status(403).json({ error: 'Unauthorized vault access.' });
     return;
   }
-  const vaultFile = path.join(VAULTS_DIR, `${session.userId}.json`);
+  const vaultFile = resolveSafeVaultPath(session.userId);
+  if (!vaultFile) {
+    res.status(400).json({ error: 'Invalid vault identifier.' });
+    return;
+  }
   if (!fs.existsSync(vaultFile)) {
     res.json({ exists: false });
     return;
@@ -973,8 +1149,17 @@ app.put('/api/vault/:userId', (req: Request, res: Response) => {
     res.status(403).json({ error: 'Unauthorized vault write.' });
     return;
   }
-  const vaultFile = path.join(VAULTS_DIR, `${session.userId}.json`);
-  fs.writeFileSync(vaultFile, JSON.stringify(req.body), 'utf8');
+  const vaultFile = resolveSafeVaultPath(session.userId);
+  if (!vaultFile) {
+    res.status(400).json({ error: 'Invalid vault identifier.' });
+    return;
+  }
+  const body = req.body as { iv?: unknown; ciphertext?: unknown } | null;
+  if (!body || typeof body.iv !== 'string' || typeof body.ciphertext !== 'string') {
+    res.status(400).json({ error: 'Invalid encrypted vault payload.' });
+    return;
+  }
+  fs.writeFileSync(vaultFile, JSON.stringify(body), 'utf8');
   res.json({ ok: true, savedAt: new Date().toISOString() });
 });
 
@@ -1270,13 +1455,17 @@ app.get('/api/media/music-search', async (req: Request, res: Response) => {
 
 app.get('/api/media/audius-stream/:trackId', async (req: Request, res: Response) => {
   const trackId = req.params.trackId;
+  if (!SAFE_MEDIA_PARAM_RE.test(trackId)) {
+    res.status(400).json({ error: 'Invalid track ID.' });
+    return;
+  }
   const nodes = await getAudiusNodes();
   for (const node of nodes) {
     try {
       const target = `${node}/v1/tracks/${encodeURIComponent(trackId)}/stream?app_name=HarunPersonalAssistant`;
       const headers: Record<string, string> = {};
       if (req.headers.range) headers['Range'] = req.headers.range;
-      const upstream = await fetchWithTimeout(target, { headers, redirect: 'follow' }, 8000);
+      const upstream = await fetchSafeExternal(target, { headers }, 8000);
       if (upstream.ok || upstream.status === 206) {
         res.status(upstream.status);
         const ct = upstream.headers.get('content-type') || 'audio/mpeg';
@@ -1306,6 +1495,10 @@ app.get('/api/media/audius-stream/:trackId', async (req: Request, res: Response)
 
 app.get('/api/media/ia-audio/:identifier', async (req: Request, res: Response) => {
   const id = req.params.identifier;
+  if (!SAFE_MEDIA_PARAM_RE.test(id)) {
+    res.status(400).json({ error: 'Invalid archive identifier.' });
+    return;
+  }
   try {
     const metaRes = await fetchWithTimeout(`https://archive.org/metadata/${encodeURIComponent(id)}`, {}, 5000);
     if (!metaRes.ok) {
@@ -1321,7 +1514,7 @@ app.get('/api/media/ia-audio/:identifier', async (req: Request, res: Response) =
     const fileUrl = `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(audioFile.name)}`;
     const headers: Record<string, string> = {};
     if (req.headers.range) headers['Range'] = req.headers.range;
-    const upstream = await fetchWithTimeout(fileUrl, { headers, redirect: 'follow' }, 10000);
+    const upstream = await fetchSafeExternal(fileUrl, { headers }, 10000);
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
     const cr = upstream.headers.get('content-range');
@@ -1345,6 +1538,10 @@ app.get('/api/media/ia-audio/:identifier', async (req: Request, res: Response) =
 
 app.get('/api/media/piped-audio/:videoId', async (req: Request, res: Response) => {
   const videoId = req.params.videoId;
+  if (!SAFE_MEDIA_PARAM_RE.test(videoId)) {
+    res.status(400).json({ error: 'Invalid video ID.' });
+    return;
+  }
   const pipedMirrors = [
     'https://pipedapi.kavin.rocks',
     'https://pipedapi.adminforge.de',
@@ -1356,10 +1553,10 @@ app.get('/api/media/piped-audio/:videoId', async (req: Request, res: Response) =
       if (r.ok) {
         const json = (await r.json()) as { audioStreams?: Array<{ url: string; bitrate?: number; mimeType?: string }> };
         const best = json.audioStreams?.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-        if (best?.url && isSafeExternalUrl(best.url)) {
+        if (best?.url && (await isSafeExternalUrlAsync(best.url))) {
           const headers: Record<string, string> = {};
           if (req.headers.range) headers['Range'] = req.headers.range;
-          const upstream = await fetchWithTimeout(best.url, { headers }, 8000);
+          const upstream = await fetchSafeExternal(best.url, { headers }, 8000);
           if (upstream.ok || upstream.status === 206) {
             res.status(upstream.status);
             res.setHeader('Content-Type', best.mimeType || 'audio/mp4');
@@ -1465,6 +1662,10 @@ app.get('/api/media/video-search', async (req: Request, res: Response) => {
 
 app.get('/api/media/piped-video/:videoId', async (req: Request, res: Response) => {
   const videoId = req.params.videoId;
+  if (!SAFE_MEDIA_PARAM_RE.test(videoId)) {
+    res.status(400).json({ error: 'Invalid video ID.' });
+    return;
+  }
   const pipedMirrors = ['https://pipedapi.kavin.rocks', 'https://pipedapi.adminforge.de'];
   for (const mirror of pipedMirrors) {
     try {
@@ -1474,10 +1675,10 @@ app.get('/api/media/piped-video/:videoId', async (req: Request, res: Response) =
           videoStreams?: Array<{ url: string; videoOnly?: boolean; quality?: string; mimeType?: string }>;
         };
         const muxed = json.videoStreams?.find((v) => !v.videoOnly && v.url) || json.videoStreams?.[0];
-        if (muxed?.url && isSafeExternalUrl(muxed.url)) {
+        if (muxed?.url && (await isSafeExternalUrlAsync(muxed.url))) {
           const headers: Record<string, string> = {};
           if (req.headers.range) headers['Range'] = req.headers.range;
-          const upstream = await fetchWithTimeout(muxed.url, { headers }, 8000);
+          const upstream = await fetchSafeExternal(muxed.url, { headers }, 8000);
           res.status(upstream.status);
           res.setHeader('Content-Type', muxed.mimeType || 'video/mp4');
           const cr = upstream.headers.get('content-range');
@@ -1506,6 +1707,10 @@ app.get('/api/media/piped-video/:videoId', async (req: Request, res: Response) =
 
 app.get('/api/media/ia-video/:identifier', async (req: Request, res: Response) => {
   const id = req.params.identifier;
+  if (!SAFE_MEDIA_PARAM_RE.test(id)) {
+    res.status(400).json({ error: 'Invalid archive identifier.' });
+    return;
+  }
   try {
     const metaRes = await fetchWithTimeout(`https://archive.org/metadata/${encodeURIComponent(id)}`, {}, 5000);
     if (!metaRes.ok) {
@@ -1521,7 +1726,7 @@ app.get('/api/media/ia-video/:identifier', async (req: Request, res: Response) =
     const fileUrl = `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(vid.name)}`;
     const headers: Record<string, string> = {};
     if (req.headers.range) headers['Range'] = req.headers.range;
-    const upstream = await fetchWithTimeout(fileUrl, { headers, redirect: 'follow' }, 10000);
+    const upstream = await fetchSafeExternal(fileUrl, { headers }, 10000);
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'video/mp4');
     const cr = upstream.headers.get('content-range');
@@ -1545,14 +1750,14 @@ app.get('/api/media/ia-video/:identifier', async (req: Request, res: Response) =
 
 app.get('/api/media/stream-proxy', async (req: Request, res: Response) => {
   const rawUrl = String(req.query.url || '');
-  if (!isSafeExternalUrl(rawUrl)) {
+  if (!(await isSafeExternalUrlAsync(rawUrl))) {
     res.status(400).json({ error: 'Invalid or unsafe stream URL.' });
     return;
   }
   try {
     const headers: Record<string, string> = {};
     if (req.headers.range) headers['Range'] = req.headers.range;
-    const upstream = await fetchWithTimeout(rawUrl, { headers, redirect: 'follow' }, 10000);
+    const upstream = await fetchSafeExternal(rawUrl, { headers }, 10000);
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
     const cr = upstream.headers.get('content-range');
@@ -1810,12 +2015,12 @@ app.get('/api/media/artwork', async (req: Request, res: Response) => {
 
 app.get('/api/media/artwork-proxy', async (req: Request, res: Response) => {
   const rawUrl = String(req.query.url || '').trim();
-  if (!isSafeExternalUrl(rawUrl)) {
+  if (!(await isSafeExternalUrlAsync(rawUrl))) {
     res.status(400).json({ error: 'Invalid artwork URL.' });
     return;
   }
   try {
-    const upstream = await fetchWithTimeout(rawUrl, { redirect: 'follow' }, 7000);
+    const upstream = await fetchSafeExternal(rawUrl, {}, 7000);
     if (!upstream.ok) {
       res.status(502).json({ error: 'Artwork fetch failed.' });
       return;

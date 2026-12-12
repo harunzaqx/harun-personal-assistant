@@ -490,7 +490,14 @@ export const DiscoveryView: React.FC = () => {
                 <BookmarkPlus className="w-4 h-4" /> Save to Study Notes
               </button>
               <a
-                href={selectedArticle.url}
+                href={(() => {
+                  try {
+                    const u = new URL(selectedArticle.url);
+                    return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : '#';
+                  } catch {
+                    return '#';
+                  }
+                })()}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="min-h-[42px] px-4 rounded-xl bg-white/10 text-xs font-semibold text-white flex items-center gap-1.5"

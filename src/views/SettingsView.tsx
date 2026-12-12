@@ -61,6 +61,8 @@ export const SettingsView: React.FC = () => {
 
   const [factoryResetOpen, setFactoryResetOpen] = useState(false);
   const [factoryPassword, setFactoryPassword] = useState('');
+  const [factoryPin, setFactoryPin] = useState('');
+  const [factoryConfirmText, setFactoryConfirmText] = useState('');
   const [showFactoryPass, setShowFactoryPass] = useState(false);
   const [factoryError, setFactoryError] = useState('');
   const [factoryBusy, setFactoryBusy] = useState(false);
@@ -104,6 +106,15 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleImageFile = (file: File, onDataUrl: (url: string) => void) => {
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'];
+    if (!allowedTypes.includes(file.type.toLowerCase())) {
+      setMergeMsg('Unsupported image format. Please choose PNG, JPEG, WEBP, or GIF.');
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      setMergeMsg('Image exceeds 4 MB limit.');
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') onDataUrl(reader.result);
@@ -145,16 +156,32 @@ export const SettingsView: React.FC = () => {
       setFactoryError('Enter your Master Password to confirm Full Factory Reset.');
       return;
     }
+    if (!/^\d{6}$/.test(factoryPin.trim())) {
+      setFactoryError('Enter your 6-Digit Emergency PIN to confirm Full Factory Reset.');
+      return;
+    }
+    if (factoryConfirmText.trim() !== 'DELETE MY VAULT') {
+      setFactoryError('Type DELETE MY VAULT exactly to confirm Full Factory Reset.');
+      return;
+    }
 
     setFactoryBusy(true);
     try {
-      await SecurityAuthEngine.factoryReset(user, token, factoryPassword);
+      await SecurityAuthEngine.factoryReset(
+        user,
+        token,
+        factoryPassword,
+        factoryPin.trim(),
+        factoryConfirmText.trim()
+      );
       setFactoryPassword('');
+      setFactoryPin('');
+      setFactoryConfirmText('');
       setFactoryResetOpen(false);
       lockSession();
       window.location.reload();
     } catch (err) {
-      setFactoryError(err instanceof Error ? err.message : 'Unable to verify master password.');
+      setFactoryError(err instanceof Error ? err.message : 'Unable to verify factory reset credentials.');
     } finally {
       setFactoryBusy(false);
     }
@@ -386,6 +413,8 @@ export const SettingsView: React.FC = () => {
                   SoundFX.click();
                   setFactoryError('');
                   setFactoryPassword('');
+                  setFactoryPin('');
+                  setFactoryConfirmText('');
                   setFactoryResetOpen(true);
                 }}
                 className="min-h-[44px] w-full sm:w-auto px-4 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-rose-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer transition"
@@ -400,7 +429,7 @@ export const SettingsView: React.FC = () => {
                 className="p-4 rounded-2xl bg-rose-950/30 border border-rose-500/35 space-y-3"
               >
                 <p className="text-xs text-rose-200 leading-relaxed">
-                  This permanently erases your stored email, username, password verifier, recovery hashes, and encrypted local vault, then restarts into Step 1 of Owner Initialization.
+                  Double-Confirmation Required: This permanently erases your stored email, username, password verifier, recovery hashes, and encrypted vault, then restarts into Step 1 of Owner Initialization.
                 </p>
 
                 {factoryError && (
@@ -411,7 +440,7 @@ export const SettingsView: React.FC = () => {
 
                 <div>
                   <label htmlFor="factory-reset-password" className="block text-xs font-medium text-slate-200 mb-1.5">
-                    Confirm Master Password
+                    1. Confirm Master Password
                   </label>
                   <div className="flex items-center rounded-xl bg-black/55 border border-white/15 focus-within:border-rose-400 min-h-[44px]">
                     <input
@@ -421,7 +450,7 @@ export const SettingsView: React.FC = () => {
                       autoComplete="off"
                       value={factoryPassword}
                       onChange={(e) => setFactoryPassword(e.target.value)}
-                      placeholder="Enter your Master Password to confirm"
+                      placeholder="Enter your Master Password"
                       className="flex-1 min-w-0 bg-transparent px-3.5 py-2.5 text-sm text-white outline-none"
                     />
                     <button
@@ -435,10 +464,49 @@ export const SettingsView: React.FC = () => {
                   </div>
                 </div>
 
+                <div>
+                  <label htmlFor="factory-reset-pin" className="block text-xs font-medium text-slate-200 mb-1.5">
+                    2. Confirm 6-Digit Emergency PIN
+                  </label>
+                  <input
+                    id="factory-reset-pin"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    autoComplete="off"
+                    value={factoryPin}
+                    onChange={(e) => setFactoryPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Enter 6-digit PIN"
+                    className="w-full min-h-[44px] rounded-xl bg-black/55 border border-white/15 focus:border-rose-400 px-3.5 py-2.5 text-sm font-mono tracking-[0.2em] text-white outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="factory-reset-confirm" className="block text-xs font-medium text-slate-200 mb-1.5">
+                    3. Type <span className="font-mono text-rose-300">DELETE MY VAULT</span> to confirm
+                  </label>
+                  <input
+                    id="factory-reset-confirm"
+                    type="text"
+                    required
+                    autoComplete="off"
+                    value={factoryConfirmText}
+                    onChange={(e) => setFactoryConfirmText(e.target.value)}
+                    placeholder="Type DELETE MY VAULT to confirm"
+                    className="w-full min-h-[44px] rounded-xl bg-black/55 border border-white/15 focus:border-rose-400 px-3.5 py-2.5 text-sm font-mono text-white outline-none"
+                  />
+                </div>
+
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="submit"
-                    disabled={factoryBusy}
+                    disabled={
+                      factoryBusy ||
+                      !factoryPassword ||
+                      !/^\d{6}$/.test(factoryPin.trim()) ||
+                      factoryConfirmText.trim() !== 'DELETE MY VAULT'
+                    }
                     className="min-h-[44px] px-4 rounded-xl bg-rose-500 hover:bg-rose-600 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <Trash2 className="w-4 h-4 shrink-0" />
@@ -451,6 +519,8 @@ export const SettingsView: React.FC = () => {
                       SoundFX.click();
                       setFactoryResetOpen(false);
                       setFactoryPassword('');
+                      setFactoryPin('');
+                      setFactoryConfirmText('');
                       setFactoryError('');
                     }}
                     className="min-h-[44px] px-4 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 font-semibold text-xs cursor-pointer"

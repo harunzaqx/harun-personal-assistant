@@ -1,5 +1,6 @@
 import {
   EncryptedBlob,
+  constantTimeEqual,
   decryptVaultJson,
   deriveAuthAndVaultKeys,
   encryptVaultJson,
@@ -23,6 +24,9 @@ export const ACTIVE_SESSION_ID_STORAGE_KEY = 'harun_active_session_id';
 
 export const BANNED_DEVICE_ERROR = 'Access Blocked: This device has been banned by the Administrator';
 
+const LOCKOUT_SCHEDULE_SECONDS = [0, 0, 0, 30, 60, 300, 900];
+const SAFE_USER_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+
 export interface LocalUserCredentialRecord {
   id: string;
   fullName: string;
@@ -40,6 +44,8 @@ export interface LocalUserCredentialRecord {
   secA2Hash: string;
   storageQuotaMb: number;
   createdAt: string;
+  failedAttempts?: number;
+  lockedUntil?: number;
   needsFirstLocalBind?: boolean;
 }
 
@@ -313,7 +319,7 @@ function upsertLocalDeviceSession(params: {
 
 // ==================== BACKUP IMPORT & CACHE WIPE ====================
 
-export function importBackupPackageToLocalStorage(rawText: string): {
+export function parseBackupPackage(rawText: string): {
   user: LocalUserCredentialRecord;
   encryptedVault: EncryptedBlob;
   hasFullCredentials: boolean;
@@ -330,7 +336,8 @@ export function importBackupPackageToLocalStorage(rawText: string): {
   const fullName = (creds?.fullName || prof.fullName || 'Owner').trim();
   const username = (creds?.username || prof.username || 'owner').trim();
   const email = (creds?.email || prof.email || '').trim().toLowerCase();
-  const id = (creds?.id || prof.id || createUniqueId('usr')).trim();
+  const rawId = (creds?.id || prof.id || '').trim();
+  const id = SAFE_USER_ID_RE.test(rawId) ? rawId : createUniqueId('usr');
 
   const salt = creds?.salt || '';
   const authVerifier = creds?.authVerifier || creds?.pbkdf2Hash || '';
@@ -356,6 +363,19 @@ export function importBackupPackageToLocalStorage(rawText: string): {
     needsFirstLocalBind: !hasFullCredentials,
   };
 
+  return {
+    user: record,
+    encryptedVault: encVault,
+    hasFullCredentials,
+  };
+}
+
+export function commitBackupPackageToLocalStorage(parsed: {
+  user: LocalUserCredentialRecord;
+  encryptedVault: EncryptedBlob;
+  hasFullCredentials: boolean;
+}): void {
+  const { user: record, encryptedVault: encVault } = parsed;
   const others = getLocalUsers().filter((u) => u.role !== 'owner' && u.id !== record.id);
   saveLocalUsers([record, ...others]);
 
@@ -371,12 +391,16 @@ export function importBackupPackageToLocalStorage(rawText: string): {
       initializedAt: record.createdAt,
     })
   );
+}
 
-  return {
-    user: record,
-    encryptedVault: encVault,
-    hasFullCredentials,
-  };
+export function importBackupPackageToLocalStorage(rawText: string): {
+  user: LocalUserCredentialRecord;
+  encryptedVault: EncryptedBlob;
+  hasFullCredentials: boolean;
+} {
+  const parsed = parseBackupPackage(rawText);
+  commitBackupPackageToLocalStorage(parsed);
+  return parsed;
 }
 
 export function wipeAllLocalAuthAndVaultStorage(options: { includeDeviceBans?: boolean } = {}): void {
@@ -451,8 +475,6 @@ export const SecurityAuthEngine = {
   getLocalOwner,
   upsertLocalUser,
   importLifeOsBackup: importBackupPackageToLocalStorage,
-  clearCachedAuthOnly: () => wipeAllLocalAuthAndVaultStorage({ includeDeviceBans: false }),
-  wipeAllLocalIncludingDevices: () => wipeAllLocalAuthAndVaultStorage({ includeDeviceBans: true }),
 
   async checkCurrentDeviceBan(): Promise<{ isBanned: boolean; reason: string; deviceId: string }> {
     const deviceId = getCurrentDeviceId();
@@ -831,6 +853,10 @@ export const SecurityAuthEngine = {
     if (!localUser) {
       throw new Error('Account not found.');
     }
+    if (localUser.lockedUntil && Date.now() < localUser.lockedUntil) {
+      const secs = Math.ceil((localUser.lockedUntil - Date.now()) / 1000);
+      throw new Error(`Vault temporarily locked. Try again in ${secs}s.`);
+    }
     if (localUser.status === 'pending') {
       throw new Error('Account Pending Approval — Waiting for Harun (Admin) to approve your access request.');
     }
@@ -863,6 +889,8 @@ export const SecurityAuthEngine = {
         ...localUser,
         salt: activeSalt,
         authVerifier: derived.authVerifier,
+        failedAttempts: 0,
+        lockedUntil: 0,
         needsFirstLocalBind: false,
       });
 
@@ -909,8 +937,19 @@ export const SecurityAuthEngine = {
       }
     } else {
       const derived = await deriveAuthAndVaultKeys(password, activeSalt);
-      if (derived.authVerifier !== localUser.authVerifier) {
-        throw new Error('Incorrect master password.');
+      if (!constantTimeEqual(derived.authVerifier, localUser.authVerifier)) {
+        const attempts = (localUser.failedAttempts || 0) + 1;
+        const penaltySecs = LOCKOUT_SCHEDULE_SECONDS[Math.min(attempts, LOCKOUT_SCHEDULE_SECONDS.length - 1)] || 900;
+        const lockedUntil = penaltySecs > 0 ? Date.now() + penaltySecs * 1000 : 0;
+        upsertLocalUser({ ...localUser, failedAttempts: attempts, lockedUntil });
+        throw new Error(
+          penaltySecs > 0
+            ? `Incorrect master password. Vault locked for ${penaltySecs}s.`
+            : 'Incorrect master password.'
+        );
+      }
+      if ((localUser.failedAttempts || 0) > 0 || (localUser.lockedUntil || 0) > 0) {
+        upsertLocalUser({ ...localUser, failedAttempts: 0, lockedUntil: 0 });
       }
       vaultKey = derived.vaultKey;
     }
@@ -1155,17 +1194,38 @@ export const SecurityAuthEngine = {
     const localUser = findLocalUser(params.identifier);
     if (!recoveredViaBackend) {
       if (!localUser) throw new Error('Account not found.');
-      const okKey = params.method === 'key' && recoveryKeyHash && localUser.recoveryKeyHash === recoveryKeyHash;
-      const okPin =
+      if (localUser.lockedUntil && Date.now() < localUser.lockedUntil) {
+        const secs = Math.ceil((localUser.lockedUntil - Date.now()) / 1000);
+        throw new Error(`Vault locked. Wait ${secs}s.`);
+      }
+      const okKey = Boolean(
+        params.method === 'key' &&
+          recoveryKeyHash &&
+          localUser.recoveryKeyHash &&
+          constantTimeEqual(localUser.recoveryKeyHash, recoveryKeyHash)
+      );
+      const okPin = Boolean(
         params.method === 'pin' &&
-        pinHash &&
-        secA1Hash &&
-        secA2Hash &&
-        localUser.pinHash === pinHash &&
-        localUser.secA1Hash === secA1Hash &&
-        localUser.secA2Hash === secA2Hash;
+          pinHash &&
+          secA1Hash &&
+          secA2Hash &&
+          localUser.pinHash &&
+          localUser.secA1Hash &&
+          localUser.secA2Hash &&
+          constantTimeEqual(localUser.pinHash, pinHash) &&
+          constantTimeEqual(localUser.secA1Hash, secA1Hash) &&
+          constantTimeEqual(localUser.secA2Hash, secA2Hash)
+      );
       if (!okKey && !okPin) {
-        throw new Error('Recovery credentials did not match.');
+        const attempts = (localUser.failedAttempts || 0) + 1;
+        const penaltySecs = LOCKOUT_SCHEDULE_SECONDS[Math.min(attempts, LOCKOUT_SCHEDULE_SECONDS.length - 1)] || 900;
+        const lockedUntil = penaltySecs > 0 ? Date.now() + penaltySecs * 1000 : 0;
+        upsertLocalUser({ ...localUser, failedAttempts: attempts, lockedUntil });
+        throw new Error(
+          penaltySecs > 0
+            ? `Recovery credentials did not match. Locked for ${penaltySecs}s.`
+            : 'Recovery credentials did not match.'
+        );
       }
     }
 
@@ -1174,6 +1234,8 @@ export const SecurityAuthEngine = {
         ...localUser,
         salt: newSalt,
         authVerifier: newAuthVerifier,
+        failedAttempts: 0,
+        lockedUntil: 0,
       });
     }
   },
@@ -1187,29 +1249,32 @@ export const SecurityAuthEngine = {
       throw new Error(BANNED_DEVICE_ERROR);
     }
 
-    const imported = importBackupPackageToLocalStorage(rawText);
-    const activeSalt = imported.user.salt || generateSaltHex(16);
+    const parsed = parseBackupPackage(rawText);
+    const activeSalt = parsed.user.salt || generateSaltHex(16);
     const { authVerifier, vaultKey } = await deriveAuthAndVaultKeys(password, activeSalt);
 
-    if (imported.hasFullCredentials && authVerifier !== imported.user.authVerifier) {
+    if (parsed.hasFullCredentials && !constantTimeEqual(authVerifier, parsed.user.authVerifier)) {
       throw new Error('Incorrect Master Password for this .lifeos backup.');
     }
 
-    let restoredVault = createInitialVault(imported.user.fullName);
+    let restoredVault = createInitialVault(parsed.user.fullName);
     try {
-      const raw = await decryptVaultJson<Partial<VaultData>>(imported.encryptedVault, vaultKey);
+      const raw = await decryptVaultJson<Partial<VaultData>>(parsed.encryptedVault, vaultKey);
       restoredVault = migrateVaultSchema(raw);
     } catch {
-      // keep migrated blank vault if legacy backup lacked salt
+      if (!parsed.hasFullCredentials) {
+        throw new Error('Incorrect Master Password or corrupted .lifeos backup.');
+      }
     }
 
     const finalUserRecord: LocalUserCredentialRecord = {
-      ...imported.user,
+      ...parsed.user,
       salt: activeSalt,
       authVerifier,
+      failedAttempts: 0,
+      lockedUntil: 0,
       needsFirstLocalBind: false,
     };
-    upsertLocalUser(finalUserRecord);
 
     let finalToken = `local_${generateSaltHex(16)}`;
     let finalUser: UserProfile = {
@@ -1240,7 +1305,7 @@ export const SecurityAuthEngine = {
           secA1Hash: finalUserRecord.secA1Hash,
           secQ2: finalUserRecord.secQ2,
           secA2Hash: finalUserRecord.secA2Hash,
-          encryptedVault: imported.encryptedVault,
+          encryptedVault: parsed.encryptedVault,
         }),
         timeoutMs: 7000,
       });
@@ -1258,6 +1323,12 @@ export const SecurityAuthEngine = {
       }
     }
 
+    commitBackupPackageToLocalStorage({
+      user: finalUserRecord,
+      encryptedVault: parsed.encryptedVault,
+      hasFullCredentials: true,
+    });
+
     upsertLocalDeviceSession({
       user: finalUser,
       sessionId: createUniqueId('sess'),
@@ -1270,7 +1341,22 @@ export const SecurityAuthEngine = {
     return { user: finalUser, token: finalToken, vaultKey, vault: restoredVault };
   },
 
-  async factoryReset(user: UserProfile | null, token: string | null, password: string): Promise<void> {
+  async factoryReset(
+    user: UserProfile | null,
+    token: string | null,
+    password: string,
+    pin: string,
+    confirmPhrase: string
+  ): Promise<void> {
+    if (confirmPhrase.trim() !== 'DELETE MY VAULT') {
+      throw new Error('Confirmation phrase mismatch. Type DELETE MY VAULT to confirm.');
+    }
+    const cleanPin = pin.trim();
+    if (!/^\d{6}$/.test(cleanPin)) {
+      throw new Error('A valid 6-Digit Emergency PIN is required.');
+    }
+    const pinHash = await sha256Hex(cleanPin);
+
     const localMatch =
       (user && findLocalUser(user.email)) ||
       (user && findLocalUser(user.username)) ||
@@ -1278,16 +1364,20 @@ export const SecurityAuthEngine = {
 
     let activeSalt = localMatch?.salt || '';
     let expectedVerifier = localMatch?.authVerifier || '';
+    let expectedPinHash = localMatch?.pinHash || '';
 
-    if ((!activeSalt || !expectedVerifier) && token && !token.startsWith('local_')) {
+    if ((!activeSalt || !expectedVerifier || !expectedPinHash) && token && !token.startsWith('local_')) {
       const credRes = await fetchWithTimeout('/api/auth/export-credentials', {
         headers: { Authorization: `Bearer ${token}` },
         timeoutMs: 6000,
       });
       if (credRes.ok && isJsonResponse(credRes)) {
-        const data = (await credRes.json()) as { credentials?: { salt?: string; authVerifier?: string } };
-        activeSalt = data.credentials?.salt || '';
-        expectedVerifier = data.credentials?.authVerifier || '';
+        const data = (await credRes.json()) as {
+          credentials?: { salt?: string; authVerifier?: string; pinHash?: string };
+        };
+        activeSalt = activeSalt || data.credentials?.salt || '';
+        expectedVerifier = expectedVerifier || data.credentials?.authVerifier || '';
+        expectedPinHash = expectedPinHash || data.credentials?.pinHash || '';
       }
     }
 
@@ -1296,27 +1386,27 @@ export const SecurityAuthEngine = {
     }
 
     const { authVerifier } = await deriveAuthAndVaultKeys(password, activeSalt);
-    if (authVerifier !== expectedVerifier) {
+    if (!constantTimeEqual(authVerifier, expectedVerifier)) {
       throw new Error('Incorrect master password. Factory reset aborted.');
     }
 
+    if (expectedPinHash && !constantTimeEqual(pinHash, expectedPinHash)) {
+      throw new Error('Incorrect 6-Digit Emergency PIN. Factory reset aborted.');
+    }
+
     if (token && !token.startsWith('local_') && user?.role === 'owner') {
-      try {
-        const res = await fetchWithTimeout('/api/auth/factory-reset', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ authVerifier }),
-          timeoutMs: 7000,
-        });
-        if (isJsonResponse(res) && !res.ok) {
-          const errData = (await res.json()) as { error?: string };
-          throw new Error(errData.error || 'Server verification failed for factory reset.');
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message.includes('Incorrect')) throw err;
+      const res = await fetchWithTimeout('/api/auth/factory-reset', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ authVerifier, pinHash, confirmPhrase: confirmPhrase.trim() }),
+        timeoutMs: 7000,
+      });
+      if (isJsonResponse(res) && !res.ok) {
+        const errData = (await res.json()) as { error?: string };
+        throw new Error(errData.error || 'Server verification failed for factory reset.');
       }
     }
 

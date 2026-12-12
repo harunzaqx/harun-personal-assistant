@@ -409,6 +409,14 @@ export const AuthGate: React.FC = () => {
     e.target.value = '';
     if (!file) return;
 
+    if (hasOwner) {
+      setRestoreFile(file);
+      setRestorePassword('');
+      setRestoreError('');
+      setRestoreModalOpen(true);
+      return;
+    }
+
     SoundFX.click();
     setErrorMsg('');
     setInfoMsg('');
@@ -460,28 +468,6 @@ export const AuthGate: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleClearCachedAndStartFresh = () => {
-    SoundFX.click();
-    SecurityAuthEngine.clearCachedAuthOnly();
-    setIdentifier('');
-    setPassword('');
-    setOwnerName('');
-    setOwnerUsername('');
-    setOwnerEmail('');
-    setOwnerPassword('');
-    setOwnerConfirmPassword('');
-    setOwnerSecA1('');
-    setOwnerSecA2('');
-    setPendingOwnerSession(null);
-    setSavedRecoveryConfirmed(false);
-    setOwnerStep(1);
-    setHasOwner(false);
-    setTab('login');
-    setErrorMsg('');
-    setInfoMsg('');
-    window.location.reload();
   };
 
   // ==================== RETURNING USER LOGIN ====================
@@ -1225,14 +1211,6 @@ export const AuthGate: React.FC = () => {
                   <FileKey2 className="w-4 h-4 shrink-0" />
                   Restore &amp; Unlock Immediately with Master Password
                 </button>
-                <button
-                  type="button"
-                  onClick={handleClearCachedAndStartFresh}
-                  className="auth-btn text-[11px] text-slate-400 hover:text-rose-300 bg-transparent border-none px-3 min-h-[36px]"
-                >
-                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                  Reset / Clear Cached Auth
-                </button>
               </div>
             )}
           </div>
@@ -1413,15 +1391,6 @@ export const AuthGate: React.FC = () => {
                       Import .lifeos Vault
                     </button>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={handleClearCachedAndStartFresh}
-                    className="auth-btn text-[11px] text-slate-400 hover:text-rose-300 bg-transparent border-none px-3 min-h-[36px]"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                    Reset / Clear Cached Auth
-                  </button>
                 </div>
               </form>
             )}
