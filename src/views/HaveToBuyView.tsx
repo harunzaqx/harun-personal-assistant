@@ -134,10 +134,12 @@ export const HaveToBuyView: React.FC<{ embedded?: boolean }> = ({ embedded = fal
 
   const handleAddItem = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!itemName.trim() || estimatedCost <= 0) return;
+    const parsedCost = Number(estimatedCost);
+    if (!itemName.trim() || !Number.isFinite(parsedCost) || parsedCost <= 0) return;
     SoundFX.chime();
-    const safeCost = Math.max(1, Number(estimatedCost));
-    const safeSaved = Math.min(safeCost, Math.max(0, Number(savedSoFar) || 0));
+    const safeCost = Math.max(1, Math.round(parsedCost * 100) / 100);
+    const parsedSaved = Number(savedSoFar);
+    const safeSaved = Math.min(safeCost, Math.max(0, Number.isFinite(parsedSaved) ? parsedSaved : 0));
     const daysEst = parseTimelineDays(targetTimeline, activeHorizon);
 
     const newItem: HaveToBuyItem = {

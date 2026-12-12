@@ -33,6 +33,11 @@ import {
   SecurityAuthEngine,
   TRUSTED_DEVICE_STORAGE_KEY,
 } from '../utils/SecurityAuthEngine';
+import {
+  BrandProductCatalogItem,
+  parseProductShareHash,
+  resolveProductBySlug,
+} from '../utils/brandProductsV9';
 
 function downloadRecoveryFile(params: {
   fullName: string;
@@ -82,6 +87,8 @@ function downloadRecoveryFile(params: {
 export const AuthGate: React.FC = () => {
   const { unlockSession, lockNotice, clearLockNotice } = useVault();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const clipboardNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clipboardWipeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Unified AuthEngine Bootstrap & Device Ban Status
   const [bootstrapChecked, setBootstrapChecked] = useState(false);
@@ -94,6 +101,20 @@ export const AuthGate: React.FC = () => {
 
   // 3-Tab Auth Gate ('login' | 'register' | 'status')
   const [tab, setTab] = useState<'login' | 'register' | 'status'>('login');
+  const [sharedProductPreview, setSharedProductPreview] = useState<BrandProductCatalogItem | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const slug = parseProductShareHash(window.location.hash);
+    return slug ? resolveProductBySlug(slug) : null;
+  });
+
+  useEffect(() => {
+    const syncProductHash = () => {
+      const slug = parseProductShareHash(window.location.hash);
+      setSharedProductPreview(slug ? resolveProductBySlug(slug) : null);
+    };
+    window.addEventListener('hashchange', syncProductHash);
+    return () => window.removeEventListener('hashchange', syncProductHash);
+  }, []);
 
   // Login Tab State (strictly empty defaults, zero hardcoded credentials)
   const [loginMode, setLoginMode] = useState<'email' | 'username'>('email');
@@ -312,11 +333,23 @@ export const AuthGate: React.FC = () => {
     });
   };
 
+  useEffect(() => {
+    return () => {
+      if (clipboardNoticeTimerRef.current) clearTimeout(clipboardNoticeTimerRef.current);
+      if (clipboardWipeTimerRef.current) clearTimeout(clipboardWipeTimerRef.current);
+    };
+  }, []);
+
   const copyText = (text: string, field: 'words' | 'pin') => {
     SoundFX.click();
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedField(field);
-    setTimeout(() => setCopiedField(null), 1800);
+    if (clipboardNoticeTimerRef.current) clearTimeout(clipboardNoticeTimerRef.current);
+    if (clipboardWipeTimerRef.current) clearTimeout(clipboardWipeTimerRef.current);
+    clipboardNoticeTimerRef.current = setTimeout(() => setCopiedField(null), 1800);
+    clipboardWipeTimerRef.current = setTimeout(() => {
+      navigator.clipboard?.writeText('').catch(() => {});
+    }, 15000);
   };
 
   // ==================== FIRST-TIME OWNER SETUP ====================
@@ -2163,6 +2196,62 @@ export const AuthGate: React.FC = () => {
                 {loading ? 'Decrypting & Binding...' : 'Restore & Unlock Owner Vault'}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* READ-ONLY BRAND COLLECTION PRODUCT SHOWCASE PREVIEW (#product=...) */}
+      {sharedProductPreview && (
+        <div
+          id="v9_public_product_preview"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Brand Product Showcase"
+          className="auth-modal-overlay"
+        >
+          <div className="auth-card glass-panel rounded-3xl p-6 shadow-2xl border border-[#00F0FF]/40 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div
+                  className="text-[11px] font-bold uppercase tracking-wider"
+                  style={{ color: sharedProductPreview.accentHex }}
+                >
+                  Harun Brand Collection · {sharedProductPreview.category}
+                </div>
+                <h2 className="font-display text-xl font-extrabold text-white mt-1">
+                  {sharedProductPreview.title}
+                </h2>
+                <p className="text-xs font-semibold text-[#F5B041] mt-0.5">{sharedProductPreview.tagline}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSharedProductPreview(null)}
+                aria-label="Close product showcase"
+                className="min-w-[40px] min-h-[40px] rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">{sharedProductPreview.description}</p>
+
+            <ul className="space-y-1.5 bg-black/40 p-3.5 rounded-2xl border border-white/10">
+              {sharedProductPreview.highlights.map((h) => (
+                <li key={h} className="text-xs text-slate-200 flex items-center gap-2">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" style={{ color: sharedProductPreview.accentHex }} />
+                  <span>{h}</span>
+                </li>
+              ))}
+            </ul>
+
+            <button
+              type="button"
+              onClick={() => setSharedProductPreview(null)}
+              className="auth-btn w-full rounded-xl bg-[#00F0FF] text-slate-950 font-bold"
+            >
+              <Lock className="w-4 h-4 shrink-0" />
+              Sign In to Unlock Full Experience
+            </button>
           </div>
         </div>
       )}

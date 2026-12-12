@@ -34,7 +34,7 @@ import { StudySuite } from '../components/StudySuite';
 import { AchievementCardModal } from '../components/AchievementCardModal';
 import { SoundFX } from '../utils/soundfx';
 import { toEthiopianDate } from '../utils/ethiopianDate';
-import { createDefaultFeaturesV6, createDefaultFeaturesV7 } from '../data/seedData';
+import { createDefaultFeaturesV6, createDefaultFeaturesV7, createDefaultFeaturesV8 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
 
 const ASSESSMENT_REASONS: AssessmentReason[] = [
@@ -254,6 +254,15 @@ export const SchoolView: React.FC = () => {
     }
     return () => unregisterBackHandler('school_add_subject');
   }, [registerBackHandler, showAddSubj, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (showRankCard) {
+      registerBackHandler('school_rank_card', () => setShowRankCard(false));
+    } else {
+      unregisterBackHandler('school_rank_card');
+    }
+    return () => unregisterBackHandler('school_rank_card');
+  }, [registerBackHandler, showRankCard, unregisterBackHandler]);
 
   useEffect(() => {
     if (tab !== 'this') {
@@ -853,6 +862,127 @@ export const SchoolView: React.FC = () => {
                             Need <strong>{row.neededPoints}</strong> / {row.stats.remainingPoints} left ({row.requiredOfRemainingPct}%)
                           </span>
                         )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Automated "Next Exam" Grade Target Simulator */}
+          {(() => {
+            const sim = vault.featuresV8?.examSimulator || createDefaultFeaturesV8().examSimulator;
+            const selectedSubj = activeSubjects.find((s) => s.id === sim.subjectId) || activeSubjects[0];
+            if (!selectedSubj) return null;
+            const st = computeSubjectStats(selectedSubj);
+            const weight = Math.max(1, Math.min(st.remainingPoints || 100, sim.upcomingWeight || 40));
+            const targetFinal = Math.max(1, Math.min(100, sim.targetFinalScore || selectedSubj.targetScore || 95));
+            const neededPtsOnExam = round2(Math.max(0, targetFinal - st.totalGet));
+            const requiredExamPct = weight > 0 ? Math.round((neededPtsOnExam / weight) * 1000) / 10 : 0;
+            const secured = st.totalGet >= targetFinal;
+            const achievableInThisExam = neededPtsOnExam <= weight;
+            const scenarios = [
+              { label: 'Minimum (70%)', examPct: 70 },
+              { label: 'Solid Target (85%)', examPct: 85 },
+              { label: 'Top Execution (95%)', examPct: 95 },
+            ].map((sc) => ({
+              ...sc,
+              gained: round2((sc.examPct / 100) * weight),
+              projectedTotal: round2(st.totalGet + (sc.examPct / 100) * weight),
+            }));
+
+            const updateSim = (patch: Partial<typeof sim>) => {
+              updateVault((prev) => {
+                const v8 = prev.featuresV8 || createDefaultFeaturesV8();
+                return {
+                  ...prev,
+                  featuresV8: {
+                    ...v8,
+                    examSimulator: { ...v8.examSimulator, ...patch },
+                  },
+                };
+              });
+            };
+
+            return (
+              <div id="v8_next_exam_simulator" className="glass-panel rounded-2xl p-5 border border-[#00F0FF]/25 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                      <Calculator className="w-4 h-4 text-[#00F0FF]" /> Automated &ldquo;Next Exam&rdquo; Grade Target Simulator
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Simulate your exact upcoming exam score requirement and compare Best / Expected / Minimum scenarios.
+                    </p>
+                  </div>
+                  <span
+                    className={`px-3 py-1 rounded-xl font-mono text-xs font-bold ${
+                      secured
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : achievableInThisExam
+                        ? 'bg-[#00F0FF]/15 text-[#00F0FF]'
+                        : 'bg-rose-500/15 text-rose-300'
+                    }`}
+                  >
+                    {secured
+                      ? 'Goal Secured'
+                      : achievableInThisExam
+                      ? `Need ${requiredExamPct}% on Exam`
+                      : `Needs >${weight} pts (${round2(neededPtsOnExam - weight)} more after)`}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-[11px] text-slate-400 block mb-1">Subject</label>
+                    <select
+                      value={selectedSubj.id}
+                      onChange={(e) => updateSim({ subjectId: e.target.value })}
+                      className="w-full min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                    >
+                      {activeSubjects.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({computeSubjectStats(s).totalGet}/{computeSubjectStats(s).totalOutOf})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 block mb-1">
+                      Upcoming Exam Out Of (Max {st.remainingPoints} left)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, st.remainingPoints || 100)}
+                      value={weight}
+                      onChange={(e) => updateSim({ upcomingWeight: Math.max(1, Number(e.target.value) || 20) })}
+                      className="w-full min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-[#00F0FF]"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 block mb-1">Desired Final Total (/100)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={targetFinal}
+                      onChange={(e) => updateSim({ targetFinalScore: Math.max(1, Math.min(100, Number(e.target.value) || 95)) })}
+                      className="w-full min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-[#F5B041]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  {scenarios.map((sc) => (
+                    <div key={sc.label} className="p-3 rounded-xl bg-black/45 border border-white/10 space-y-1">
+                      <div className="text-[11px] text-slate-400">{sc.label}</div>
+                      <div className="font-mono text-sm font-bold text-white">
+                        +{sc.gained} / {weight} pts
+                      </div>
+                      <div className="text-xs font-mono text-[#00F0FF]">
+                        Projected Total: {sc.projectedTotal}%
                       </div>
                     </div>
                   ))}

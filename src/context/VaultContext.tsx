@@ -1,10 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { UserProfile, VaultData, ViewId } from '../types/vault';
-import { EncryptedBlob, decryptVaultJson, encryptVaultJson } from '../utils/crypto';
+import { EncryptedBlob, decryptVaultJson, encryptVaultJson, sha256Hex } from '../utils/crypto';
 import { createInitialVault, migrateVaultSchema } from '../data/seedData';
 import { SoundFX } from '../utils/soundfx';
 import { getShashemenePrayerTimes } from '../utils/ethiopianDate';
 import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
+import { safeJsonParse } from '../utils/sanitize';
 import { SecurityAuthEngine } from '../utils/SecurityAuthEngine';
 
 export interface ExecutiveMetrics {
@@ -25,7 +26,14 @@ export interface ExecutiveMetrics {
   selfTrustPct: number;
   lifeScorePct: number;
   lifeLevel: number;
-  salahConflicts: Array<{ taskTitle: string; taskTime: string; prayerName: string; prayerTime: string }>;
+  salahConflicts: Array<{
+    taskId: string;
+    taskTitle: string;
+    taskTime: string;
+    prayerName: string;
+    prayerTime: string;
+    suggestedSlotTime: string;
+  }>;
 }
 
 export type SettingsTabId = 'seo' | 'logo' | 'security' | 'devices' | 'status' | 'performance';
@@ -61,7 +69,7 @@ interface VaultContextValue {
   metrics: ExecutiveMetrics;
   exportLifeOsBackup: () => Promise<void>;
   markBackupCompleted: () => void;
-  runIntegrityCheck: () => { ok: boolean; issues: string[] };
+  runIntegrityCheck: () => { ok: boolean; issues: string[]; duplicatesCleaned?: number };
 }
 
 const VaultContext = createContext<VaultContextValue | null>(null);
@@ -226,8 +234,8 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setSaveStatus('saving');
       try {
         const blob = await encryptVaultJson(dataToSave, key, dataToSave.schemaVersion);
-        // Mirror encrypted ciphertext locally for offline & static-domain availability
-        safeStorageSet(`vault_${currentUser.id}`, JSON.stringify(blob));
+        // Mirror encrypted ciphertext locally for offline & static-domain availability (evict media caches if quota hit)
+        safeStorageSet(`vault_${currentUser.id}`, JSON.stringify(blob), { evictCachesOnQuota: true });
 
         if (!currentToken.startsWith('local_')) {
           try {
@@ -257,12 +265,6 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const unlockSession = useCallback(
     async (loggedInUser: UserProfile, sessionToken: string, key: CryptoKey, preloadedVault?: VaultData) => {
-      vaultKeyRef.current = key;
-      setUser(loggedInUser);
-      setToken(sessionToken);
-      setLockNotice('');
-      lastActivityRef.current = Date.now();
-
       let loaded: VaultData | null = preloadedVault || null;
 
       if (!loaded) {
@@ -289,7 +291,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const localRaw = safeStorageGet(`vault_${loggedInUser.id}`);
           if (localRaw) {
             try {
-              encryptedBlob = JSON.parse(localRaw) as EncryptedBlob;
+              encryptedBlob = safeJsonParse<EncryptedBlob>(localRaw);
             } catch {
               encryptedBlob = null;
             }
@@ -301,11 +303,45 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           loaded = migrateVaultSchema(rawDecrypted);
         } else {
           loaded = createInitialVault(loggedInUser.fullName);
-          await persistEncryptedVault(loaded, loggedInUser, sessionToken, key);
+        }
+      }
+
+      const binding = loaded.security?.vaultRoleBinding;
+      if (binding) {
+        if (binding.role !== loggedInUser.role || binding.accountId !== loggedInUser.id) {
+          vaultKeyRef.current = null;
+          setVault(null);
+          setUser(null);
+          setToken(null);
+          const msg = 'Security Alert: Account privilege mismatch detected inside encrypted vault.';
+          setLockNotice(msg);
+          throw new Error(msg);
         }
       } else {
+        loaded = {
+          ...loaded,
+          security: {
+            bannedDevices: loaded.security?.bannedDevices || [],
+            vaultRoleBinding: {
+              accountId: loggedInUser.id,
+              role: loggedInUser.role,
+              emailHash: await sha256Hex(loggedInUser.email.trim().toLowerCase()),
+              boundAt: new Date().toISOString(),
+            },
+          },
+        };
         await persistEncryptedVault(loaded, loggedInUser, sessionToken, key);
       }
+
+      if (preloadedVault && binding) {
+        await persistEncryptedVault(loaded, loggedInUser, sessionToken, key);
+      }
+
+      vaultKeyRef.current = key;
+      setUser(loggedInUser);
+      setToken(sessionToken);
+      setLockNotice('');
+      lastActivityRef.current = Date.now();
 
       SecurityAuthEngine.syncBannedDevicesFromVault(loaded.security?.bannedDevices);
       SecurityAuthEngine.ensureCurrentDeviceRegistered(loggedInUser);
@@ -504,8 +540,8 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }));
   }, [updateVault]);
 
-  const runIntegrityCheck = useCallback((): { ok: boolean; issues: string[] } => {
-    if (!vault) return { ok: false, issues: ['Vault is locked.'] };
+  const runIntegrityCheck = useCallback((): { ok: boolean; issues: string[]; duplicatesCleaned?: number } => {
+    if (!vault) return { ok: false, issues: ['Vault is locked.'], duplicatesCleaned: 0 };
     const issues: string[] = [];
     if (vault.subjects.length === 0) issues.push('No subjects found.');
     vault.subjects.forEach((s) => {
@@ -516,18 +552,81 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (vault.finance.wallets.some((w) => Number.isNaN(w.balance))) {
       issues.push('One or more wallets have invalid balance values.');
     }
-    if (issues.length === 0) {
-      return { ok: true, issues: [] };
+
+    const dedupeBy = <T,>(items: T[], keyFn: (x: T) => string): { list: T[]; removed: number } => {
+      const seen = new Set<string>();
+      const out: T[] = [];
+      let removed = 0;
+      for (const item of items) {
+        const k = keyFn(item).trim().toLowerCase();
+        if (!k || !seen.has(k)) {
+          if (k) seen.add(k);
+          out.push(item);
+        } else {
+          removed += 1;
+        }
+      }
+      return { list: out, removed };
+    };
+
+    const subD = dedupeBy(vault.subjects, (s) => s.name);
+    const cornellD = dedupeBy(vault.cornellNotes, (c) => `${c.subject}::${c.title}`);
+    const flashD = dedupeBy(vault.flashcards, (f) => `${f.subject}::${f.front}`);
+    const buyD = dedupeBy(vault.haveToBuy || [], (b) => `${b.itemName}::${b.horizon}`);
+    const quoteD = dedupeBy(vault.customQuotes, (q) => q.text);
+    const wtsD = dedupeBy(vault.whatTheySay || [], (w) => `${w.personName}::${w.content}`);
+    const wrD = dedupeBy(vault.featuresV7?.wisdomRules || [], (r) => r.rule);
+    const lowD = dedupeBy(vault.featuresV8?.lawsOfWisdom || [], (r) => r.rule);
+    const pinD = dedupeBy(vault.featuresV9?.pinnedWidgets || [], (p) => `${p.engineId}::${p.skinId}::${p.size}`);
+
+    const duplicatesCleaned =
+      subD.removed +
+      cornellD.removed +
+      flashD.removed +
+      buyD.removed +
+      quoteD.removed +
+      wtsD.removed +
+      wrD.removed +
+      lowD.removed +
+      pinD.removed;
+
+    if (duplicatesCleaned > 0) {
+      issues.push(`Removed ${duplicatesCleaned} duplicate item(s) across study, quotes, wisdom, and widgets.`);
     }
-    // Auto-heal numeric anomalies
+
+    if (issues.length === 0) {
+      return { ok: true, issues: [], duplicatesCleaned: 0 };
+    }
+
     updateVault((prev) => ({
       ...prev,
-      subjects: prev.subjects.map((s) => ({
+      subjects: subD.list.map((s) => ({
         ...s,
         possiblePointsSoFar: Math.max(s.earnedPoints, s.possiblePointsSoFar),
       })),
+      cornellNotes: cornellD.list,
+      flashcards: flashD.list,
+      haveToBuy: buyD.list,
+      customQuotes: quoteD.list,
+      whatTheySay: wtsD.list,
+      finance: {
+        ...prev.finance,
+        wallets: prev.finance.wallets.map((w) => ({
+          ...w,
+          balance: Number.isFinite(w.balance) ? w.balance : 0,
+        })),
+      },
+      featuresV7: prev.featuresV7
+        ? { ...prev.featuresV7, wisdomRules: wrD.list }
+        : prev.featuresV7,
+      featuresV8: prev.featuresV8
+        ? { ...prev.featuresV8, lawsOfWisdom: lowD.list }
+        : prev.featuresV8,
+      featuresV9: prev.featuresV9
+        ? { ...prev.featuresV9, pinnedWidgets: pinD.list }
+        : prev.featuresV9,
     }));
-    return { ok: false, issues };
+    return { ok: false, issues, duplicatesCleaned };
   }, [updateVault, vault]);
 
   // Real-time Executive Manager Auto-Calculations
@@ -618,22 +717,68 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const lifeScorePct = Math.round(semesterAvgPct * 0.35 + salahConsistencyPct * 0.3 + selfTrustPct * 0.2 + taskPct * 0.15);
     const lifeLevel = Math.floor(vault.mirror.xp / 250) + 1;
 
-    // 4. Salah & Schedule Conflict Detector
+    // 4. Salah & Schedule Conflict Detector (incl. Friday Jumu'ah 12:15–13:30 EAT)
     const prayerTimes = getShashemenePrayerTimes(now);
+    const isFriday = now.getDay() === 5;
+    const blockedWindows: Array<{ name: string; time24: string; startMin: number; endMin: number }> = prayerTimes.map((p) => ({
+      name: p.name,
+      time24: p.time24,
+      startMin: p.minutesFromMidnight - 20,
+      endMin: p.minutesFromMidnight + 25,
+    }));
+    if (isFriday) {
+      blockedWindows.push({
+        name: "Jumu'ah Khutbah & Prayer",
+        time24: '12:15',
+        startMin: 12 * 60 + 15,
+        endMin: 13 * 60 + 30,
+      });
+    }
+
+    const occupiedTaskMins = vault.tasks
+      .filter((t) => !t.completed && t.dueDate === todayStr && t.dueTime)
+      .map((t) => {
+        const [th, tm] = (t.dueTime || '').split(':').map(Number);
+        return Number.isNaN(th) || Number.isNaN(tm) ? -1 : th * 60 + tm;
+      })
+      .filter((m) => m >= 0);
+
+    const findFreeSlotAfter = (afterMin: number): string => {
+      const scanRanges = [
+        [Math.max(330, afterMin + 30), 21 * 60 + 30],
+        [330, 21 * 60 + 30],
+      ];
+      for (const [start, end] of scanRanges) {
+        for (let m = Math.ceil(start / 15) * 15; m <= end; m += 15) {
+          const hitsPrayer = blockedWindows.some((w) => m >= w.startMin - 15 && m <= w.endMin + 15);
+          const hitsTask = occupiedTaskMins.some((tm) => Math.abs(m - tm) < 35);
+          if (!hitsPrayer && !hitsTask) {
+            const hh = String(Math.floor(m / 60)).padStart(2, '0');
+            const mm = String(m % 60).padStart(2, '0');
+            return `${hh}:${mm}`;
+          }
+        }
+      }
+      return '16:30';
+    };
+
     const salahConflicts: ExecutiveMetrics['salahConflicts'] = [];
     for (const task of vault.tasks) {
       if (task.completed || !task.dueTime || task.dueDate !== todayStr) continue;
       const [th, tm] = task.dueTime.split(':').map(Number);
       if (Number.isNaN(th) || Number.isNaN(tm)) continue;
       const taskMin = th * 60 + tm;
-      for (const p of prayerTimes) {
-        if (Math.abs(taskMin - p.minutesFromMidnight) <= 20) {
+      for (const w of blockedWindows) {
+        if (taskMin >= w.startMin && taskMin <= w.endMin) {
           salahConflicts.push({
+            taskId: task.id,
             taskTitle: task.title,
             taskTime: task.dueTime,
-            prayerName: p.name,
-            prayerTime: p.time24,
+            prayerName: w.name,
+            prayerTime: w.time24,
+            suggestedSlotTime: findFreeSlotAfter(Math.max(taskMin, w.endMin)),
           });
+          break;
         }
       }
     }

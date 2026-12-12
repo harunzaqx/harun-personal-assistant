@@ -4,12 +4,15 @@ import {
   Compass,
   Film,
   GraduationCap,
+  Layers,
   LayoutDashboard,
+  LayoutGrid,
   Lock,
   MessageSquareQuote,
   MonitorSmartphone,
   MoonStar,
   Music2,
+  Scale,
   Search,
   Settings,
   ShieldCheck,
@@ -39,7 +42,7 @@ interface PaletteCommand {
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose }) => {
-  const { user, setActiveView, openDevicesManager, lockSession } = useVault();
+  const { user, vault, setActiveView, openDevicesManager, lockSession } = useVault();
   const { playDailyBriefing } = useAI();
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -149,6 +152,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose })
         run: () => go('mirror'),
       },
       {
+        id: 'nav_widgets_studio',
+        label: 'Widgets Studio (120 Combinations)',
+        subtitle: '15 Live Engines × 8 Designer Skins — Pin to Home Grid',
+        keywords: 'widgets studio skins clock salah budget customize grid',
+        icon: LayoutGrid,
+        run: () => go('widgets_studio'),
+      },
+      {
+        id: 'nav_brand_collection',
+        label: 'Harun Brand Collection',
+        subtitle: 'Showcase Gallery, QR Deep Links & Promo Card PNGs',
+        keywords: 'brand collection products share qr promo card showcase',
+        icon: Layers,
+        run: () => go('brand_collection'),
+      },
+      {
         id: 'nav_settings',
         label: 'Customizer & Devices',
         subtitle: 'Logo, Wallpaper, Security & Backups',
@@ -191,8 +210,31 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose })
       },
     ];
 
+    // Dynamically index categorized Laws of Wisdom & Wisdom Rules (Ctrl+K search)
+    (vault?.featuresV8?.lawsOfWisdom || []).forEach((law) => {
+      list.push({
+        id: `low_${law.id}`,
+        label: `Law of Wisdom (${law.category}): ${law.rule.slice(0, 68)}${law.rule.length > 68 ? '…' : ''}`,
+        subtitle: 'Jump to Mirror -> Wisdom & Focus Board',
+        keywords: `law wisdom rule principle ${law.category} ${law.rule}`.toLowerCase(),
+        icon: Scale,
+        run: () => go('mirror'),
+      });
+    });
+
+    (vault?.featuresV7?.wisdomRules || []).forEach((wr) => {
+      list.push({
+        id: `wr_${wr.id}`,
+        label: `Codex Rule: ${wr.rule.slice(0, 72)}${wr.rule.length > 72 ? '…' : ''}`,
+        subtitle: `Source: ${wr.source} — Jump to Mirror`,
+        keywords: `codex rule wisdom ${wr.source} ${wr.rule}`.toLowerCase(),
+        icon: Scale,
+        run: () => go('mirror'),
+      });
+    });
+
     if (user?.role === 'owner') {
-      list.splice(12, 0, {
+      list.splice(14, 0, {
         id: 'nav_admin',
         label: 'Admin Approvals Console',
         subtitle: 'Approve or manage registered users',
@@ -203,7 +245,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose })
     }
 
     return list;
-  }, [lockSession, onClose, openDevicesManager, playDailyBriefing, setActiveView, user?.role]);
+  }, [lockSession, onClose, openDevicesManager, playDailyBriefing, setActiveView, user?.role, vault?.featuresV7?.wisdomRules, vault?.featuresV8?.lawsOfWisdom]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

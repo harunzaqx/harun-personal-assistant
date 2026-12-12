@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { SettingsState, WallpaperId } from '../types/vault';
 import { resolveEffectiveWallpaperId } from '../utils/wallpapers';
 import { sanitizeImageUrl } from '../utils/sanitize';
+import { getMediaBlobUrlFromIDB } from '../utils/offlineMediaCache';
 
 interface Particle {
   x: number;
@@ -472,15 +473,43 @@ export const LiveWallpaper: React.FC<{ settings: SettingsState }> = ({ settings 
   }, [effectiveId, intensity, settings.customWallpaperUrl, settings.performanceMode, speed, timeSyncTick]);
 
   const safeCustomWallpaper = sanitizeImageUrl(settings.customWallpaperUrl);
+  const [offlineWallUrl, setOfflineWallUrl] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    let createdUrl = '';
+    if (effectiveId === 'custom' && safeCustomWallpaper.startsWith('https://')) {
+      getMediaBlobUrlFromIDB('custom_wallpaper').then((url) => {
+        if (!url) return;
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        createdUrl = url;
+        setOfflineWallUrl(url);
+      });
+    } else {
+      setOfflineWallUrl('');
+    }
+    return () => {
+      cancelled = true;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [effectiveId, safeCustomWallpaper]);
+
+  const effectiveWallpaperBg =
+    typeof navigator !== 'undefined' && navigator.onLine === false && offlineWallUrl
+      ? offlineWallUrl
+      : safeCustomWallpaper || offlineWallUrl;
 
   return (
     <>
-      {effectiveId === 'custom' && safeCustomWallpaper ? (
+      {effectiveId === 'custom' && effectiveWallpaperBg ? (
         <div
           id="liveWallpaperCanvas"
           className="fixed inset-0 z-0 pointer-events-none bg-cover bg-center transition-all duration-500"
           style={{
-            backgroundImage: `url("${safeCustomWallpaper.replace(/"/g, '%22')}")`,
+            backgroundImage: `url("${effectiveWallpaperBg.replace(/"/g, '%22')}")`,
             opacity: Math.max(0.15, Math.min(0.8, 1 - dimOpacity * 0.7)),
             filter: blurPx > 0 ? `blur(${blurPx}px)` : undefined,
           }}

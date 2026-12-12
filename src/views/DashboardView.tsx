@@ -13,7 +13,10 @@ import {
   Eye,
   EyeOff,
   Film,
+  Focus,
   GraduationCap,
+  Layers,
+  LayoutGrid,
   Lock,
   MessageSquareQuote,
   Music2,
@@ -41,12 +44,17 @@ import {
   createDefaultDailyNonNegotiables,
   createDefaultFeaturesV6,
   createDefaultFeaturesV7,
+  createDefaultFeaturesV8,
+  createDefaultFeaturesV9,
   DEFAULT_DASHBOARD_WIDGET_ORDER,
+  getDisciplineRank,
 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
 import { DashboardWidgetId } from '../types/vault';
 import { getActiveTimedLine } from '../utils/lyricsEngine';
 import { AchievementCardModal } from '../components/AchievementCardModal';
+import { DeepWorkTunnelModal } from '../components/DeepWorkTunnelModal';
+import { WidgetRendererV9, cycleSkinId, cycleWidgetSize } from '../components/WidgetRendererV9';
 
 const WIDGET_META: Record<DashboardWidgetId, { title: string; subtitle: string }> = {
   clock_weather_eth: { title: 'Clock, Weather & Dual Calendar', subtitle: 'Shashemene EAT & E.C. date' },
@@ -79,6 +87,7 @@ export const DashboardView: React.FC = () => {
   const [clockNow, setClockNow] = useState(() => new Date());
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const [achievementOpen, setAchievementOpen] = useState(false);
+  const [tunnelOpen, setTunnelOpen] = useState(false);
   const [spruceMiniPrompt, setSpruceMiniPrompt] = useState('');
   const [spruceMiniReply, setSpruceMiniReply] = useState('');
 
@@ -88,6 +97,15 @@ export const DashboardView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (tunnelOpen) {
+      registerBackHandler('v8_tunnel_modal', () => setTunnelOpen(false));
+    } else {
+      unregisterBackHandler('v8_tunnel_modal');
+    }
+    return () => unregisterBackHandler('v8_tunnel_modal');
+  }, [registerBackHandler, tunnelOpen, unregisterBackHandler]);
+
+  useEffect(() => {
     if (customizerOpen) {
       registerBackHandler('v7_widget_customizer', () => setCustomizerOpen(false));
     } else {
@@ -95,6 +113,15 @@ export const DashboardView: React.FC = () => {
     }
     return () => unregisterBackHandler('v7_widget_customizer');
   }, [customizerOpen, registerBackHandler, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (achievementOpen) {
+      registerBackHandler('v7_achievement_card', () => setAchievementOpen(false));
+    } else {
+      unregisterBackHandler('v7_achievement_card');
+    }
+    return () => unregisterBackHandler('v7_achievement_card');
+  }, [achievementOpen, registerBackHandler, unregisterBackHandler]);
 
   const todayStr = clockNow.toISOString().slice(0, 10);
   const ethDate = toEthiopianDate(clockNow);
@@ -118,16 +145,20 @@ export const DashboardView: React.FC = () => {
   if (!vault) return null;
 
   const f7 = vault.featuresV7 || createDefaultFeaturesV7(todayStr);
-  const widgetPrefs = f7.dashboardWidgets || createDefaultFeaturesV7(todayStr).dashboardWidgets;
-  const orderedWidgetIds = (widgetPrefs.order.length ? widgetPrefs.order : DEFAULT_DASHBOARD_WIDGET_ORDER).filter((id) =>
-    widgetPrefs.visibleIds.includes(id)
-  );
-
+  const f8 = vault.featuresV8 || createDefaultFeaturesV8(todayStr);
+  const f9 = vault.featuresV9 || createDefaultFeaturesV9();
+  const rank = getDisciplineRank(metrics.lifeLevel, vault.mirror.xp);
+  const hasRankLevelUp = rank.level > (f8.lastCelebratedRankLevel ?? 1);
   const storedNN = vault.featuresV6?.dailyNonNegotiables;
   const activeDailyNN =
     storedNN && storedNN.date === todayStr
       ? storedNN
       : createDefaultDailyNonNegotiables(todayStr);
+  const morningLockedToday = f8.morningLockDate === todayStr || activeDailyNN.lockedIn;
+  const widgetPrefs = f7.dashboardWidgets || createDefaultFeaturesV7(todayStr).dashboardWidgets;
+  const orderedWidgetIds = (widgetPrefs.order.length ? widgetPrefs.order : DEFAULT_DASHBOARD_WIDGET_ORDER).filter((id) =>
+    widgetPrefs.visibleIds.includes(id)
+  );
   const nnCompletedCount = activeDailyNN.items.filter((i) => i.done).length;
   const nnProgressPct = Math.round((nnCompletedCount / Math.max(1, activeDailyNN.items.length)) * 100);
 
@@ -634,18 +665,46 @@ export const DashboardView: React.FC = () => {
                 </span>
                 <button
                   type="button"
+                  id="v8_top3_lock_in"
                   onClick={() => {
                     SoundFX.chime();
-                    mutateDailyNN((cur) => ({ ...cur, lockedIn: !cur.lockedIn }), activeDailyNN.lockedIn ? 0 : 10);
+                    const alreadyRewarded = f8.morningLockDate === todayStr;
+                    const lockStamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                    updateVault((prev) => {
+                      const prevF6 = prev.featuresV6 || createDefaultFeaturesV6(todayStr);
+                      const prevNN =
+                        prevF6.dailyNonNegotiables && prevF6.dailyNonNegotiables.date === todayStr
+                          ? prevF6.dailyNonNegotiables
+                          : createDefaultDailyNonNegotiables(todayStr);
+                      const prevF8 = prev.featuresV8 || createDefaultFeaturesV8(todayStr);
+                      return {
+                        ...prev,
+                        mirror: {
+                          ...prev.mirror,
+                          xp: prev.mirror.xp + (alreadyRewarded ? 0 : 25),
+                        },
+                        featuresV6: {
+                          ...prevF6,
+                          dailyNonNegotiables: { ...prevNN, lockedIn: !prevNN.lockedIn },
+                        },
+                        featuresV8: {
+                          ...prevF8,
+                          morningLockDate: todayStr,
+                          morningLockedAt: prevF8.morningLockedAt || lockStamp,
+                        },
+                      };
+                    });
                   }}
                   className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition ${
-                    activeDailyNN.lockedIn
+                    morningLockedToday
                       ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-300'
                       : 'bg-[#F5B041] text-slate-950'
                   }`}
                 >
                   <Lock className="w-3.5 h-3.5" />
-                  {activeDailyNN.lockedIn ? 'Locked In Today' : 'Lock In Morning Focus'}
+                  {morningLockedToday
+                    ? `Locked In${f8.morningLockedAt ? ` (${f8.morningLockedAt})` : ''}`
+                    : 'Lock In My Top 3 (+25 XP)'}
                 </button>
               </div>
             </div>
@@ -785,7 +844,8 @@ export const DashboardView: React.FC = () => {
           </h1>
           <p className="text-sm text-slate-300 max-w-2xl">
             Executive Briefing: {metrics.requiredDailyStudyHours}h daily study target across 8 subjects ·{' '}
-            {metrics.dailySafeToSpendEtb} ETB safe spend today · {nextPrayer.next.name} Salah at {nextPrayer.next.time24}.
+            {metrics.dailySafeToSpendEtb} ETB safe spend today · {nextPrayer.next.name} Salah at {nextPrayer.next.time24} ·{' '}
+            <strong className="text-[#F5B041]">Rank: {rank.title} (Lvl {rank.level})</strong>.
           </p>
         </div>
 
@@ -800,6 +860,17 @@ export const DashboardView: React.FC = () => {
           </button>
           <button
             type="button"
+            id="v8_open_tunnel_btn"
+            onClick={() => {
+              SoundFX.click();
+              setTunnelOpen(true);
+            }}
+            className="min-h-[48px] px-4 rounded-2xl bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+          >
+            <Focus className="w-4 h-4" /> Deep Work Tunnel
+          </button>
+          <button
+            type="button"
             onClick={() => {
               SoundFX.click();
               setAchievementOpen(true);
@@ -811,19 +882,72 @@ export const DashboardView: React.FC = () => {
         </div>
       </div>
 
-      {/* Salah Conflict Warning if active */}
-      {metrics.salahConflicts.length > 0 && (
-        <button
-          type="button"
-          onClick={() => setActiveView('ibada')}
-          className="w-full text-left p-4 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs text-amber-200 flex items-center gap-2.5 cursor-pointer"
+      {/* Discipline Rank Level-Up Milestone Banner */}
+      {hasRankLevelUp && (
+        <div
+          id="v8_rank_level_banner"
+          className="glass-panel rounded-2xl p-4 border border-[#F5B041]/50 bg-gradient-to-r from-[#F5B041]/20 via-[#00F0FF]/10 to-emerald-500/15 flex flex-wrap items-center justify-between gap-3"
         >
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>
-            <strong>Salah Conflict Alert:</strong> {metrics.salahConflicts[0].taskTitle} ({metrics.salahConflicts[0].taskTime}) overlaps{' '}
-            {metrics.salahConflicts[0].prayerName} ({metrics.salahConflicts[0].prayerTime}). Tap to review schedule.
-          </span>
-        </button>
+          <div className="flex items-center gap-3">
+            <Award className="w-6 h-6 text-[#F5B041] shrink-0" />
+            <div>
+              <div className="font-display font-extrabold text-sm text-white">
+                Level Up Reached: Level {rank.level} — {rank.title}!
+              </div>
+              <div className="text-xs text-slate-300">
+                {vault.mirror.xp.toLocaleString()} XP earned · Next rank ({rank.nextRankTitle}) unlocks at Level {rank.nextRankLevel}.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              SoundFX.chime();
+              updateVault((prev) => {
+                const cur8 = prev.featuresV8 || createDefaultFeaturesV8(todayStr);
+                return { ...prev, featuresV8: { ...cur8, lastCelebratedRankLevel: rank.level } };
+              });
+            }}
+            className="min-h-[38px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+          >
+            Acknowledge Milestone
+          </button>
+        </div>
+      )}
+
+      {/* Salah Conflict Warning + 1-Click Shift to Free Slot */}
+      {metrics.salahConflicts.length > 0 && (
+        <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => setActiveView('ibada')}
+            className="flex items-center gap-2.5 text-left flex-1 min-w-[220px] cursor-pointer"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              <strong>Salah Conflict Alert:</strong> {metrics.salahConflicts[0].taskTitle} ({metrics.salahConflicts[0].taskTime}) overlaps{' '}
+              {metrics.salahConflicts[0].prayerName} ({metrics.salahConflicts[0].prayerTime}).
+            </span>
+          </button>
+          <button
+            type="button"
+            id="v8_shift_conflict_btn"
+            onClick={() => {
+              const conflict = metrics.salahConflicts[0];
+              SoundFX.chime();
+              updateVault((prev) => ({
+                ...prev,
+                mirror: { ...prev.mirror, xp: prev.mirror.xp + 5 },
+                tasks: prev.tasks.map((t) =>
+                  t.id === conflict.taskId ? { ...t, dueTime: conflict.suggestedSlotTime } : t
+                ),
+              }));
+            }}
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Shift to Next Free Slot ({metrics.salahConflicts[0].suggestedSlotTime})
+          </button>
+        </div>
       )}
 
       {/* Touchable KPI Strip */}
@@ -840,6 +964,109 @@ export const DashboardView: React.FC = () => {
             <div className="text-[11px] text-slate-400 mt-1 truncate">{k.sub}</div>
           </button>
         ))}
+      </div>
+
+      {/* V9 Pinned Home-Screen Widgets Studio Deck */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-bold uppercase tracking-wider text-[#00F0FF] flex items-center gap-1.5">
+            <LayoutGrid className="w-4 h-4" /> Home-Screen Studio Widgets ({f9.pinnedWidgets.length} Pinned)
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              id="v9_open_widgets_studio_btn"
+              onClick={() => setActiveView('widgets_studio')}
+              className="min-h-[38px] px-3.5 rounded-xl bg-[#00F0FF]/15 hover:bg-[#00F0FF]/25 border border-[#00F0FF]/40 text-[#00F0FF] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add Widget (120 Styles)
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('brand_collection')}
+              className="min-h-[38px] px-3.5 rounded-xl bg-[#F5B041]/15 hover:bg-[#F5B041]/25 border border-[#F5B041]/40 text-[#F5B041] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Layers className="w-3.5 h-3.5" /> Brand Collection
+            </button>
+          </div>
+        </div>
+
+        <div id="v9_pinned_widgets_grid" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+          {f9.pinnedWidgets.map((pw, idx) => (
+            <WidgetRendererV9
+              key={pw.instanceId}
+              widget={pw}
+              clockNow={clockNow}
+              onCycleSkin={() => {
+                SoundFX.click();
+                updateVault((prev) => {
+                  const cur9 = prev.featuresV9 || createDefaultFeaturesV9();
+                  return {
+                    ...prev,
+                    featuresV9: {
+                      ...cur9,
+                      pinnedWidgets: cur9.pinnedWidgets.map((x) =>
+                        x.instanceId === pw.instanceId ? { ...x, skinId: cycleSkinId(x.skinId) } : x
+                      ),
+                    },
+                  };
+                });
+              }}
+              onCycleSize={() => {
+                SoundFX.click();
+                updateVault((prev) => {
+                  const cur9 = prev.featuresV9 || createDefaultFeaturesV9();
+                  return {
+                    ...prev,
+                    featuresV9: {
+                      ...cur9,
+                      pinnedWidgets: cur9.pinnedWidgets.map((x) =>
+                        x.instanceId === pw.instanceId ? { ...x, size: cycleWidgetSize(x.size) } : x
+                      ),
+                    },
+                  };
+                });
+              }}
+              onMoveUp={
+                idx > 0
+                  ? () => {
+                      updateVault((prev) => {
+                        const cur9 = prev.featuresV9 || createDefaultFeaturesV9();
+                        const list = [...cur9.pinnedWidgets];
+                        [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
+                        return { ...prev, featuresV9: { ...cur9, pinnedWidgets: list } };
+                      });
+                    }
+                  : undefined
+              }
+              onMoveDown={
+                idx < f9.pinnedWidgets.length - 1
+                  ? () => {
+                      updateVault((prev) => {
+                        const cur9 = prev.featuresV9 || createDefaultFeaturesV9();
+                        const list = [...cur9.pinnedWidgets];
+                        [list[idx], list[idx + 1]] = [list[idx + 1], list[idx]];
+                        return { ...prev, featuresV9: { ...cur9, pinnedWidgets: list } };
+                      });
+                    }
+                  : undefined
+              }
+              onRemove={() => {
+                SoundFX.click();
+                updateVault((prev) => {
+                  const cur9 = prev.featuresV9 || createDefaultFeaturesV9();
+                  return {
+                    ...prev,
+                    featuresV9: {
+                      ...cur9,
+                      pinnedWidgets: cur9.pinnedWidgets.filter((x) => x.instanceId !== pw.instanceId),
+                    },
+                  };
+                });
+              }}
+            />
+          ))}
+        </div>
       </div>
 
       {/* Customizable 10-Widget Control Strip + Grid */}
@@ -1215,6 +1442,7 @@ export const DashboardView: React.FC = () => {
       )}
 
       <AchievementCardModal open={achievementOpen} onClose={() => setAchievementOpen(false)} />
+      <DeepWorkTunnelModal open={tunnelOpen} onClose={() => setTunnelOpen(false)} />
     </div>
   );
 };

@@ -59,3 +59,42 @@ export function sanitizeHexColor(input: string | null | undefined, fallback = '#
   return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed : fallback;
 }
 
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function stripDangerousKeys<T>(val: T): T {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => stripDangerousKeys(item)) as unknown as T;
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) {
+    return val;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(val as Record<string, unknown>)) {
+    if (DANGEROUS_OBJECT_KEYS.has(key)) continue;
+    clean[key] = stripDangerousKeys((val as Record<string, unknown>)[key]);
+  }
+  return clean as T;
+}
+
+export function safeJsonParse<T>(rawText: string): T {
+  return stripDangerousKeys(JSON.parse(rawText) as T);
+}
+
+export function sanitizeMediaUrl(input: string | null | undefined): string {
+  if (!input) return '';
+  const trimmed = String(input).trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('blob:')) return trimmed;
+  if (trimmed.startsWith('/api/media/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid media url
+  }
+  return '';
+}

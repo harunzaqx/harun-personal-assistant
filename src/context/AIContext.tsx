@@ -391,7 +391,13 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         if (voiceCallRef.current) startVoiceListen();
       });
     };
-    rec.onerror = () => {
+    rec.onerror = (ev: any) => {
+      const errCode = String(ev?.error || '');
+      if (errCode === 'not-allowed' || errCode === 'service-not-allowed' || errCode === 'audio-capture') {
+        setIsVoiceCallActive(false);
+        voiceCallRef.current = false;
+        return;
+      }
       if (voiceCallRef.current) setTimeout(startVoiceListen, 800);
     };
     recognitionRef.current = rec;

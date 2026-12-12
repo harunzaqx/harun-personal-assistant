@@ -16,21 +16,37 @@ import {
   Lock,
   Pin,
   Plus,
+  Scale,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Trophy,
   Unlock,
   Users,
 } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
+import { useAI } from '../context/AIContext';
 import { ethiopianToGregorian, toEthiopianDate } from '../utils/ethiopianDate';
 import { sha256Hex } from '../utils/crypto';
 import { SoundFX } from '../utils/soundfx';
-import { createDefaultFeaturesV7 } from '../data/seedData';
+import { createDefaultFeaturesV7, createDefaultFeaturesV8 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
 import {
+  canAutoCloudUpload,
+  DEFAULT_CLOUDINARY_FOLDER,
+  resolveCloudConnectorConfig,
+  uploadToCloudinary,
+} from '../utils/cloudStorage';
+import { formatBytesCompact } from '../utils/offlineAudioDB';
+import { getMediaBlobUrlFromIDB, saveMediaBlobToIDB } from '../utils/offlineMediaCache';
+import {
+  DecisionOptionV8,
   DistractionLogEntry,
+  FamilyCareContactV8,
+  HabitChallengeV8,
+  LawOfWisdomCategory,
   TrustedCircleContact,
   WeeklyDigestEntry,
   WisdomRuleEntry,
@@ -46,6 +62,7 @@ export const LifeMirrorView: React.FC = () => {
     registerBackHandler,
     unregisterBackHandler,
   } = useVault();
+  const { sendMessageToSpruce } = useAI();
   const [tab, setTab] = useState<'mirror' | 'diary' | 'skills' | 'family' | 'shadow' | 'wisdom_focus'>('mirror');
 
   useEffect(() => {
@@ -56,6 +73,38 @@ export const LifeMirrorView: React.FC = () => {
     }
     return () => unregisterBackHandler('mirror_subtab');
   }, [registerBackHandler, tab, unregisterBackHandler]);
+
+  // V8 Features State Hooks
+  const [challengeTitle, setChallengeTitle] = useState('');
+  const [challengeCat, setChallengeCat] = useState<HabitChallengeV8['category']>('Discipline');
+  const [newBookTitle, setNewBookTitle] = useState('');
+  const [newBookAuthor, setNewBookAuthor] = useState('');
+  const [newBookPages, setNewBookPages] = useState(200);
+  const [newBookPace, setNewBookPace] = useState(15);
+  const [expandedBookId, setExpandedBookId] = useState<string | null>(null);
+  const [familyName, setFamilyName] = useState('');
+  const [familyRelation, setFamilyRelation] = useState<FamilyCareContactV8['relation']>('Sibling');
+  const [familyBday, setFamilyBday] = useState('01-15');
+  const [familyPromises, setFamilyPromises] = useState('');
+  const [lawFilter, setLawFilter] = useState<'All' | LawOfWisdomCategory>('All');
+  const [lawCategory, setLawCategory] = useState<LawOfWisdomCategory>('Study');
+  const [lawText, setLawText] = useState('');
+  const [decisionTitle, setDecisionTitle] = useState('');
+  const [optAName, setOptAName] = useState('');
+  const [optAPros, setOptAPros] = useState('');
+  const [optACons, setOptACons] = useState('');
+  const [optAImpact, setOptAImpact] = useState(8);
+  const [optACost, setOptACost] = useState(7);
+  const [optATime, setOptATime] = useState(7);
+  const [optAAlign, setOptAAlign] = useState(9);
+  const [optBName, setOptBName] = useState('');
+  const [optBPros, setOptBPros] = useState('');
+  const [optBCons, setOptBCons] = useState('');
+  const [optBImpact, setOptBImpact] = useState(6);
+  const [optBCost, setOptBCost] = useState(8);
+  const [optBTime, setOptBTime] = useState(8);
+  const [optBAlign, setOptBAlign] = useState(6);
+  const [spruceDecisionLoadingId, setSpruceDecisionLoadingId] = useState<string | null>(null);
 
   // Feature #4: Wisdom Rules Board
   const [wisdomRuleInput, setWisdomRuleInput] = useState('');
@@ -110,6 +159,27 @@ export const LifeMirrorView: React.FC = () => {
   const [pwCat, setPwCat] = useState<'Family / Mother' | 'Banking' | 'School / Wi-Fi' | 'Recovery'>('Family / Mother');
   const [revealedPwId, setRevealedPwId] = useState<string | null>(null);
   const [copiedNotice, setCopiedNotice] = useState('');
+  const [photoErr, setPhotoErr] = useState('');
+  const [photoStatus, setPhotoStatus] = useState('');
+  const [offlinePhotoUrls, setOfflinePhotoUrls] = useState<Record<string, string>>({});
+  const clipboardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (tab === 'shadow') {
+      document.body.classList.add('lifeos-vault-print-blocked');
+    } else {
+      document.body.classList.remove('lifeos-vault-print-blocked');
+    }
+    return () => {
+      document.body.classList.remove('lifeos-vault-print-blocked');
+    };
+  }, [tab]);
+
+  useEffect(() => {
+    return () => {
+      if (clipboardTimerRef.current) clearTimeout(clipboardTimerRef.current);
+    };
+  }, []);
 
   if (!vault) return null;
 
@@ -124,10 +194,23 @@ export const LifeMirrorView: React.FC = () => {
   const gregFromEth = Number.isNaN(safeEthDate.getTime()) ? '' : safeEthDate.toISOString().slice(0, 10);
 
   const handlePhotoUpload = (file: File) => {
+    setPhotoErr('');
+    setPhotoStatus('');
+    if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) {
+      setPhotoErr('Unsupported file type. Choose a PNG, JPG, WebP, or GIF image.');
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setPhotoErr('Image exceeds the 8 MB upload limit.');
+      return;
+    }
     incrementUpload();
     const img = new Image();
     const url = URL.createObjectURL(file);
-    img.onload = () => {
+    img.onload = async () => {
+      const momentId = `mom_${Date.now()}`;
+      const cleanTitle = sanitizePlainText(file.name.replace(/\.[^.]+$/, ''), 120) || 'Saved Moment';
+      const todayStr = new Date().toISOString().slice(0, 10);
       try {
         const canvas = document.createElement('canvas');
         const maxW = 720;
@@ -137,12 +220,56 @@ export const LifeMirrorView: React.FC = () => {
         const ctx = canvas.getContext('2d');
         ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
         const compressed = canvas.toDataURL('image/jpeg', 0.72);
+        const compressedBlob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.82)
+        );
+        await saveMediaBlobToIDB(momentId, compressedBlob || file, { kind: 'moment' });
+
+        if (canAutoCloudUpload(vault)) {
+          setPhotoStatus('Uploading photo to Cloudinary (25 GB)...');
+          const cfg = resolveCloudConnectorConfig(vault.finance.cloudConnectors);
+          const cloudRes = await uploadToCloudinary(file, DEFAULT_CLOUDINARY_FOLDER, {
+            cloudName: cfg.cloudName,
+            uploadPreset: cfg.uploadPreset,
+            fileName: file.name,
+          });
+          if (cloudRes.ok) {
+            await saveMediaBlobToIDB(momentId, compressedBlob || file, {
+              kind: 'moment',
+              cloudUrl: cloudRes.secureUrl,
+            });
+            updateVault((prev) => ({
+              ...prev,
+              mirror: {
+                ...prev.mirror,
+                moments: [
+                  {
+                    id: momentId,
+                    title: cleanTitle,
+                    caption: 'Saved Moment',
+                    imageDataUrl: cloudRes.secureUrl,
+                    cloudUrl: cloudRes.secureUrl,
+                    cloudBytes: cloudRes.bytes,
+                    cloudPublicId: cloudRes.publicId,
+                    date: todayStr,
+                  },
+                  ...prev.mirror.moments,
+                ],
+              },
+            }));
+            setPhotoStatus(`Saved & synced "${cleanTitle}" to Cloudinary (${formatBytesCompact(cloudRes.bytes)}).`);
+            SoundFX.chime();
+            return;
+          }
+          setPhotoStatus(`${cloudRes.error || 'Cloud upload skipped'} — stored locally offline.`);
+        }
+
         updateVault((prev) => ({
           ...prev,
           mirror: {
             ...prev.mirror,
             moments: [
-              { id: `mom_${Date.now()}`, title: file.name.replace(/\.[^.]+$/, ''), caption: 'Saved Moment', imageDataUrl: compressed, date: new Date().toISOString().slice(0, 10) },
+              { id: momentId, title: cleanTitle, caption: 'Saved Moment', imageDataUrl: compressed, date: todayStr },
               ...prev.mirror.moments,
             ],
           },
@@ -156,6 +283,7 @@ export const LifeMirrorView: React.FC = () => {
     img.onerror = () => {
       URL.revokeObjectURL(url);
       decrementUpload();
+      setPhotoErr('Could not decode selected image.');
     };
     img.src = url;
   };
@@ -187,11 +315,12 @@ export const LifeMirrorView: React.FC = () => {
   };
 
   const copyWithAutoWipe = (text: string, label: string) => {
-    navigator.clipboard.writeText(text).catch(() => {});
+    navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedNotice(`Copied "${label}" — clipboard will auto-wipe in 15s.`);
     SoundFX.click();
-    setTimeout(() => {
-      navigator.clipboard.writeText('').catch(() => {});
+    if (clipboardTimerRef.current) clearTimeout(clipboardTimerRef.current);
+    clipboardTimerRef.current = setTimeout(() => {
+      navigator.clipboard?.writeText('').catch(() => {});
       setCopiedNotice('Clipboard wiped for zero-trust safety.');
     }, 15000);
   };
@@ -314,7 +443,7 @@ export const LifeMirrorView: React.FC = () => {
                             ...p,
                             mirror: {
                               ...p.mirror,
-                              xp: p.mirror.xp + 15,
+                              xp: p.mirror.xp + 25,
                               promises: p.mirror.promises.map((x) => (x.id === pr.id ? { ...x, keptCount: x.keptCount + 1 } : x)),
                             },
                           }));
@@ -413,6 +542,186 @@ export const LifeMirrorView: React.FC = () => {
               })}
             </div>
           </div>
+
+          {/* V8: Interactive 30-Day Discipline & Habit Challenge Arena */}
+          {(() => {
+            const v8 = vault.featuresV8 || createDefaultFeaturesV8();
+            const toggleChallengeDay = (challengeId: string, dayNum: number) => {
+              SoundFX.chime();
+              updateVault((prev) => {
+                const curV8 = prev.featuresV8 || createDefaultFeaturesV8();
+                let xpGain = 0;
+                const nextChallenges = curV8.challenges.map((c) => {
+                  if (c.id !== challengeId) return c;
+                  const exists = c.checkedDays.includes(dayNum);
+                  const nextDays = exists
+                    ? c.checkedDays.filter((d) => d !== dayNum)
+                    : [...c.checkedDays, dayNum].sort((a, b) => a - b);
+                  if (!exists) {
+                    xpGain = nextDays.length === 30 ? 60 : 10;
+                  }
+                  return { ...c, checkedDays: nextDays };
+                });
+                return {
+                  ...prev,
+                  mirror: { ...prev.mirror, xp: prev.mirror.xp + xpGain },
+                  featuresV8: { ...curV8, challenges: nextChallenges },
+                };
+              });
+            };
+
+            const activateShield = (challengeId: string) => {
+              SoundFX.chime();
+              updateVault((prev) => {
+                const curV8 = prev.featuresV8 || createDefaultFeaturesV8();
+                return {
+                  ...prev,
+                  featuresV8: {
+                    ...curV8,
+                    challenges: curV8.challenges.map((c) => {
+                      if (c.id !== challengeId || !c.streakShieldAvailable) return c;
+                      const nextMissing = Array.from({ length: 30 }, (_, i) => i + 1).find(
+                        (d) => !c.checkedDays.includes(d)
+                      );
+                      if (!nextMissing) return c;
+                      return {
+                        ...c,
+                        streakShieldAvailable: false,
+                        shieldUsedDay: nextMissing,
+                        checkedDays: [...c.checkedDays, nextMissing].sort((a, b) => a - b),
+                      };
+                    }),
+                  },
+                };
+              });
+            };
+
+            const addChallenge = () => {
+              const clean = sanitizePlainText(challengeTitle, 80);
+              if (!clean) return;
+              const entry: HabitChallengeV8 = {
+                id: `v8_ch_${Date.now()}`,
+                title: clean,
+                category: challengeCat,
+                startDate: new Date().toISOString().slice(0, 10),
+                checkedDays: [],
+                shieldUsedDay: null,
+                streakShieldAvailable: true,
+              };
+              updateVault((prev) => {
+                const curV8 = prev.featuresV8 || createDefaultFeaturesV8();
+                return { ...prev, featuresV8: { ...curV8, challenges: [entry, ...curV8.challenges] } };
+              });
+              setChallengeTitle('');
+              SoundFX.chime();
+            };
+
+            return (
+              <section id="v8_habit_challenge_arena" className="glass-panel rounded-2xl p-5 space-y-4 border border-[#00F0FF]/25">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                      <Trophy className="w-5 h-5 text-[#F5B041]" /> 30-Day Discipline Challenge Arena
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Check off daily bricks (+10 XP/day, +60 XP on Day 30 Champion). Each challenge carries 1 emergency Streak Shield.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    value={challengeTitle}
+                    onChange={(e) => setChallengeTitle(e.target.value)}
+                    placeholder="New 30-Day Challenge (e.g. Zero Sugar or 15 Pages Quran/day)"
+                    className="flex-1 min-w-[200px] min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                  />
+                  <select
+                    value={challengeCat}
+                    onChange={(e) => setChallengeCat(e.target.value as HabitChallengeV8['category'])}
+                    className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-[#00F0FF]"
+                  >
+                    <option value="Discipline">Discipline</option>
+                    <option value="Ibada">Ibada</option>
+                    <option value="Study">Study</option>
+                    <option value="Finance">Finance</option>
+                    <option value="Health">Health</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={addChallenge}
+                    className="min-h-[40px] px-4 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
+                  >
+                    + Start 30-Day Quest
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {v8.challenges.map((ch) => {
+                    const completed = ch.checkedDays.length;
+                    const champion = completed >= 30;
+                    return (
+                      <div key={ch.id} className="p-4 rounded-2xl bg-black/45 border border-white/10 space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-display font-bold text-white text-sm flex items-center gap-1.5">
+                              {ch.title}
+                              {champion && (
+                                <span className="px-2 py-0.5 rounded bg-[#F5B041] text-slate-950 text-[10px] font-extrabold">
+                                  CHAMPION 30/30
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-400">
+                              {ch.category} · Started {ch.startDate} · {completed}/30 Days
+                            </div>
+                          </div>
+                          {ch.streakShieldAvailable ? (
+                            <button
+                              type="button"
+                              onClick={() => activateShield(ch.id)}
+                              className="px-2.5 py-1.5 rounded-lg bg-indigo-500/20 border border-indigo-400/40 text-[10px] font-bold text-indigo-200 flex items-center gap-1 cursor-pointer shrink-0"
+                            >
+                              <Shield className="w-3 h-3" /> Use Streak Shield
+                            </button>
+                          ) : (
+                            <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                              {ch.shieldUsedDay ? `Shield used D${ch.shieldUsedDay}` : 'Shield spent'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-10 gap-1.5">
+                          {Array.from({ length: 30 }, (_, idx) => {
+                            const dayNum = idx + 1;
+                            const done = ch.checkedDays.includes(dayNum);
+                            const shielded = ch.shieldUsedDay === dayNum;
+                            return (
+                              <button
+                                key={dayNum}
+                                type="button"
+                                onClick={() => toggleChallengeDay(ch.id, dayNum)}
+                                title={`Day ${dayNum}${shielded ? ' (Streak Shielded)' : ''}`}
+                                className={`h-7 rounded-md font-mono text-[10px] font-bold transition cursor-pointer ${
+                                  shielded
+                                    ? 'bg-indigo-500/40 border border-indigo-300 text-white'
+                                    : done
+                                    ? 'bg-emerald-500 text-slate-950'
+                                    : 'bg-white/5 hover:bg-white/15 text-slate-400'
+                                }`}
+                              >
+                                {dayNum}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })()}
         </div>
       )}
 
@@ -452,7 +761,28 @@ export const LifeMirrorView: React.FC = () => {
           </div>
 
           <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h3 className="font-display font-bold text-white text-sm">Future-Self Time-Capsule Letters</h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display font-bold text-white text-sm">Future-Self Time-Capsule Letters</h3>
+              <span className="text-[11px] font-mono text-[#00F0FF]">
+                {vault.voiceMemos.length} Voice Memos in Study Studio
+              </span>
+            </div>
+            {(() => {
+              const todayStr = new Date().toISOString().slice(0, 10);
+              const unlockedCount = vault.mirror.timeCapsules.filter((tc) => todayStr >= tc.unlockDate).length;
+              if (unlockedCount === 0) return null;
+              return (
+                <div
+                  id="v8_capsule_unlock_banner"
+                  className="p-3 rounded-xl bg-gradient-to-r from-[#F5B041]/25 via-emerald-500/20 to-[#00F0FF]/20 border border-[#F5B041]/50 text-xs text-white flex items-center gap-2"
+                >
+                  <Sparkles className="w-4 h-4 text-[#F5B041] shrink-0" />
+                  <span>
+                    <strong>Time Capsule Unlocked!</strong> {unlockedCount} letter{unlockedCount > 1 ? 's' : ''} from your past self {unlockedCount > 1 ? 'are' : 'is'} ready to read below.
+                  </span>
+                </div>
+              );
+            })()}
             <input type="text" value={capsuleTitle} onChange={(e) => setCapsuleTitle(e.target.value)} placeholder="Letter Subject" className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
             <input type="date" value={capsuleDate} onChange={(e) => setCapsuleDate(e.target.value)} className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
             <textarea rows={3} value={capsuleBody} onChange={(e) => setCapsuleBody(e.target.value)} placeholder="Message to future Harun..." className="w-full p-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
@@ -474,13 +804,32 @@ export const LifeMirrorView: React.FC = () => {
             >
               Lock Time Capsule
             </button>
-            <div className="space-y-2">
+            <div className="space-y-2 max-h-60 overflow-y-auto">
               {vault.mirror.timeCapsules.map((tc) => {
-                const locked = new Date().toISOString().slice(0, 10) < tc.unlockDate;
+                const todayStr = new Date().toISOString().slice(0, 10);
+                const locked = todayStr < tc.unlockDate;
+                const daysLeft = Math.max(
+                  0,
+                  Math.ceil((new Date(`${tc.unlockDate}T00:00:00`).getTime() - new Date(`${todayStr}T00:00:00`).getTime()) / 86400000)
+                );
                 return (
-                  <div key={tc.id} className="p-3 rounded-xl bg-black/40 border border-white/10 text-xs">
-                    <div className="font-semibold text-[#F5B041]">{tc.title} · Unlocks {tc.unlockDate}</div>
-                    <p className="text-slate-300 mt-1">{locked ? '🔒 Sealed until unlock date.' : tc.body}</p>
+                  <div
+                    key={tc.id}
+                    className={`p-3 rounded-xl border text-xs ${
+                      locked
+                        ? 'bg-gradient-to-br from-rose-950/35 to-black/60 border-rose-400/30'
+                        : 'bg-emerald-500/10 border-emerald-400/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#F5B041]">{tc.title}</span>
+                      <span className={`font-mono text-[10px] px-2 py-0.5 rounded ${locked ? 'bg-rose-500/20 text-rose-200' : 'bg-emerald-500/20 text-emerald-300'}`}>
+                        {locked ? `Wax Seal · ${daysLeft}d left` : `Unlocked ${tc.unlockDate}`}
+                      </span>
+                    </div>
+                    <p className="text-slate-300 mt-1.5">
+                      {locked ? `🔒 Do Not Open Until ${tc.unlockDate} (Written ${tc.createdAt})` : tc.body}
+                    </p>
                   </div>
                 );
               })}
@@ -489,69 +838,324 @@ export const LifeMirrorView: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 3: SKILLS, BOOKS & TRILINGUAL VOCAB */}
-      {tab === 'skills' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-          <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h3 className="font-display font-bold text-white text-sm">20-Hour Skill Sprints</h3>
-            {vault.mirror.skills.map((sk) => (
-              <div key={sk.id} className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-2">
-                <div className="flex justify-between text-xs font-semibold text-white">
-                  <span>{sk.name}</span>
-                  <span className="font-mono text-[#00F0FF]">{sk.hoursLogged}/{sk.targetHours}h</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateVault((p) => ({
-                      ...p,
-                      mirror: { ...p.mirror, skills: p.mirror.skills.map((x) => (x.id === sk.id ? { ...x, hoursLogged: x.hoursLogged + 1 } : x)) },
-                    }))
-                  }
-                  className="px-3 py-1 rounded-lg bg-[#00F0FF]/15 text-[#00F0FF] text-xs cursor-pointer"
-                >
-                  +1 Hour Practiced
-                </button>
-              </div>
-            ))}
-          </div>
+      {/* TAB 3: SKILLS, BOOKS, TRILINGUAL VOCAB & SKILL TREE VISUALIZER */}
+      {tab === 'skills' && (() => {
+        const v8 = vault.featuresV8 || createDefaultFeaturesV8();
 
-          <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h3 className="font-display font-bold text-white text-sm flex items-center gap-1.5">
-              <BookMarked className="w-4 h-4 text-[#F5B041]" /> Book / PDF Reading Tracker
-            </h3>
-            {vault.mirror.books.map((bk) => (
-              <div key={bk.id} className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-2">
-                <div className="text-xs font-bold text-white">{bk.title}</div>
-                <div className="text-[11px] text-slate-400">{bk.author} · {bk.pagesRead}/{bk.totalPages} pages</div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateVault((p) => ({
-                      ...p,
-                      mirror: { ...p.mirror, books: p.mirror.books.map((x) => (x.id === bk.id ? { ...x, pagesRead: Math.min(x.totalPages, x.pagesRead + 10) } : x)) },
-                    }))
-                  }
-                  className="px-3 py-1 rounded-lg bg-[#F5B041]/20 text-[#F5B041] text-xs cursor-pointer"
-                >
-                  +10 Pages
-                </button>
-              </div>
-            ))}
-          </div>
+        const handleAddBook = () => {
+          const cleanTitle = sanitizePlainText(newBookTitle, 100);
+          if (!cleanTitle) return;
+          const bookId = `bk_${Date.now()}`;
+          const safeTotal = Math.max(10, Number(newBookPages) || 200);
+          const safePace = Math.max(1, Number(newBookPace) || 15);
+          updateVault((p) => {
+            const curV8 = p.featuresV8 || createDefaultFeaturesV8();
+            return {
+              ...p,
+              mirror: {
+                ...p.mirror,
+                books: [
+                  { id: bookId, title: cleanTitle, author: sanitizePlainText(newBookAuthor, 80) || 'Author', pagesRead: 0, totalPages: safeTotal },
+                  ...p.mirror.books,
+                ],
+              },
+              featuresV8: {
+                ...curV8,
+                bookMeta: {
+                  ...curV8.bookMeta,
+                  [bookId]: { dailyPacePages: safePace, lessons: ['', '', ''] },
+                },
+              },
+            };
+          });
+          setNewBookTitle('');
+          setNewBookAuthor('');
+          SoundFX.chime();
+        };
 
-          <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h3 className="font-display font-bold text-white text-sm">Trilingual Vocabulary (EN / OM / አማርኛ)</h3>
-            <div className="space-y-2">
-              {vault.mirror.vocab.map((v) => (
-                <div key={v.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 text-xs">
-                  <span className="text-[#00F0FF] font-semibold">{v.en}</span> · <span className="text-emerald-300">{v.om}</span> · <span className="text-[#F5B041]">{v.am}</span>
+        const updateBookMeta = (bookId: string, dailyPacePages: number, lessons: string[]) => {
+          updateVault((p) => {
+            const curV8 = p.featuresV8 || createDefaultFeaturesV8();
+            return {
+              ...p,
+              featuresV8: {
+                ...curV8,
+                bookMeta: {
+                  ...curV8.bookMeta,
+                  [bookId]: { dailyPacePages: Math.max(1, dailyPacePages || 10), lessons },
+                },
+              },
+            };
+          });
+        };
+
+        const practiceSkillTreeNode = (nodeId: string) => {
+          SoundFX.chime();
+          updateVault((p) => {
+            const curV8 = p.featuresV8 || createDefaultFeaturesV8();
+            return {
+              ...p,
+              mirror: { ...p.mirror, xp: p.mirror.xp + 10 },
+              featuresV8: {
+                ...curV8,
+                skillTree: curV8.skillTree.map((n) => (n.id === nodeId ? { ...n, hoursPracticed: n.hoursPracticed + 1 } : n)),
+              },
+            };
+          });
+        };
+
+        const toggleSubSkill = (nodeId: string, subId: string) => {
+          SoundFX.click();
+          updateVault((p) => {
+            const curV8 = p.featuresV8 || createDefaultFeaturesV8();
+            return {
+              ...p,
+              featuresV8: {
+                ...curV8,
+                skillTree: curV8.skillTree.map((n) =>
+                  n.id === nodeId
+                    ? {
+                        ...n,
+                        subSkills: n.subSkills.map((s) => (s.id === subId ? { ...s, unlocked: !s.unlocked } : s)),
+                      }
+                    : n
+                ),
+              },
+            };
+          });
+        };
+
+        return (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              <div className="glass-panel rounded-2xl p-5 space-y-3">
+                <h3 className="font-display font-bold text-white text-sm">20-Hour Skill Sprints</h3>
+                {vault.mirror.skills.map((sk) => (
+                  <div key={sk.id} className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-2">
+                    <div className="flex justify-between text-xs font-semibold text-white">
+                      <span>{sk.name}</span>
+                      <span className="font-mono text-[#00F0FF]">{sk.hoursLogged}/{sk.targetHours}h</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateVault((p) => ({
+                          ...p,
+                          mirror: { ...p.mirror, xp: p.mirror.xp + 10, skills: p.mirror.skills.map((x) => (x.id === sk.id ? { ...x, hoursLogged: x.hoursLogged + 1 } : x)) },
+                        }))
+                      }
+                      className="px-3 py-1 rounded-lg bg-[#00F0FF]/15 text-[#00F0FF] text-xs cursor-pointer"
+                    >
+                      +1 Hour Practiced (+10 XP)
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* V8 Enhanced Book Tracker */}
+              <div id="v8_book_tracker" className="glass-panel rounded-2xl p-5 space-y-3">
+                <h3 className="font-display font-bold text-white text-sm flex items-center gap-1.5">
+                  <BookMarked className="w-4 h-4 text-[#F5B041]" /> Book Tracker &amp; Pace Forecaster
+                </h3>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={newBookTitle}
+                    onChange={(e) => setNewBookTitle(e.target.value)}
+                    placeholder="Book / PDF Title"
+                    className="col-span-2 min-h-[36px] px-2.5 rounded-lg bg-black/50 border border-white/15 text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    value={newBookAuthor}
+                    onChange={(e) => setNewBookAuthor(e.target.value)}
+                    placeholder="Author"
+                    className="min-h-[36px] px-2.5 rounded-lg bg-black/50 border border-white/15 text-xs text-white"
+                  />
+                  <div className="flex gap-1">
+                    <input
+                      type="number"
+                      min={10}
+                      value={newBookPages}
+                      onChange={(e) => setNewBookPages(Number(e.target.value))}
+                      title="Total Pages"
+                      className="w-1/2 min-h-[36px] px-2 rounded-lg bg-black/50 border border-white/15 text-xs font-mono text-white"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      value={newBookPace}
+                      onChange={(e) => setNewBookPace(Number(e.target.value))}
+                      title="Daily Pages Pace"
+                      className="w-1/2 min-h-[36px] px-2 rounded-lg bg-black/50 border border-white/15 text-xs font-mono text-[#F5B041]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddBook}
+                    className="col-span-2 min-h-[36px] rounded-lg bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+                  >
+                    + Add Book to Shelf
+                  </button>
                 </div>
-              ))}
+
+                <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                  {vault.mirror.books.map((bk) => {
+                    const meta = v8.bookMeta[bk.id] || { dailyPacePages: 15, lessons: ['', '', ''] };
+                    const remaining = Math.max(0, bk.totalPages - bk.pagesRead);
+                    const estDays = Math.ceil(remaining / Math.max(1, meta.dailyPacePages));
+                    const finishDate = new Date(Date.now() + estDays * 86400000).toISOString().slice(0, 10);
+                    const pct = Math.min(100, Math.round((bk.pagesRead / Math.max(1, bk.totalPages)) * 100));
+                    const isOpen = expandedBookId === bk.id;
+                    return (
+                      <div key={bk.id} className="p-3 rounded-xl bg-black/45 border border-white/10 space-y-2">
+                        <div className="flex justify-between items-start gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white truncate">{bk.title}</div>
+                            <div className="text-[11px] text-slate-400">
+                              {bk.author} · {bk.pagesRead}/{bk.totalPages}p ({pct}%)
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-mono text-emerald-300 shrink-0">
+                            {remaining === 0 ? 'Finished!' : `Est. ${finishDate}`}
+                          </span>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                          <div className="h-full bg-[#F5B041]" style={{ width: `${pct}%` }} />
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateVault((p) => ({
+                                ...p,
+                                mirror: { ...p.mirror, books: p.mirror.books.map((x) => (x.id === bk.id ? { ...x, pagesRead: Math.min(x.totalPages, x.pagesRead + 10) } : x)) },
+                              }))
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-[#F5B041]/20 text-[#F5B041] text-xs font-semibold cursor-pointer"
+                          >
+                            +10 Pages
+                          </button>
+                          <label className="text-[10px] text-slate-400 flex items-center gap-1">
+                            Pace/day:
+                            <input
+                              type="number"
+                              min={1}
+                              max={200}
+                              value={meta.dailyPacePages}
+                              onChange={(e) => updateBookMeta(bk.id, Number(e.target.value), meta.lessons)}
+                              className="w-12 px-1.5 py-0.5 rounded bg-black/60 border border-white/15 font-mono text-white text-[11px]"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedBookId(isOpen ? null : bk.id)}
+                            className="text-[11px] text-[#00F0FF] hover:underline cursor-pointer"
+                          >
+                            {isOpen ? 'Hide Lessons' : 'Top 3 Lessons'}
+                          </button>
+                        </div>
+                        {isOpen && (
+                          <div className="space-y-1.5 pt-2 border-t border-white/10">
+                            {[0, 1, 2].map((li) => (
+                              <input
+                                key={li}
+                                type="text"
+                                value={meta.lessons[li] || ''}
+                                onChange={(e) => {
+                                  const next = [...(meta.lessons || ['', '', ''])];
+                                  next[li] = e.target.value;
+                                  updateBookMeta(bk.id, meta.dailyPacePages, next);
+                                }}
+                                placeholder={`Key Lesson #${li + 1}...`}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-black/60 border border-white/15 text-[11px] text-slate-200"
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="glass-panel rounded-2xl p-5 space-y-3">
+                <h3 className="font-display font-bold text-white text-sm">Trilingual Vocabulary (EN / OM / አማርኛ)</h3>
+                <div className="space-y-2 max-h-80 overflow-y-auto">
+                  {vault.mirror.vocab.map((v) => (
+                    <div key={v.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 text-xs">
+                      <span className="text-[#00F0FF] font-semibold">{v.en}</span> · <span className="text-emerald-300">{v.om}</span> · <span className="text-[#F5B041]">{v.am}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
+
+            {/* V8: Personal Skill Tree & Mastery Roadmap Visualizer */}
+            <section id="v8_skill_tree_visualizer" className="glass-panel rounded-2xl p-5 space-y-4 border border-[#00F0FF]/25">
+              <div>
+                <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                  <Sparkles className="w-5 h-5 text-[#00F0FF]" /> Personal Skill Tree &amp; 6-Pillar Mastery Visualizer
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Grow mastery hours across all 6 core pillars, unlock sub-skills (+10 XP per practice hour), and track your next concrete milestone.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                {v8.skillTree.map((node) => {
+                  const pct = Math.min(100, Math.round((node.hoursPracticed / Math.max(1, node.targetHours)) * 100));
+                  const unlockedCount = node.subSkills.filter((s) => s.unlocked).length;
+                  return (
+                    <div
+                      key={node.id}
+                      className="p-4 rounded-2xl bg-black/45 border border-white/10 hover:border-[#00F0FF]/40 transition space-y-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-[#F5B041]">{node.pillar}</div>
+                          <div className="font-display font-bold text-sm text-white mt-0.5">{node.name}</div>
+                        </div>
+                        <span className="font-mono text-xs font-bold text-[#00F0FF] shrink-0">
+                          {node.hoursPracticed}/{node.targetHours}h
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                        <div className="h-full bg-gradient-to-r from-[#00F0FF] to-[#10B981]" style={{ width: `${pct}%` }} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] text-slate-400 font-semibold">
+                          Sub-Skills ({unlockedCount}/{node.subSkills.length} Unlocked)
+                        </div>
+                        {node.subSkills.map((sub) => (
+                          <label key={sub.id} className="flex items-center gap-2 text-xs cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={sub.unlocked}
+                              onChange={() => toggleSubSkill(node.id, sub.id)}
+                              className="w-3.5 h-3.5 accent-[#10B981]"
+                            />
+                            <span className={sub.unlocked ? 'text-emerald-300 font-semibold' : 'text-slate-400'}>{sub.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-white/5 text-[11px] text-slate-300">
+                        <strong className="text-[#00F0FF]">Next Milestone:</strong> {node.nextMilestone}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => practiceSkillTreeNode(node.id)}
+                        className="w-full min-h-[38px] rounded-xl bg-[#00F0FF]/15 hover:bg-[#00F0FF]/25 text-[#00F0FF] font-bold text-xs cursor-pointer"
+                      >
+                        +1 Hr Deep Practice (+10 XP)
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB 4: MOTHER CARE, ICE & VITAL DOCS, SAVED MOMENTS */}
       {tab === 'family' && (
@@ -590,35 +1194,236 @@ export const LifeMirrorView: React.FC = () => {
             </div>
           </div>
 
-          <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h3 className="font-display font-bold text-white text-sm">Emergency ICE & Vital Docs Expiry</h3>
-            <div className="flex gap-2">
-              <input type="text" value={docName} onChange={(e) => setDocName(e.target.value)} placeholder="ID / Passport / Certificate" className="flex-1 min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
-              <input type="date" value={docExpiry} onChange={(e) => setDocExpiry(e.target.value)} className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
-              <button
-                type="button"
-                onClick={() => {
-                  if (!docName.trim()) return;
-                  updateVault((p) => ({
-                    ...p,
-                    mirror: { ...p.mirror, vitalDocs: [{ id: `vd_${Date.now()}`, name: docName.trim(), docNumber: 'VERIFIED', expiryDate: docExpiry }, ...p.mirror.vitalDocs] },
-                  }));
-                  setDocName('');
-                }}
-                className="min-h-[42px] px-4 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
-              >
-                Add
-              </button>
-            </div>
-            <div className="space-y-1.5">
-              {vault.mirror.vitalDocs.map((vd) => (
-                <div key={vd.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex justify-between text-xs">
-                  <span className="text-white font-semibold">{vd.name}</span>
-                  <span className="font-mono text-[#F5B041]">Exp: {vd.expiryDate}</span>
-                </div>
-              ))}
-            </div>
+          {/* V8: Upgraded Emergency ICE Medical Profile + Vital Docs Expiry Countdown */}
+          <div id="v8_ice_medical_card" className="glass-panel rounded-2xl p-5 space-y-4">
+            <h3 className="font-display font-bold text-white text-sm">Emergency ICE Medical &amp; Vital Docs Expiry</h3>
+            {(() => {
+              const v8 = vault.featuresV8 || createDefaultFeaturesV8();
+              const todayStr = new Date().toISOString().slice(0, 10);
+              const todayMs = new Date(`${todayStr}T00:00:00`).getTime();
+              const updateMedical = (patch: Partial<typeof v8.iceMedical>) => {
+                updateVault((p) => {
+                  const curV8 = p.featuresV8 || createDefaultFeaturesV8();
+                  return { ...p, featuresV8: { ...curV8, iceMedical: { ...curV8.iceMedical, ...patch } } };
+                });
+              };
+              return (
+                <>
+                  <div className="grid grid-cols-2 gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-400/25">
+                    <label className="text-[10px] text-rose-200">
+                      Blood Type
+                      <input
+                        type="text"
+                        value={v8.iceMedical.bloodType}
+                        onChange={(e) => updateMedical({ bloodType: e.target.value })}
+                        className="w-full mt-0.5 px-2 py-1.5 rounded-lg bg-black/55 border border-white/15 text-xs font-mono text-white"
+                      />
+                    </label>
+                    <label className="text-[10px] text-rose-200">
+                      Doctor / Clinic Phone
+                      <input
+                        type="text"
+                        value={v8.iceMedical.doctorPhone}
+                        onChange={(e) => updateMedical({ doctorPhone: e.target.value })}
+                        className="w-full mt-0.5 px-2 py-1.5 rounded-lg bg-black/55 border border-white/15 text-xs font-mono text-white"
+                      />
+                    </label>
+                    <label className="text-[10px] text-rose-200">
+                      Preferred Hospital
+                      <input
+                        type="text"
+                        value={v8.iceMedical.emergencyHospital}
+                        onChange={(e) => updateMedical({ emergencyHospital: e.target.value })}
+                        className="w-full mt-0.5 px-2 py-1.5 rounded-lg bg-black/55 border border-white/15 text-xs text-white"
+                      />
+                    </label>
+                    <label className="text-[10px] text-rose-200">
+                      Allergies
+                      <input
+                        type="text"
+                        value={v8.iceMedical.allergies}
+                        onChange={(e) => updateMedical({ allergies: e.target.value })}
+                        className="w-full mt-0.5 px-2 py-1.5 rounded-lg bg-black/55 border border-white/15 text-xs text-white"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input type="text" value={docName} onChange={(e) => setDocName(e.target.value)} placeholder="ID / Passport / Certificate" className="flex-1 min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
+                    <input type="date" value={docExpiry} onChange={(e) => setDocExpiry(e.target.value)} className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!docName.trim()) return;
+                        updateVault((p) => ({
+                          ...p,
+                          mirror: { ...p.mirror, vitalDocs: [{ id: `vd_${Date.now()}`, name: docName.trim(), docNumber: 'VERIFIED', expiryDate: docExpiry }, ...p.mirror.vitalDocs] },
+                        }));
+                        setDocName('');
+                      }}
+                      className="min-h-[42px] px-4 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {vault.mirror.vitalDocs.map((vd) => {
+                      const expMs = vd.expiryDate ? new Date(`${vd.expiryDate}T00:00:00`).getTime() : NaN;
+                      const daysLeft = Number.isNaN(expMs) ? null : Math.ceil((expMs - todayMs) / 86400000);
+                      const badgeCls =
+                        daysLeft === null
+                          ? 'text-[#F5B041]'
+                          : daysLeft <= 0
+                          ? 'bg-rose-500/20 text-rose-300 px-2 py-0.5 rounded'
+                          : daysLeft <= 30
+                          ? 'bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded'
+                          : 'bg-emerald-500/15 text-emerald-300 px-2 py-0.5 rounded';
+                      return (
+                        <div key={vd.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex justify-between items-center gap-2 text-xs">
+                          <span className="text-white font-semibold">{vd.name}</span>
+                          <div className="flex items-center gap-2 font-mono text-[11px]">
+                            <span className="text-slate-400">{vd.expiryDate}</span>
+                            {daysLeft !== null && (
+                              <span className={badgeCls}>
+                                {daysLeft <= 0 ? 'Expired' : `${daysLeft}d left`}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              );
+            })()}
           </div>
+
+          {/* V8: Family & Loved Ones "Honor & Connect" Care Log */}
+          {(() => {
+            const v8 = vault.featuresV8 || createDefaultFeaturesV8();
+            const todayStr = new Date().toISOString().slice(0, 10);
+            const todayMs = new Date(`${todayStr}T00:00:00`).getTime();
+
+            const addFamilyContact = () => {
+              const clean = sanitizePlainText(familyName, 70);
+              if (!clean) return;
+              const entry: FamilyCareContactV8 = {
+                id: `v8_fam_${Date.now()}`,
+                name: clean,
+                relation: familyRelation,
+                birthday: familyBday || '01-01',
+                promisesMade: sanitizePlainText(familyPromises, 180) || 'Call & encourage warmly.',
+                lastCheckedInDate: todayStr,
+                notes: '',
+              };
+              updateVault((p) => {
+                const curV8 = p.featuresV8 || createDefaultFeaturesV8();
+                return { ...p, featuresV8: { ...curV8, familyContacts: [entry, ...curV8.familyContacts] } };
+              });
+              setFamilyName('');
+              setFamilyPromises('');
+              SoundFX.chime();
+            };
+
+            const checkInContact = (contactId: string) => {
+              SoundFX.chime();
+              updateVault((p) => {
+                const curV8 = p.featuresV8 || createDefaultFeaturesV8();
+                return {
+                  ...p,
+                  mirror: { ...p.mirror, xp: p.mirror.xp + 15 },
+                  featuresV8: {
+                    ...curV8,
+                    familyContacts: curV8.familyContacts.map((fc) =>
+                      fc.id === contactId ? { ...fc, lastCheckedInDate: todayStr } : fc
+                    ),
+                  },
+                };
+              });
+            };
+
+            return (
+              <div id="v8_honor_connect_tracker" className="lg:col-span-2 glass-panel rounded-2xl p-5 space-y-4 border border-rose-400/25">
+                <div>
+                  <h3 className="font-display font-bold text-white text-sm flex items-center gap-2">
+                    <Heart className="w-4 h-4 text-rose-400" /> Family &amp; Loved Ones “Honor &amp; Connect” Log
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Track birthdays, promises made to Mother &amp; loved ones, and live days since your last check-in (+15 XP per check-in).
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <input
+                    type="text"
+                    value={familyName}
+                    onChange={(e) => setFamilyName(e.target.value)}
+                    placeholder="Name *"
+                    className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                  />
+                  <select
+                    value={familyRelation}
+                    onChange={(e) => setFamilyRelation(e.target.value as FamilyCareContactV8['relation'])}
+                    className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-[#00F0FF]"
+                  >
+                    <option value="Mother">Mother</option>
+                    <option value="Father">Father</option>
+                    <option value="Sibling">Sibling</option>
+                    <option value="Friend">Friend</option>
+                    <option value="Mentor">Mentor</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={familyBday}
+                    onChange={(e) => setFamilyBday(e.target.value)}
+                    placeholder="Birthday MM-DD"
+                    className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={addFamilyContact}
+                    className="min-h-[40px] px-4 rounded-xl bg-rose-500 text-white font-bold text-xs cursor-pointer"
+                  >
+                    + Add Loved One
+                  </button>
+                  <input
+                    type="text"
+                    value={familyPromises}
+                    onChange={(e) => setFamilyPromises(e.target.value)}
+                    placeholder="Promise / Care commitment made..."
+                    className="sm:col-span-4 min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {v8.familyContacts.map((fc) => {
+                    const lastMs = fc.lastCheckedInDate ? new Date(`${fc.lastCheckedInDate}T00:00:00`).getTime() : todayMs;
+                    const daysSince = Math.max(0, Math.floor((todayMs - lastMs) / 86400000));
+                    return (
+                      <div key={fc.id} className="p-3.5 rounded-xl bg-black/45 border border-white/10 space-y-2 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-white">{fc.name} <span className="text-rose-300 font-normal">({fc.relation})</span></div>
+                            <div className="text-[11px] font-mono text-slate-400">
+                              Bday: {fc.birthday} · Checked in {daysSince === 0 ? 'Today' : `${daysSince}d ago`}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => checkInContact(fc.id)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold text-[11px] cursor-pointer shrink-0"
+                          >
+                            Checked In Today (+15 XP)
+                          </button>
+                        </div>
+                        <div className="text-slate-300"><strong className="text-[#F5B041]">Promise:</strong> {fc.promisesMade}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Saved Moments Photo Gallery */}
           <div className="lg:col-span-2 glass-panel rounded-2xl p-5 space-y-3">
@@ -643,16 +1448,47 @@ export const LifeMirrorView: React.FC = () => {
                 }}
               />
             </div>
+            {photoErr && (
+              <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/30 text-xs text-rose-200">
+                {photoErr}
+              </div>
+            )}
+            {photoStatus && (
+              <div className="p-2.5 rounded-xl bg-[#00F0FF]/12 border border-[#00F0FF]/30 text-xs text-[#00F0FF]">
+                {photoStatus}
+              </div>
+            )}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              {vault.mirror.moments.map((mom) => (
-                <div key={mom.id} className="rounded-2xl overflow-hidden bg-black/50 border border-white/10">
-                  <img src={mom.imageDataUrl} alt={mom.title} className="w-full h-32 object-cover" />
-                  <div className="p-2 text-[11px]">
-                    <div className="font-semibold text-white truncate">{mom.title}</div>
-                    <div className="text-slate-400">{mom.date}</div>
+              {vault.mirror.moments.map((mom) => {
+                const imgSrc = offlinePhotoUrls[mom.id] || mom.cloudUrl || mom.imageDataUrl;
+                return (
+                  <div key={mom.id} className="rounded-2xl overflow-hidden bg-black/50 border border-white/10">
+                    <img
+                      src={imgSrc}
+                      alt={mom.title}
+                      className="w-full h-32 object-cover"
+                      onError={async () => {
+                        if (offlinePhotoUrls[mom.id]) return;
+                        const cachedUrl = await getMediaBlobUrlFromIDB(mom.id);
+                        if (cachedUrl) {
+                          setOfflinePhotoUrls((prev) => ({ ...prev, [mom.id]: cachedUrl }));
+                        }
+                      }}
+                    />
+                    <div className="p-2 text-[11px]">
+                      <div className="font-semibold text-white truncate">{mom.title}</div>
+                      <div className="flex items-center justify-between gap-1 text-slate-400">
+                        <span>{mom.date}</span>
+                        {mom.cloudUrl && (
+                          <span className="text-[10px] font-mono text-emerald-300">
+                            Cloud{mom.cloudBytes ? ` · ${formatBytesCompact(mom.cloudBytes)}` : ''}
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1390,6 +2226,330 @@ export const LifeMirrorView: React.FC = () => {
                 </div>
               )}
             </section>
+
+            {/* V8: Categorized Laws of Wisdom Board & Smart Decision Matrix */}
+            {(() => {
+              const v8 = vault.featuresV8 || createDefaultFeaturesV8();
+
+              const addLaw = () => {
+                const clean = sanitizePlainText(lawText, 240);
+                if (!clean) return;
+                updateVault((prev) => {
+                  const curV8 = prev.featuresV8 || createDefaultFeaturesV8();
+                  return {
+                    ...prev,
+                    featuresV8: {
+                      ...curV8,
+                      lawsOfWisdom: [
+                        { id: `v8_law_${Date.now()}`, category: lawCategory, rule: clean, pinned: true, date: todayStr },
+                        ...curV8.lawsOfWisdom,
+                      ],
+                    },
+                  };
+                });
+                setLawText('');
+                SoundFX.chime();
+              };
+
+              const scoreOption = (opt: DecisionOptionV8) =>
+                Math.round(((opt.impactScore * 0.35 + opt.alignmentScore * 0.3 + opt.timeScore * 0.2 + opt.costScore * 0.15) / 10) * 100);
+
+              const createDecision = () => {
+                const cleanTitle = sanitizePlainText(decisionTitle, 120);
+                const cleanA = sanitizePlainText(optAName, 60);
+                const cleanB = sanitizePlainText(optBName, 60);
+                if (!cleanTitle || !cleanA || !cleanB) return;
+                const entryId = `v8_dec_${Date.now()}`;
+                const optA: DecisionOptionV8 = {
+                  id: `${entryId}_a`,
+                  name: cleanA,
+                  pros: sanitizePlainText(optAPros, 180) || 'Strong upside',
+                  cons: sanitizePlainText(optACons, 180) || 'Requires focus',
+                  impactScore: optAImpact,
+                  costScore: optACost,
+                  timeScore: optATime,
+                  alignmentScore: optAAlign,
+                };
+                const optB: DecisionOptionV8 = {
+                  id: `${entryId}_b`,
+                  name: cleanB,
+                  pros: sanitizePlainText(optBPros, 180) || 'Lower friction',
+                  cons: sanitizePlainText(optBCons, 180) || 'Smaller upside',
+                  impactScore: optBImpact,
+                  costScore: optBCost,
+                  timeScore: optBTime,
+                  alignmentScore: optBAlign,
+                };
+                updateVault((prev) => {
+                  const curV8 = prev.featuresV8 || createDefaultFeaturesV8();
+                  return {
+                    ...prev,
+                    featuresV8: {
+                      ...curV8,
+                      decisions: [{ id: entryId, title: cleanTitle, options: [optA, optB], createdAt: todayStr }, ...curV8.decisions],
+                    },
+                  };
+                });
+                setDecisionTitle('');
+                setOptAName('');
+                setOptAPros('');
+                setOptACons('');
+                setOptBName('');
+                setOptBPros('');
+                setOptBCons('');
+                SoundFX.chime();
+              };
+
+              const askSpruceDecision = async (decId: string) => {
+                const dec = v8.decisions.find((d) => d.id === decId);
+                if (!dec) return;
+                setSpruceDecisionLoadingId(decId);
+                try {
+                  const summary = dec.options
+                    .map((o) => `${o.name} (Clarity ${scoreOption(o)}%, Pros: ${o.pros}; Cons: ${o.cons})`)
+                    .join(' VS ');
+                  const reply = await sendMessageToSpruce(
+                    `Decision Matrix second opinion for "${dec.title}". Options: ${summary}. Give a concise, sharp verdict considering Harun's 100% Semester Goal, Shashemene student priorities, and self-discipline.`
+                  );
+                  updateVault((prev) => {
+                    const curV8 = prev.featuresV8 || createDefaultFeaturesV8();
+                    return {
+                      ...prev,
+                      featuresV8: {
+                        ...curV8,
+                        decisions: curV8.decisions.map((x) => (x.id === decId ? { ...x, spruceOpinion: reply } : x)),
+                      },
+                    };
+                  });
+                } finally {
+                  setSpruceDecisionLoadingId(null);
+                }
+              };
+
+              const filteredLaws = v8.lawsOfWisdom.filter((l) => lawFilter === 'All' || l.category === lawFilter);
+
+              return (
+                <>
+                  {/* V8: Categorized Laws of Wisdom */}
+                  <section id="v8_laws_of_wisdom" className="glass-panel rounded-2xl p-5 space-y-4 border border-[#F5B041]/25">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                          <ShieldCheck className="w-5 h-5 text-[#F5B041]" /> Categorized Laws of Wisdom (Ctrl+K Indexed)
+                        </h3>
+                        <p className="text-xs text-slate-400">
+                          Organize non-negotiable personal laws across Study, Money, Self-Control, and Trust. Searchable anytime via Ctrl+K.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(['All', 'Study', 'Money', 'Self-Control', 'Trust'] as const).map((cat) => (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() => setLawFilter(cat)}
+                            className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                              lawFilter === cat ? 'bg-[#F5B041] text-slate-950' : 'bg-white/5 text-slate-300'
+                            }`}
+                          >
+                            {cat}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <select
+                        value={lawCategory}
+                        onChange={(e) => setLawCategory(e.target.value as LawOfWisdomCategory)}
+                        className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-[#F5B041]"
+                      >
+                        <option value="Study">Study</option>
+                        <option value="Money">Money</option>
+                        <option value="Self-Control">Self-Control</option>
+                        <option value="Trust">Trust</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={lawText}
+                        onChange={(e) => setLawText(e.target.value)}
+                        placeholder="Add a permanent Law of Wisdom..."
+                        className="flex-1 min-w-[200px] min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={addLaw}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+                      >
+                        + Pin Law
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {filteredLaws.map((law) => (
+                        <div
+                          key={law.id}
+                          className={`p-3.5 rounded-xl bg-black/45 border flex items-start justify-between gap-2 text-xs ${
+                            law.pinned ? 'border-[#F5B041]/45' : 'border-white/10'
+                          }`}
+                        >
+                          <div>
+                            <span className="inline-block px-2 py-0.5 rounded bg-[#F5B041]/15 text-[#F5B041] font-bold text-[10px] mb-1">
+                              {law.category}
+                            </span>
+                            <div className="text-white font-semibold leading-relaxed">{law.rule}</div>
+                          </div>
+                          <div className="flex gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateVault((p) => {
+                                  const cur = p.featuresV8 || createDefaultFeaturesV8();
+                                  return {
+                                    ...p,
+                                    featuresV8: {
+                                      ...cur,
+                                      lawsOfWisdom: cur.lawsOfWisdom.map((x) => (x.id === law.id ? { ...x, pinned: !x.pinned } : x)),
+                                    },
+                                  };
+                                })
+                              }
+                              aria-label="Pin Law"
+                              className={`p-1.5 rounded-lg cursor-pointer ${law.pinned ? 'bg-[#F5B041]/25 text-[#F5B041]' : 'bg-white/5 text-slate-400'}`}
+                            >
+                              <Pin className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateVault((p) => {
+                                  const cur = p.featuresV8 || createDefaultFeaturesV8();
+                                  return {
+                                    ...p,
+                                    featuresV8: { ...cur, lawsOfWisdom: cur.lawsOfWisdom.filter((x) => x.id !== law.id) },
+                                  };
+                                })
+                              }
+                              aria-label="Delete Law"
+                              className="p-1.5 rounded-lg bg-white/5 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+
+                  {/* V8: Smart Decision Matrix & Pros/Cons Weigher */}
+                  <section id="v8_decision_matrix" className="glass-panel rounded-2xl p-5 space-y-4 border border-[#00F0FF]/25">
+                    <div>
+                      <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                        <Scale className="w-5 h-5 text-[#00F0FF]" /> Smart Decision Matrix &amp; Clarity Weigher
+                      </h3>
+                      <p className="text-xs text-slate-400">
+                        Score big choices across Impact (35%), Goal Alignment (30%), Time ROI (20%), and Affordability (15%) — then ask Spruce AI for a second opinion.
+                      </p>
+                    </div>
+
+                    <input
+                      type="text"
+                      value={decisionTitle}
+                      onChange={(e) => setDecisionTitle(e.target.value)}
+                      placeholder="Decision Question (e.g. Buy Study Laptop SSD now vs. save for Semester Vacation project)"
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                    />
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="p-3.5 rounded-xl bg-black/45 border border-white/10 space-y-2">
+                        <div className="text-xs font-bold text-[#00F0FF]">Option A</div>
+                        <input type="text" value={optAName} onChange={(e) => setOptAName(e.target.value)} placeholder="Option A Name *" className="w-full min-h-[36px] px-2.5 rounded-lg bg-black/60 border border-white/15 text-xs text-white" />
+                        <input type="text" value={optAPros} onChange={(e) => setOptAPros(e.target.value)} placeholder="Pros..." className="w-full min-h-[34px] px-2.5 rounded-lg bg-black/60 border border-white/15 text-xs text-emerald-200" />
+                        <input type="text" value={optACons} onChange={(e) => setOptACons(e.target.value)} placeholder="Cons..." className="w-full min-h-[34px] px-2.5 rounded-lg bg-black/60 border border-white/15 text-xs text-rose-200" />
+                        <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400">
+                          <label>Impact ({optAImpact}/10)<input type="range" min={1} max={10} value={optAImpact} onChange={(e) => setOptAImpact(Number(e.target.value))} className="w-full accent-[#00F0FF]" /></label>
+                          <label>Align ({optAAlign}/10)<input type="range" min={1} max={10} value={optAAlign} onChange={(e) => setOptAAlign(Number(e.target.value))} className="w-full accent-emerald-400" /></label>
+                          <label>Time ROI ({optATime}/10)<input type="range" min={1} max={10} value={optATime} onChange={(e) => setOptATime(Number(e.target.value))} className="w-full accent-[#F5B041]" /></label>
+                          <label>Cost Value ({optACost}/10)<input type="range" min={1} max={10} value={optACost} onChange={(e) => setOptACost(Number(e.target.value))} className="w-full accent-white" /></label>
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 rounded-xl bg-black/45 border border-white/10 space-y-2">
+                        <div className="text-xs font-bold text-[#F5B041]">Option B</div>
+                        <input type="text" value={optBName} onChange={(e) => setOptBName(e.target.value)} placeholder="Option B Name *" className="w-full min-h-[36px] px-2.5 rounded-lg bg-black/60 border border-white/15 text-xs text-white" />
+                        <input type="text" value={optBPros} onChange={(e) => setOptBPros(e.target.value)} placeholder="Pros..." className="w-full min-h-[34px] px-2.5 rounded-lg bg-black/60 border border-white/15 text-xs text-emerald-200" />
+                        <input type="text" value={optBCons} onChange={(e) => setOptBCons(e.target.value)} placeholder="Cons..." className="w-full min-h-[34px] px-2.5 rounded-lg bg-black/60 border border-white/15 text-xs text-rose-200" />
+                        <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400">
+                          <label>Impact ({optBImpact}/10)<input type="range" min={1} max={10} value={optBImpact} onChange={(e) => setOptBImpact(Number(e.target.value))} className="w-full accent-[#00F0FF]" /></label>
+                          <label>Align ({optBAlign}/10)<input type="range" min={1} max={10} value={optBAlign} onChange={(e) => setOptBAlign(Number(e.target.value))} className="w-full accent-emerald-400" /></label>
+                          <label>Time ROI ({optBTime}/10)<input type="range" min={1} max={10} value={optBTime} onChange={(e) => setOptBTime(Number(e.target.value))} className="w-full accent-[#F5B041]" /></label>
+                          <label>Cost Value ({optBCost}/10)<input type="range" min={1} max={10} value={optBCost} onChange={(e) => setOptBCost(Number(e.target.value))} className="w-full accent-white" /></label>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={createDecision}
+                      className="min-h-[42px] px-5 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      Calculate Clarity Winner
+                    </button>
+
+                    {v8.decisions.length > 0 && (
+                      <div className="space-y-3">
+                        {v8.decisions.map((dec) => {
+                          const scored = dec.options.map((o) => ({ opt: o, clarity: scoreOption(o) }));
+                          const topScore = Math.max(...scored.map((s) => s.clarity));
+                          return (
+                            <div key={dec.id} className="p-4 rounded-2xl bg-black/45 border border-white/10 space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <div className="font-display font-bold text-white text-sm">{dec.title}</div>
+                                  <div className="text-[11px] font-mono text-slate-400">{dec.createdAt}</div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={spruceDecisionLoadingId === dec.id}
+                                  onClick={() => askSpruceDecision(dec.id)}
+                                  className="px-3 py-1.5 rounded-lg bg-[#F5B041]/20 border border-[#F5B041]/40 text-[#F5B041] text-xs font-bold cursor-pointer"
+                                >
+                                  {spruceDecisionLoadingId === dec.id ? 'Asking Spruce...' : 'Ask Spruce AI Second Opinion'}
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                {scored.map(({ opt, clarity }) => {
+                                  const isWinner = clarity === topScore;
+                                  return (
+                                    <div
+                                      key={opt.id}
+                                      className={`p-3 rounded-xl border text-xs ${
+                                        isWinner ? 'bg-emerald-500/10 border-emerald-400/45' : 'bg-black/40 border-white/10'
+                                      }`}
+                                    >
+                                      <div className="flex justify-between font-bold text-white">
+                                        <span>{opt.name} {isWinner && <span className="text-emerald-300">(Winner)</span>}</span>
+                                        <span className="font-mono text-[#00F0FF]">{clarity}% Clarity</span>
+                                      </div>
+                                      <div className="text-emerald-300 mt-1">+ {opt.pros}</div>
+                                      <div className="text-rose-300">- {opt.cons}</div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                              {dec.spruceOpinion && (
+                                <div className="p-3 rounded-xl bg-[#00F0FF]/10 border border-[#00F0FF]/30 text-xs text-slate-200">
+                                  <strong className="text-[#00F0FF]">Spruce AI Second Opinion:</strong> {dec.spruceOpinion}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                </>
+              );
+            })()}
           </div>
         );
       })()}

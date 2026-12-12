@@ -56,11 +56,13 @@ export const IbadaView: React.FC = () => {
     SoundFX.chime();
     updateVault((prev) => {
       const cur = prev.ibada.logs[today] || todayLog;
-      const updated = { ...cur, [p]: { ...cur[p], [field]: !cur[p][field] } };
+      const nextVal = !cur[p][field];
+      const updated = { ...cur, [p]: { ...cur[p], [field]: nextVal } };
+      const xpGain = nextVal ? (field === 'fard' ? 20 : 10) : 0;
       return {
         ...prev,
         ibada: { ...prev.ibada, logs: { ...prev.ibada.logs, [today]: updated } },
-        mirror: { ...prev.mirror, xp: prev.mirror.xp + 10 },
+        mirror: { ...prev.mirror, xp: prev.mirror.xp + xpGain },
       };
     });
   };
@@ -216,13 +218,36 @@ export const IbadaView: React.FC = () => {
         );
       })()}
 
-      {/* Salah Conflict Detector + Pomodoro Study Break */}
+      {/* Salah Conflict Detector + 1-Click Free-Slot Rescheduler */}
       {metrics.salahConflicts.length > 0 && (
-        <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs text-amber-200 flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <div>
-            <strong>Salah & Schedule Conflict Detected:</strong>{' '}
-            {metrics.salahConflicts.map((c) => `"${c.taskTitle}" (${c.taskTime}) overlaps ${c.prayerName} (${c.prayerTime})`).join(' · ')}
+        <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs text-amber-200 space-y-2.5">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <strong>Salah &amp; Schedule Conflict Detected (incl. Friday Jumu&apos;ah):</strong>{' '}
+              {metrics.salahConflicts.map((c) => `"${c.taskTitle}" (${c.taskTime}) overlaps ${c.prayerName} (${c.prayerTime})`).join(' · ')}
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {metrics.salahConflicts.map((c) => (
+              <button
+                key={`${c.taskId}_${c.prayerName}`}
+                type="button"
+                onClick={() => {
+                  SoundFX.chime();
+                  updateVault((prev) => ({
+                    ...prev,
+                    mirror: { ...prev.mirror, xp: prev.mirror.xp + 5 },
+                    tasks: prev.tasks.map((t) =>
+                      t.id === c.taskId ? { ...t, dueTime: c.suggestedSlotTime } : t
+                    ),
+                  }));
+                }}
+                className="min-h-[36px] px-3 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                Shift &ldquo;{c.taskTitle}&rdquo; → {c.suggestedSlotTime}
+              </button>
+            ))}
           </div>
         </div>
       )}
@@ -472,17 +497,19 @@ export const IbadaView: React.FC = () => {
               <HeartHandshake className="w-4 h-4 text-emerald-400" /> Quick Sadaqah Log
             </div>
             <div className="flex gap-1.5">
-              <input type="number" value={sadAmt} onChange={(e) => setSadAmt(Number(e.target.value))} className="w-20 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
+              <input type="number" min={1} value={sadAmt} onChange={(e) => setSadAmt(Math.max(0, Number(e.target.value)))} className="w-20 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
               <input type="text" value={sadNote} onChange={(e) => setSadNote(e.target.value)} placeholder="Charity note..." className="flex-1 min-h-[38px] px-2.5 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
               <button
                 type="button"
                 onClick={() => {
+                  const safeAmt = Math.round(Number(sadAmt) * 100) / 100;
+                  if (!Number.isFinite(safeAmt) || safeAmt <= 0) return;
                   SoundFX.chime();
                   updateVault((prev) => ({
                     ...prev,
                     ibada: {
                       ...prev.ibada,
-                      sadaqahLogs: [{ id: `sad_${Date.now()}`, amountEtb: sadAmt, note: sadNote || 'Sadaqah', date: today }, ...prev.ibada.sadaqahLogs],
+                      sadaqahLogs: [{ id: `sad_${Date.now()}`, amountEtb: safeAmt, note: sadNote || 'Sadaqah', date: today }, ...prev.ibada.sadaqahLogs],
                     },
                   }));
                   setSadNote('');
@@ -554,7 +581,7 @@ export const IbadaView: React.FC = () => {
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             <input type="text" value={surah} onChange={(e) => setSurah(e.target.value)} placeholder="Surah (e.g. Al-Kahf)" className="sm:col-span-2 min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
             <input type="text" value={ayah} onChange={(e) => setAyah(e.target.value)} placeholder="Ayahs (1-20)" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
-            <input type="number" min={1} max={30} value={juz} onChange={(e) => setJuz(Number(e.target.value))} placeholder="Juz" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
+            <input type="number" min={1} max={30} value={juz} onChange={(e) => setJuz(Math.max(1, Math.min(30, Math.round(Number(e.target.value) || 1))))} placeholder="Juz" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
             <select value={hifzStatus} onChange={(e) => setHifzStatus(e.target.value as typeof hifzStatus)} className="min-h-[42px] px-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white">
               <option value="New">New</option>
               <option value="Revising">Revising</option>
@@ -564,19 +591,21 @@ export const IbadaView: React.FC = () => {
           <div className="flex items-center gap-3">
             <label className="text-xs text-slate-400 flex items-center gap-2">
               Pages Read:
-              <input type="number" min={1} value={pages} onChange={(e) => setPages(Number(e.target.value))} className="w-16 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
+              <input type="number" min={1} value={pages} onChange={(e) => setPages(Math.max(1, Math.round(Number(e.target.value) || 1)))} className="w-16 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
             </label>
             <button
               type="button"
               onClick={() => {
                 if (!surah.trim()) return;
+                const safeJuz = Math.max(1, Math.min(30, Math.round(Number(juz) || 1)));
+                const safePages = Math.max(1, Math.round(Number(pages) || 1));
                 SoundFX.chime();
                 updateVault((prev) => ({
                   ...prev,
                   ibada: {
                     ...prev.ibada,
                     quranEntries: [
-                      { id: `q_${Date.now()}`, surah: surah.trim(), ayahRange: ayah || 'Full', juz, pagesRead: pages, hifzStatus, date: today },
+                      { id: `q_${Date.now()}`, surah: surah.trim(), ayahRange: ayah || 'Full', juz: safeJuz, pagesRead: safePages, hifzStatus, date: today },
                       ...prev.ibada.quranEntries,
                     ],
                   },

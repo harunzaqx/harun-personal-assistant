@@ -1,15 +1,67 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Briefcase, Cloud, CreditCard, DollarSign, HardDrive, Plus, ShieldCheck, ShoppingBag, Smartphone, Sparkles, Trash2, TrendingUp, Wallet } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Briefcase,
+  CheckCircle2,
+  Cloud,
+  CloudUpload,
+  CreditCard,
+  DollarSign,
+  HardDrive,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  ShoppingBag,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  TrendingUp,
+  Users,
+  Wallet,
+} from 'lucide-react';
 import { useVault } from '../context/VaultContext';
+import { useMusic } from '../context/MusicContext';
 import { PaymentMethodVaultItem, SideHustleEntry } from '../types/vault';
 import { HaveToBuyView } from './HaveToBuyView';
 import { SoundFX } from '../utils/soundfx';
-import { createDefaultFeaturesV7 } from '../data/seedData';
+import { createDefaultFeaturesV7, createDefaultFeaturesV8 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
+import {
+  CloudConnectorTestResult,
+  computeDynamicStorageMetrics,
+  dataUrlToBlob,
+  DEFAULT_CLOUDINARY_FOLDER,
+  resolveCloudConnectorConfig,
+  testCloudConnectors,
+  uploadToCloudinary,
+} from '../utils/cloudStorage';
+import {
+  formatBytesCompact,
+  getAllAudioRecordsFromIDB,
+  getOfflineAudioStats,
+  updateAudioCloudMetaInIDB,
+} from '../utils/offlineAudioDB';
+import { getMediaBlobFromIDB, saveMediaBlobToIDB } from '../utils/offlineMediaCache';
 
 export const FinanceStorageView: React.FC = () => {
-  const { vault, user, updateVault, metrics, registerBackHandler, unregisterBackHandler } = useVault();
+  const {
+    vault,
+    user,
+    updateVault,
+    metrics,
+    incrementUpload,
+    decrementUpload,
+    registerBackHandler,
+    unregisterBackHandler,
+  } = useVault();
+  const { refreshOfflineLibrary } = useMusic();
   const [tab, setTab] = useState<'budget' | 'buy' | 'tools' | 'hustles' | 'cloud'>('budget');
+
+  const [offlineAudioBytes, setOfflineAudioBytes] = useState(0);
+  const [offlineAudioTracks, setOfflineAudioTracks] = useState<Array<{ id: string; cloudUrl?: string }>>([]);
+  const [cloudTesting, setCloudTesting] = useState(false);
+  const [cloudTestResult, setCloudTestResult] = useState<CloudConnectorTestResult | null>(null);
+  const [syncingMedia, setSyncingMedia] = useState(false);
+  const [syncStatusText, setSyncStatusText] = useState('');
 
   // Side-Hustle form (Feature #11)
   const [shTitle, setShTitle] = useState('');
@@ -44,6 +96,15 @@ export const FinanceStorageView: React.FC = () => {
   const [pmMask, setPmMask] = useState('');
   const [pmHolder, setPmHolder] = useState('');
   const [pmCap, setPmCap] = useState(1000);
+
+  // V8 Future Harun Forecaster & Group Project Expense Splitter
+  const [forecastCurrency, setForecastCurrency] = useState<'ETB' | 'USD'>('ETB');
+  const wealthCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [gpTitle, setGpTitle] = useState('');
+  const [gpParticipants, setGpParticipants] = useState<Array<{ name: string; paidEtb: number; shareEtb: number }>>([
+    { name: 'Harun (Me)', paidEtb: 400, shareEtb: 200 },
+    { name: 'Partner 2', paidEtb: 0, shareEtb: 200 },
+  ]);
 
   const chartCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -90,13 +151,324 @@ export const FinanceStorageView: React.FC = () => {
     return () => unregisterBackHandler('finance_subtab');
   }, [registerBackHandler, tab, unregisterBackHandler]);
 
-  if (!vault) return null;
+  useEffect(() => {
+    if (tab !== 'tools') return;
+    const c = wealthCanvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, c.width, c.height);
+    const totalM = Math.max(6, yearsHorizon * 12);
+    const rm = annualRate / 100 / 12;
+    const pts: number[] = [];
+    let bal = 0;
+    for (let m = 0; m <= totalM; m++) {
+      pts.push(bal);
+      bal = bal * (1 + rm) + monthlySave;
+    }
+    const maxV = Math.max(100, pts[pts.length - 1]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 1;
+    for (let g = 1; g <= 3; g++) {
+      const gy = c.height - 20 - (g / 3) * (c.height - 36);
+      ctx.beginPath();
+      ctx.moveTo(16, gy);
+      ctx.lineTo(c.width - 16, gy);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    pts.forEach((v, idx) => {
+      const x = 16 + (idx / Math.max(1, pts.length - 1)) * (c.width - 32);
+      const y = c.height - 20 - (v / maxV) * (c.height - 36);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = '#00F0FF';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+  }, [annualRate, monthlySave, tab, yearsHorizon]);
 
-  // Estimate vault size in MB
-  const vaultSizeBytes = new Blob([JSON.stringify(vault)]).size;
-  const usedMb = Math.max(0.2, Math.round((vaultSizeBytes / (1024 * 1024)) * 100) / 100);
-  const totalQuotaMb = (user?.storageQuotaMb || 1024) + vault.finance.autoExtendCloud.extraGbPurchased * 1024;
-  const remainingMb = Math.max(0, Math.round((totalQuotaMb - usedMb) * 100) / 100);
+  useEffect(() => {
+    if (tab === 'cloud') {
+      document.body.classList.add('lifeos-vault-print-blocked');
+    } else {
+      document.body.classList.remove('lifeos-vault-print-blocked');
+    }
+    return () => {
+      document.body.classList.remove('lifeos-vault-print-blocked');
+    };
+  }, [tab]);
+
+  const refreshStorageTelemetry = useCallback(async () => {
+    try {
+      const stats = await getOfflineAudioStats();
+      setOfflineAudioBytes(stats.totalBytes);
+      setOfflineAudioTracks(stats.tracks.map((t) => ({ id: t.id, cloudUrl: t.cloudUrl })));
+    } catch {
+      // ignore IndexedDB read issue
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshStorageTelemetry();
+  }, [refreshStorageTelemetry, tab]);
+
+  const storageMetrics = useMemo(() => {
+    if (!vault) return null;
+    return computeDynamicStorageMetrics(vault, user?.storageQuotaMb || 1024, offlineAudioBytes);
+  }, [offlineAudioBytes, user?.storageQuotaMb, vault]);
+
+  if (!vault || !storageMetrics) return null;
+
+  const resolvedCloud = resolveCloudConnectorConfig(vault.finance.cloudConnectors);
+  const effectivePresetInputValue =
+    vault.finance.cloudConnectors.cloudinaryUploadPreset !== undefined
+      ? vault.finance.cloudConnectors.cloudinaryUploadPreset
+      : resolvedCloud.uploadPreset;
+
+  const unsyncedMoments = (vault.mirror.moments || []).filter(
+    (m) => !m.cloudUrl && Boolean(m.imageDataUrl)
+  );
+  const hasUnsyncedCustomWallpaper =
+    Boolean(vault.settings.customWallpaperUrl) &&
+    vault.settings.customWallpaperUrl.startsWith('data:image/') &&
+    !vault.settings.customWallpaperPublicId;
+  const vaultedSyncedAudioIds = new Set(
+    (vault.entertainment?.offlineAudioTracks || []).filter((t) => Boolean(t.cloudUrl)).map((t) => t.id)
+  );
+  const unsyncedAudioCount = offlineAudioTracks.filter(
+    (t) => !t.cloudUrl && !vaultedSyncedAudioIds.has(t.id)
+  ).length;
+  const totalPendingCloudItems =
+    unsyncedMoments.length + (hasUnsyncedCustomWallpaper ? 1 : 0) + unsyncedAudioCount;
+
+  const handleSaveAndTestCloudStorage = async () => {
+    SoundFX.click();
+    const cleaned = resolveCloudConnectorConfig(vault.finance.cloudConnectors);
+    const normalizedPreset =
+      cleaned.cloudName === 'v42alfbj' && !(vault.finance.cloudConnectors.cloudinaryUploadPreset || '').trim()
+        ? 'harun_vault'
+        : (vault.finance.cloudConnectors.cloudinaryUploadPreset || '').trim();
+
+    updateVault((p) => ({
+      ...p,
+      finance: {
+        ...p.finance,
+        cloudConnectors: {
+          ...p.finance.cloudConnectors,
+          supabaseUrl: cleaned.supabaseUrl,
+          supabaseAnonKey: cleaned.supabaseAnonKey,
+          cloudinaryCloudName: cleaned.cloudName,
+          cloudinaryUploadPreset: normalizedPreset,
+          customStreamProxyUrl: cleaned.customStreamProxyUrl,
+        },
+      },
+    }));
+
+    setCloudTesting(true);
+    incrementUpload();
+    try {
+      const result = await testCloudConnectors({
+        ...vault.finance.cloudConnectors,
+        supabaseUrl: cleaned.supabaseUrl,
+        supabaseAnonKey: cleaned.supabaseAnonKey,
+        cloudinaryCloudName: cleaned.cloudName,
+        cloudinaryUploadPreset: normalizedPreset,
+      });
+      setCloudTestResult(result);
+      updateVault((p) => ({
+        ...p,
+        finance: {
+          ...p.finance,
+          cloudConnectors: {
+            ...p.finance.cloudConnectors,
+            cloudinaryReady: result.cloudinaryOk,
+            supabaseReady: result.supabaseOk,
+            lastTestedAt: new Date().toISOString(),
+            lastTestSummary: result.badgeText,
+          },
+        },
+      }));
+      if (result.ok) SoundFX.chime();
+    } finally {
+      setCloudTesting(false);
+      decrementUpload();
+    }
+  };
+
+  const handleSyncLocalMediaToCloud = async () => {
+    if (syncingMedia) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setSyncStatusText('Currently offline. Reconnect to upload local photos, wallpapers & songs to Cloudinary.');
+      return;
+    }
+    const cfg = resolveCloudConnectorConfig(vault.finance.cloudConnectors);
+    if (!cfg.cloudinaryConfigured) {
+      setSyncStatusText('Enter your Cloudinary Cloud Name and Unsigned Upload Preset, then click Save & Test first.');
+      return;
+    }
+
+    SoundFX.click();
+    setSyncingMedia(true);
+    incrementUpload();
+    let uploadedCount = 0;
+    let totalUploadedBytes = 0;
+    const errors: string[] = [];
+
+    try {
+      const idbAudioRecords = await getAllAudioRecordsFromIDB();
+      const vaultedAudioCloudIds = new Set(
+        (vault.entertainment?.offlineAudioTracks || []).filter((t) => Boolean(t.cloudUrl)).map((t) => t.id)
+      );
+      const pendingAudio = idbAudioRecords.filter(
+        (rec) => !rec.cloudUrl && !vaultedAudioCloudIds.has(rec.id) && Boolean(rec.blob)
+      );
+
+      const pendingMoments = (vault.mirror.moments || []).filter(
+        (m) => !m.cloudUrl && Boolean(m.imageDataUrl)
+      );
+      const pendingWallpaper =
+        Boolean(vault.settings.customWallpaperUrl) &&
+        vault.settings.customWallpaperUrl.startsWith('data:image/') &&
+        !vault.settings.customWallpaperPublicId;
+
+      const totalJobs = pendingMoments.length + (pendingWallpaper ? 1 : 0) + pendingAudio.length;
+      if (totalJobs === 0) {
+        setSyncStatusText('All local photos, wallpapers, and offline audio tracks are already synced to Cloudinary!');
+        return;
+      }
+
+      let step = 0;
+
+      // 1. Sync Saved Moments photos
+      for (const mom of pendingMoments) {
+        step += 1;
+        setSyncStatusText(`Uploading photo ${step}/${totalJobs}: ${mom.title}...`);
+        const blob = (await getMediaBlobFromIDB(mom.id)) || dataUrlToBlob(mom.imageDataUrl);
+        if (!blob) {
+          errors.push(`Photo "${mom.title}" could not be read.`);
+          continue;
+        }
+        await saveMediaBlobToIDB(mom.id, blob, { kind: 'moment' });
+        const up = await uploadToCloudinary(blob, DEFAULT_CLOUDINARY_FOLDER, {
+          cloudName: cfg.cloudName,
+          uploadPreset: cfg.uploadPreset,
+          fileName: `${mom.id}.jpg`,
+        });
+        if (up.ok) {
+          uploadedCount += 1;
+          totalUploadedBytes += up.bytes;
+          await saveMediaBlobToIDB(mom.id, blob, { kind: 'moment', cloudUrl: up.secureUrl });
+          updateVault((p) => ({
+            ...p,
+            mirror: {
+              ...p.mirror,
+              moments: p.mirror.moments.map((x) =>
+                x.id === mom.id
+                  ? {
+                      ...x,
+                      imageDataUrl: up.secureUrl,
+                      cloudUrl: up.secureUrl,
+                      cloudBytes: up.bytes,
+                      cloudPublicId: up.publicId,
+                    }
+                  : x
+              ),
+            },
+          }));
+        } else {
+          errors.push(`Photo "${mom.title}": ${up.error || 'Upload failed'}`);
+        }
+      }
+
+      // 2. Sync Custom Wallpaper
+      if (pendingWallpaper) {
+        step += 1;
+        setSyncStatusText(`Uploading custom wallpaper ${step}/${totalJobs}...`);
+        const wallBlob =
+          (await getMediaBlobFromIDB('custom_wallpaper')) ||
+          dataUrlToBlob(vault.settings.customWallpaperUrl);
+        if (wallBlob) {
+          await saveMediaBlobToIDB('custom_wallpaper', wallBlob, { kind: 'wallpaper' });
+          const up = await uploadToCloudinary(wallBlob, DEFAULT_CLOUDINARY_FOLDER, {
+            cloudName: cfg.cloudName,
+            uploadPreset: cfg.uploadPreset,
+            fileName: 'harun_custom_wallpaper.jpg',
+          });
+          if (up.ok) {
+            uploadedCount += 1;
+            totalUploadedBytes += up.bytes;
+            await saveMediaBlobToIDB('custom_wallpaper', wallBlob, {
+              kind: 'wallpaper',
+              cloudUrl: up.secureUrl,
+            });
+            updateVault((p) => ({
+              ...p,
+              settings: {
+                ...p.settings,
+                customWallpaperUrl: up.secureUrl,
+                customWallpaperBytes: up.bytes,
+                customWallpaperPublicId: up.publicId,
+              },
+            }));
+          } else {
+            errors.push(`Wallpaper: ${up.error || 'Upload failed'}`);
+          }
+        }
+      }
+
+      // 3. Sync Offline Audio Tracks
+      for (const rec of pendingAudio) {
+        step += 1;
+        setSyncStatusText(`Uploading audio ${step}/${totalJobs}: ${rec.title}...`);
+        const up = await uploadToCloudinary(rec.blob, DEFAULT_CLOUDINARY_FOLDER, {
+          cloudName: cfg.cloudName,
+          uploadPreset: cfg.uploadPreset,
+          fileName: `${rec.title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.mp3`,
+          timeoutMs: 120_000,
+        });
+        if (up.ok) {
+          uploadedCount += 1;
+          totalUploadedBytes += up.bytes;
+          await updateAudioCloudMetaInIDB(rec.id, {
+            cloudUrl: up.secureUrl,
+            cloudBytes: up.bytes,
+            cloudPublicId: up.publicId,
+          });
+          updateVault((p) => ({
+            ...p,
+            entertainment: {
+              ...(p.entertainment || { offlineLyricsMap: {} }),
+              offlineAudioTracks: (p.entertainment?.offlineAudioTracks || []).map((m) =>
+                m.id === rec.id
+                  ? { ...m, cloudUrl: up.secureUrl, cloudBytes: up.bytes, cloudPublicId: up.publicId }
+                  : m
+              ),
+            },
+          }));
+        } else {
+          errors.push(`Audio "${rec.title}": ${up.error || 'Upload failed'}`);
+        }
+      }
+
+      await refreshOfflineLibrary();
+      await refreshStorageTelemetry();
+      if (uploadedCount > 0) SoundFX.chime();
+      const summarySize = formatBytesCompact(totalUploadedBytes);
+      if (errors.length === 0) {
+        setSyncStatusText(
+          `Synced ${uploadedCount} media file(s) (${summarySize}) to Cloudinary! Encrypted vault URLs updated without filling localStorage.`
+        );
+      } else {
+        setSyncStatusText(
+          `Synced ${uploadedCount}/${totalJobs} file(s) (${summarySize}). Issue(s): ${errors[0]}`
+        );
+      }
+    } finally {
+      setSyncingMedia(false);
+      decrementUpload();
+    }
+  };
 
   const months = yearsHorizon * 12;
   const r = annualRate / 100 / 12;
@@ -115,10 +487,25 @@ export const FinanceStorageView: React.FC = () => {
 
       {/* Top Executive Financial Auto-Math Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="glass-panel rounded-2xl p-4">
+        <div className="glass-panel rounded-2xl p-4 space-y-1.5">
           <div className="text-xs text-slate-400">Daily Safe-to-Spend</div>
-          <div className="font-mono text-2xl font-bold text-[#00F0FF] mt-1 tabular-nums">{metrics.dailySafeToSpendEtb} ETB</div>
-          <div className="text-[11px] text-slate-400 mt-1">{metrics.daysLeftInMonth} days left in month</div>
+          <div className="font-mono text-2xl font-bold text-[#00F0FF] tabular-nums">{metrics.dailySafeToSpendEtb} ETB</div>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>{metrics.daysLeftInMonth}d left</span>
+            <button
+              type="button"
+              onClick={() => {
+                SoundFX.chime();
+                updateVault((prev) => ({
+                  ...prev,
+                  mirror: { ...prev.mirror, xp: prev.mirror.xp + 15 },
+                }));
+              }}
+              className="px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 font-bold cursor-pointer"
+            >
+              Under Budget (+15 XP)
+            </button>
+          </div>
         </div>
         <div className="glass-panel rounded-2xl p-4">
           <div className="text-xs text-slate-400">Total Net Worth</div>
@@ -132,8 +519,14 @@ export const FinanceStorageView: React.FC = () => {
         </div>
         <div className="glass-panel rounded-2xl p-4">
           <div className="text-xs text-slate-400">Cloud Storage Remaining</div>
-          <div className="font-mono text-2xl font-bold text-white mt-1 tabular-nums">{remainingMb} MB</div>
-          <div className="text-[11px] text-[#00F0FF] mt-1">Used: {usedMb} MB / {totalQuotaMb} MB</div>
+          <div className="font-mono text-2xl font-bold text-white mt-1 tabular-nums">
+            {storageMetrics.remainingMb >= 1024
+              ? `${storageMetrics.remainingGb} GB`
+              : `${storageMetrics.remainingMb} MB`}
+          </div>
+          <div className="text-[11px] text-[#00F0FF] mt-1">
+            Used: {storageMetrics.usedMb} MB / {storageMetrics.totalQuotaGb} GB ({storageMetrics.capacityLabel})
+          </div>
         </div>
       </div>
 
@@ -184,7 +577,7 @@ export const FinanceStorageView: React.FC = () => {
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-2">
-                <input type="number" value={txAmt} onChange={(e) => setTxAmt(Number(e.target.value))} placeholder="Amount (ETB)" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white" />
+                <input type="number" min={0.01} step="any" value={txAmt} onChange={(e) => setTxAmt(Math.max(0, Number(e.target.value)))} placeholder="Amount (ETB)" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white" />
                 <select value={txCat} onChange={(e) => setTxCat(e.target.value)} className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white">
                   {vault.finance.envelopes.map((e) => <option key={e.category} value={e.category}>{e.category}</option>)}
                   <option>Monthly Allowance / Income</option>
@@ -194,16 +587,18 @@ export const FinanceStorageView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  const safeAmt = Math.round(Number(txAmt) * 100) / 100;
+                  if (!Number.isFinite(safeAmt) || safeAmt <= 0) return;
                   SoundFX.chime();
                   updateVault((p) => {
-                    const delta = txType === 'income' ? txAmt : -txAmt;
+                    const delta = txType === 'income' ? safeAmt : -safeAmt;
                     return {
                       ...p,
                       finance: {
                         ...p.finance,
-                        wallets: p.finance.wallets.map((w, idx) => (idx === 0 ? { ...w, balance: w.balance + delta } : w)),
+                        wallets: p.finance.wallets.map((w, idx) => (idx === 0 ? { ...w, balance: Math.round((w.balance + delta) * 100) / 100 } : w)),
                         transactions: [
-                          { id: `tx_${Date.now()}`, type: txType, amount: txAmt, currency: 'ETB', category: txCat, walletId: p.finance.wallets[0]?.id || 'w_cash', note: txNote || txCat, date: new Date().toISOString().slice(0, 10) },
+                          { id: `tx_${Date.now()}`, type: txType, amount: safeAmt, currency: 'ETB', category: txCat, walletId: p.finance.wallets[0]?.id || 'w_cash', note: txNote || txCat, date: new Date().toISOString().slice(0, 10) },
                           ...p.finance.transactions,
                         ],
                       },
@@ -575,29 +970,66 @@ export const FinanceStorageView: React.FC = () => {
         );
       })()}
 
-      {/* TAB 2: COMPOUND FORECASTER, DEBTS, TELECOM & SPLITTER */}
+      {/* TAB 2: FUTURE HARUN FORECASTER, DEBTS, TELECOM & GROUP SPLITTER */}
       {tab === 'tools' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h3 className="font-display font-bold text-white text-sm flex items-center gap-1.5">
-              <TrendingUp className="w-4 h-4 text-[#00F0FF]" /> Compound Savings & Tuition Forecaster
-            </h3>
+          {/* Future Harun Compound Forecaster & Affordability Estimator */}
+          <div id="v8_future_harun_forecaster" className="glass-panel rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display font-bold text-white text-sm flex items-center gap-1.5">
+                <TrendingUp className="w-4 h-4 text-[#00F0FF]" /> Future Harun Wealth &amp; Goal Forecaster
+              </h3>
+              <button
+                type="button"
+                onClick={() => setForecastCurrency((c) => (c === 'ETB' ? 'USD' : 'ETB'))}
+                className="min-h-[32px] px-3 rounded-lg bg-white/10 font-mono text-xs font-bold text-[#F5B041] cursor-pointer"
+              >
+                Display: {forecastCurrency} (125 ETB = $1)
+              </button>
+            </div>
+
             <div className="grid grid-cols-3 gap-2">
               <label className="text-[11px] text-slate-400">
-                Monthly (ETB)
-                <input type="number" value={monthlySave} onChange={(e) => setMonthlySave(Number(e.target.value))} className="w-full mt-1 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-white" />
+                Monthly Save (ETB)
+                <input type="number" min={50} step={50} value={monthlySave} onChange={(e) => setMonthlySave(Math.max(50, Number(e.target.value) || 100))} className="w-full mt-1 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-white" />
               </label>
               <label className="text-[11px] text-slate-400">
-                Years
-                <input type="number" value={yearsHorizon} onChange={(e) => setYearsHorizon(Number(e.target.value))} className="w-full mt-1 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-white" />
+                Horizon (Years)
+                <input type="number" min={1} max={30} value={yearsHorizon} onChange={(e) => setYearsHorizon(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} className="w-full mt-1 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-white" />
               </label>
               <label className="text-[11px] text-slate-400">
                 Annual %
-                <input type="number" value={annualRate} onChange={(e) => setAnnualRate(Number(e.target.value))} className="w-full mt-1 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-white" />
+                <input type="number" min={0} max={40} value={annualRate} onChange={(e) => setAnnualRate(Math.max(0, Number(e.target.value) || 0))} className="w-full mt-1 min-h-[38px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-white" />
               </label>
             </div>
-            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-400/30 font-mono text-lg font-bold text-emerald-300">
-              Projected Value: {futureValueEtb.toLocaleString()} ETB
+
+            <canvas ref={wealthCanvasRef} width={480} height={150} className="w-full h-36 rounded-xl bg-black/45 border border-white/10" />
+
+            <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-400/30 font-mono text-base font-bold text-emerald-300">
+              Projected {yearsHorizon}-Yr Wealth:{' '}
+              {forecastCurrency === 'ETB'
+                ? `${futureValueEtb.toLocaleString()} ETB`
+                : `$${Math.round(futureValueEtb / 125).toLocaleString()} USD`}
+            </div>
+
+            {/* Active Have-to-Buy & Savings Goal Affordability Dates */}
+            <div className="space-y-1.5 pt-2 border-t border-white/10">
+              <div className="text-xs font-bold text-white">Projected Affordability Dates (at {monthlySave.toLocaleString()} ETB/mo)</div>
+              {(vault.haveToBuy || []).filter((i) => !i.purchased).slice(0, 3).map((item) => {
+                const costEtb = item.currency === 'USD' ? item.estimatedCost * 125 : item.estimatedCost;
+                const savedEtb = item.currency === 'USD' ? item.savedSoFar * 125 : item.savedSoFar;
+                const remEtb = Math.max(0, costEtb - savedEtb);
+                const daysNeed = monthlySave > 0 ? Math.ceil(remEtb / (monthlySave / 30)) : 365;
+                const eta = new Date(Date.now() + daysNeed * 86400000).toISOString().slice(0, 10);
+                return (
+                  <div key={item.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-200 truncate">{item.itemName}</span>
+                    <span className="font-mono text-[#00F0FF] shrink-0">
+                      {remEtb === 0 ? 'Ready Now' : `ETA ${eta} (${daysNeed}d)`}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
 
             <div className="pt-3 border-t border-white/10 space-y-2">
@@ -622,106 +1054,552 @@ export const FinanceStorageView: React.FC = () => {
             </div>
           </div>
 
-          <div className="glass-panel rounded-2xl p-5 space-y-4">
-            <h3 className="font-display font-bold text-white text-sm">Debt / Loan Ledger & Shared-Expense Splitter</h3>
-            <div className="flex flex-wrap gap-2">
-              <input type="text" value={debtPerson} onChange={(e) => setDebtPerson(e.target.value)} placeholder="Person" className="flex-1 min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
-              <input type="number" value={debtAmt} onChange={(e) => setDebtAmt(Number(e.target.value))} className="w-24 min-h-[40px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white" />
-              <select value={debtDir} onChange={(e) => setDebtDir(e.target.value as typeof debtDir)} className="min-h-[40px] px-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white">
-                <option value="owed_to_me">Owed to me</option>
-                <option value="i_owe">I owe</option>
-              </select>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!debtPerson.trim()) return;
-                  updateVault((p) => ({
-                    ...p,
-                    finance: {
-                      ...p.finance,
-                      debts: [{ id: `d_${Date.now()}`, person: debtPerson, direction: debtDir, amountEtb: debtAmt, note: '', settled: false }, ...p.finance.debts],
-                    },
-                  }));
-                  setDebtPerson('');
-                }}
-                className="min-h-[40px] px-3 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-              </button>
-            </div>
-            {vault.finance.debts.map((d) => (
-              <div key={d.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex justify-between text-xs">
-                <span>{d.person} ({d.direction === 'owed_to_me' ? 'Owes me' : 'I owe'})</span>
-                <span className="font-mono text-[#F5B041]">{d.amountEtb} ETB</span>
-              </div>
-            ))}
-
-            <div className="pt-2 border-t border-white/10 space-y-2">
-              <div className="text-xs font-semibold text-white">Group Shared-Expense Splitter</div>
-              <div className="flex flex-wrap gap-2">
-                <input type="text" value={splitTitle} onChange={(e) => setSplitTitle(e.target.value)} placeholder="Dinner / Taxi" className="flex-1 min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
-                <input type="number" value={splitTotal} onChange={(e) => setSplitTotal(Number(e.target.value))} className="w-24 min-h-[40px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white" />
-                <input type="number" min={2} value={splitCount} onChange={(e) => setSplitCount(Number(e.target.value))} className="w-16 min-h-[40px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white" />
+          <div className="space-y-5">
+            {/* Group Project & Friend Shared-Expense Splitter (#v8_group_expense_splitter) */}
+            <div id="v8_group_expense_splitter" className="glass-panel rounded-2xl p-5 space-y-3 border border-[#F5B041]/25">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display font-bold text-white text-sm flex items-center gap-1.5">
+                  <Users className="w-4 h-4 text-[#F5B041]" /> Group Project &amp; Friend Expense Splitter
+                </h3>
                 <button
                   type="button"
                   onClick={() => {
-                    if (!splitTitle.trim()) return;
+                    const tot = gpParticipants.reduce((a, p) => a + (Number(p.paidEtb) || 0), 0);
+                    const each = gpParticipants.length > 0 ? Math.round((tot / gpParticipants.length) * 100) / 100 : 0;
+                    setGpParticipants((prev) => prev.map((p) => ({ ...p, shareEtb: each })));
+                  }}
+                  className="min-h-[30px] px-2.5 rounded-lg bg-white/10 text-[11px] font-semibold text-[#00F0FF] cursor-pointer"
+                >
+                  Equal Share
+                </button>
+              </div>
+
+              <input
+                type="text"
+                value={gpTitle}
+                onChange={(e) => setGpTitle(e.target.value)}
+                placeholder="Group Project / Trip / Shared Expense Title..."
+                className="w-full min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+              />
+
+              <div className="space-y-2">
+                {gpParticipants.map((pt, idx) => (
+                  <div key={idx} className="grid grid-cols-12 gap-1.5 items-center text-xs">
+                    <input
+                      type="text"
+                      value={pt.name}
+                      onChange={(e) =>
+                        setGpParticipants((prev) => prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)))
+                      }
+                      placeholder="Name"
+                      className="col-span-5 min-h-[36px] px-2.5 rounded-lg bg-black/50 border border-white/15 text-white"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      value={pt.paidEtb}
+                      onChange={(e) =>
+                        setGpParticipants((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, paidEtb: Math.max(0, Number(e.target.value) || 0) } : x))
+                        )
+                      }
+                      placeholder="Paid"
+                      title="Paid ETB"
+                      className="col-span-3 min-h-[36px] px-2 rounded-lg bg-black/50 border border-white/15 font-mono text-[#10B981]"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      value={pt.shareEtb}
+                      onChange={(e) =>
+                        setGpParticipants((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, shareEtb: Math.max(0, Number(e.target.value) || 0) } : x))
+                        )
+                      }
+                      placeholder="Share"
+                      title="Fair Share ETB"
+                      className="col-span-3 min-h-[36px] px-2 rounded-lg bg-black/50 border border-white/15 font-mono text-[#F5B041]"
+                    />
+                    {gpParticipants.length > 2 && (
+                      <button
+                        type="button"
+                        onClick={() => setGpParticipants((prev) => prev.filter((_, i) => i !== idx))}
+                        className="col-span-1 text-slate-400 hover:text-rose-300 cursor-pointer flex justify-center"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setGpParticipants((prev) => [
+                      ...prev,
+                      { name: `Friend ${prev.length + 1}`, paidEtb: 0, shareEtb: 0 },
+                    ])
+                  }
+                  className="min-h-[38px] px-3 rounded-xl bg-white/10 text-xs font-semibold text-white cursor-pointer"
+                >
+                  + Add Person
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cleanTitle = sanitizePlainText(gpTitle, 80);
+                    if (!cleanTitle) return;
+                    SoundFX.chime();
+                    updateVault((prev) => {
+                      const v8 = prev.featuresV8 || createDefaultFeaturesV8();
+                      return {
+                        ...prev,
+                        featuresV8: {
+                          ...v8,
+                          groupSplits: [
+                            {
+                              id: `gs_${Date.now()}`,
+                              title: cleanTitle,
+                              date: new Date().toISOString().slice(0, 10),
+                              participants: gpParticipants.map((p) => ({
+                                name: sanitizePlainText(p.name, 40) || 'Member',
+                                paidEtb: Number(p.paidEtb) || 0,
+                                shareEtb: Number(p.shareEtb) || 0,
+                              })),
+                              settled: false,
+                              syncedToLedger: false,
+                            },
+                            ...(v8.groupSplits || []),
+                          ],
+                        },
+                      };
+                    });
+                    setGpTitle('');
+                  }}
+                  className="flex-1 min-h-[38px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+                >
+                  Save &amp; Compute Minimum Transfers
+                </button>
+              </div>
+
+              {/* Saved Group Splits & Greedy Settlement Calculator */}
+              <div className="space-y-2 max-h-60 overflow-y-auto">
+                {(vault.featuresV8?.groupSplits || []).map((gs) => {
+                  const debtors = gs.participants
+                    .map((p) => ({ name: p.name, bal: Math.round((p.paidEtb - p.shareEtb) * 100) / 100 }))
+                    .filter((x) => x.bal < -0.5)
+                    .map((x) => ({ ...x, owe: -x.bal }));
+                  const creditors = gs.participants
+                    .map((p) => ({ name: p.name, bal: Math.round((p.paidEtb - p.shareEtb) * 100) / 100 }))
+                    .filter((x) => x.bal > 0.5);
+                  const transfers: string[] = [];
+                  let di = 0;
+                  let ci = 0;
+                  while (di < debtors.length && ci < creditors.length) {
+                    const amt = Math.min(debtors[di].owe, creditors[ci].bal);
+                    if (amt > 0.5) {
+                      transfers.push(`${debtors[di].name} pays ${creditors[ci].name} ${Math.round(amt)} ETB`);
+                    }
+                    debtors[di].owe -= amt;
+                    creditors[ci].bal -= amt;
+                    if (debtors[di].owe <= 0.5) di++;
+                    if (creditors[ci].bal <= 0.5) ci++;
+                  }
+                  const myRow = gs.participants[0];
+                  const myShare = myRow?.shareEtb || 0;
+
+                  return (
+                    <div key={gs.id} className="p-3 rounded-xl bg-black/45 border border-white/10 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-white">{gs.title}</span>
+                        <span className="font-mono text-[11px] text-slate-400">{gs.date}</span>
+                      </div>
+                      <div className="text-[#00F0FF] space-y-0.5">
+                        {transfers.length > 0 ? transfers.map((t, ti) => <div key={ti}>• {t}</div>) : <div>All balances even!</div>}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            updateVault((prev) => {
+                              const v8 = prev.featuresV8 || createDefaultFeaturesV8();
+                              return {
+                                ...prev,
+                                featuresV8: {
+                                  ...v8,
+                                  groupSplits: v8.groupSplits.map((x) =>
+                                    x.id === gs.id ? { ...x, settled: !x.settled } : x
+                                  ),
+                                },
+                              };
+                            });
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                            gs.settled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 text-slate-300'
+                          }`}
+                        >
+                          {gs.settled ? '✓ Settled' : 'Mark Settled'}
+                        </button>
+                        {!gs.syncedToLedger && myShare > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              SoundFX.chime();
+                              updateVault((prev) => {
+                                const v8 = prev.featuresV8 || createDefaultFeaturesV8();
+                                return {
+                                  ...prev,
+                                  finance: {
+                                    ...prev.finance,
+                                    wallets: prev.finance.wallets.map((w, idx) =>
+                                      idx === 0 ? { ...w, balance: Math.round((w.balance - myShare) * 100) / 100 } : w
+                                    ),
+                                    transactions: [
+                                      {
+                                        id: `tx_gs_${Date.now()}`,
+                                        type: 'expense',
+                                        amount: myShare,
+                                        currency: 'ETB',
+                                        category: prev.finance.envelopes[0]?.category || 'Shared Group Project',
+                                        walletId: prev.finance.wallets[0]?.id || 'w_cash',
+                                        note: `Group Split: ${gs.title}`,
+                                        date: gs.date,
+                                      },
+                                      ...prev.finance.transactions,
+                                    ],
+                                  },
+                                  featuresV8: {
+                                    ...v8,
+                                    groupSplits: v8.groupSplits.map((x) =>
+                                      x.id === gs.id ? { ...x, syncedToLedger: true } : x
+                                    ),
+                                  },
+                                };
+                              });
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#00F0FF]/15 text-[#00F0FF] text-[11px] font-bold cursor-pointer"
+                          >
+                            Sync My Share ({myShare} ETB) to Ledger
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="glass-panel rounded-2xl p-5 space-y-4">
+              <h3 className="font-display font-bold text-white text-sm">Debt / Loan Ledger &amp; Quick Split</h3>
+              <div className="flex flex-wrap gap-2">
+                <input type="text" value={debtPerson} onChange={(e) => setDebtPerson(e.target.value)} placeholder="Person" className="flex-1 min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
+                <input type="number" value={debtAmt} onChange={(e) => setDebtAmt(Number(e.target.value))} className="w-24 min-h-[40px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white" />
+                <select value={debtDir} onChange={(e) => setDebtDir(e.target.value as typeof debtDir)} className="min-h-[40px] px-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white">
+                  <option value="owed_to_me">Owed to me</option>
+                  <option value="i_owe">I owe</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const safeDebt = Math.round(Number(debtAmt) * 100) / 100;
+                    if (!debtPerson.trim() || !Number.isFinite(safeDebt) || safeDebt <= 0) return;
                     updateVault((p) => ({
                       ...p,
                       finance: {
                         ...p.finance,
-                        sharedExpenses: [{ id: `sp_${Date.now()}`, title: splitTitle, totalEtb: splitTotal, participants: splitCount, paidByMe: true, date: new Date().toISOString().slice(0, 10) }, ...p.finance.sharedExpenses],
+                        debts: [{ id: `d_${Date.now()}`, person: debtPerson.trim(), direction: debtDir, amountEtb: safeDebt, note: '', settled: false }, ...p.finance.debts],
                       },
                     }));
-                    setSplitTitle('');
+                    setDebtPerson('');
                   }}
-                  className="min-h-[40px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+                  className="min-h-[40px] px-3 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
                 >
-                  Split ({Math.round(splitTotal / Math.max(1, splitCount))} ea)
+                  <Plus className="w-4 h-4" />
                 </button>
+              </div>
+              {vault.finance.debts.map((d) => (
+                <div key={d.id} className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex justify-between text-xs">
+                  <span>{d.person} ({d.direction === 'owed_to_me' ? 'Owes me' : 'I owe'})</span>
+                  <span className="font-mono text-[#F5B041]">{d.amountEtb} ETB</span>
+                </div>
+              ))}
+
+              <div className="pt-2 border-t border-white/10 space-y-2">
+                <div className="text-xs font-semibold text-white">Quick Equal Bill Splitter</div>
+                <div className="flex flex-wrap gap-2">
+                  <input type="text" value={splitTitle} onChange={(e) => setSplitTitle(e.target.value)} placeholder="Dinner / Taxi" className="flex-1 min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
+                  <input type="number" min={1} value={splitTotal} onChange={(e) => setSplitTotal(Math.max(0, Number(e.target.value)))} className="w-24 min-h-[40px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white" />
+                  <input type="number" min={2} value={splitCount} onChange={(e) => setSplitCount(Math.max(2, Math.floor(Number(e.target.value) || 2)))} className="w-16 min-h-[40px] px-2 rounded-xl bg-black/50 border border-white/15 font-mono text-xs text-white" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const safeTotal = Math.round(Number(splitTotal) * 100) / 100;
+                      const safeCount = Math.max(2, Math.floor(Number(splitCount) || 2));
+                      if (!splitTitle.trim() || !Number.isFinite(safeTotal) || safeTotal <= 0) return;
+                      updateVault((p) => ({
+                        ...p,
+                        finance: {
+                          ...p.finance,
+                          sharedExpenses: [{ id: `sp_${Date.now()}`, title: splitTitle.trim(), totalEtb: safeTotal, participants: safeCount, paidByMe: true, date: new Date().toISOString().slice(0, 10) }, ...p.finance.sharedExpenses],
+                        },
+                      }));
+                      setSplitTitle('');
+                    }}
+                    className="min-h-[40px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+                  >
+                    Split ({Math.round(Math.max(0, splitTotal) / Math.max(2, splitCount))} ea)
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* TAB 3: CLOUD CONNECTORS & AUTO-EXTEND CLOUD STORAGE */}
+      {/* TAB 3: CLOUD CONNECTORS & AUTO-EXTEND CLOUD STORAGE (PRINT BLOCKED) */}
       {tab === 'cloud' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {/* Free Cloud Connectors */}
-          <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h3 className="font-display font-bold text-white text-sm flex items-center gap-1.5">
-              <HardDrive className="w-4 h-4 text-[#00F0FF]" /> Free Cloud Connectors (Supabase 1GB & Cloudinary 25GB)
-            </h3>
-            <input
-              type="text"
-              value={vault.finance.cloudConnectors.supabaseUrl}
-              onChange={(e) => updateVault((p) => ({ ...p, finance: { ...p.finance, cloudConnectors: { ...p.finance.cloudConnectors, supabaseUrl: e.target.value } } }))}
-              placeholder="Supabase Project URL (1 GB Free Encrypted Vault Sync)"
-              className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
-            />
-            <input
-              type="password"
-              value={vault.finance.cloudConnectors.supabaseAnonKey}
-              onChange={(e) => updateVault((p) => ({ ...p, finance: { ...p.finance, cloudConnectors: { ...p.finance.cloudConnectors, supabaseAnonKey: e.target.value } } }))}
-              placeholder="Supabase Anon Public Key"
-              className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
-            />
-            <input
-              type="text"
-              value={vault.finance.cloudConnectors.cloudinaryCloudName}
-              onChange={(e) => updateVault((p) => ({ ...p, finance: { ...p.finance, cloudConnectors: { ...p.finance.cloudConnectors, cloudinaryCloudName: e.target.value } } }))}
-              placeholder="Cloudinary Cloud Name (25 GB Free Media Storage)"
-              className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
-            />
-            <input
-              type="text"
-              value={vault.finance.cloudConnectors.customStreamProxyUrl}
-              onChange={(e) => updateVault((p) => ({ ...p, finance: { ...p.finance, cloudConnectors: { ...p.finance.cloudConnectors, customStreamProxyUrl: e.target.value } } }))}
-              placeholder="Custom Backend Stream Worker / Proxy URL (Optional)"
-              className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
-            />
+        <div className="block-print-vault space-y-5">
+          {/* Dynamic 25 GB / 26 GB Used & Remaining Storage Meter */}
+          <div className="glass-panel rounded-2xl p-5 space-y-3.5 border border-[#00F0FF]/25">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display font-bold text-white text-sm flex items-center gap-1.5">
+                  <Cloud className="w-4 h-4 text-[#00F0FF]" /> Used &amp; Remaining Cloud Storage ({storageMetrics.totalQuotaGb} GB Total)
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Capacity: <span className="text-[#00F0FF] font-semibold">{storageMetrics.capacityLabel}</span> · Stores media URLs inside your AES-256-GCM vault + IndexedDB cache so localStorage never overflows.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={syncingMedia}
+                onClick={handleSyncLocalMediaToCloud}
+                className="min-h-[42px] px-4 rounded-xl bg-gradient-to-r from-[#00F0FF] to-[#10B981] text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <CloudUpload className="w-4 h-4 shrink-0" />
+                {syncingMedia
+                  ? 'Syncing to Cloud...'
+                  : totalPendingCloudItems > 0
+                    ? `Sync Local Media to Cloud Now (${totalPendingCloudItems})`
+                    : 'Sync Local Media to Cloud Now'}
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between text-xs">
+                <span className="font-mono text-slate-200">
+                  Used: <strong className="text-[#00F0FF]">{storageMetrics.usedMb} MB</strong> ({storageMetrics.usedPercent}%)
+                </span>
+                <span className="font-mono text-emerald-300">
+                  Remaining: <strong>{storageMetrics.remainingGb} GB</strong> ({storageMetrics.remainingMb.toLocaleString()} MB)
+                </span>
+              </div>
+              <div className="w-full h-3 rounded-full bg-black/60 border border-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#00F0FF] via-[#10B981] to-[#F5B041] transition-all duration-500"
+                  style={{ width: `${Math.max(1.5, storageMetrics.usedPercent)}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
+              <div className="p-2.5 rounded-xl bg-black/40 border border-white/10">
+                <div className="text-[10px] text-slate-400">Encrypted Vault</div>
+                <div className="font-mono text-xs font-bold text-white mt-0.5">
+                  {formatBytesCompact(storageMetrics.vaultBytes)}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black/40 border border-white/10">
+                <div className="text-[10px] text-slate-400">Cloudinary Media (25 GB)</div>
+                <div className="font-mono text-xs font-bold text-[#00F0FF] mt-0.5">
+                  {formatBytesCompact(storageMetrics.cloudMediaBytes)}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black/40 border border-white/10">
+                <div className="text-[10px] text-slate-400">Offline Audio Cache</div>
+                <div className="font-mono text-xs font-bold text-[#F5B041] mt-0.5">
+                  {formatBytesCompact(storageMetrics.audioLocalBytes)}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black/40 border border-white/10">
+                <div className="text-[10px] text-slate-400">Pending Local Sync</div>
+                <div className="font-mono text-xs font-bold text-emerald-300 mt-0.5">
+                  {totalPendingCloudItems} item(s)
+                </div>
+              </div>
+            </div>
+
+            {syncStatusText && (
+              <div className="p-3 rounded-xl bg-[#00F0FF]/10 border border-[#00F0FF]/30 text-xs text-[#00F0FF]">
+                {syncStatusText}
+              </div>
+            )}
           </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Free Cloud Connectors */}
+            <div className="glass-panel rounded-2xl p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display font-bold text-white text-sm flex items-center gap-1.5">
+                  <HardDrive className="w-4 h-4 text-[#00F0FF]" /> Free Cloud Connectors (Supabase 1GB & Cloudinary 25GB)
+                </h3>
+                {(cloudTestResult?.badgeText || vault.finance.cloudConnectors.lastTestSummary) && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                      (cloudTestResult ? cloudTestResult.ok : vault.finance.cloudConnectors.cloudinaryReady || vault.finance.cloudConnectors.supabaseReady)
+                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                        : 'bg-[#F5B041]/15 border-[#F5B041]/40 text-[#F5B041]'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{cloudTestResult?.badgeText || vault.finance.cloudConnectors.lastTestSummary}</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-slate-300">
+                  Supabase Project URL (1 GB Free Encrypted Vault Sync)
+                </label>
+                <input
+                  type="text"
+                  value={vault.finance.cloudConnectors.supabaseUrl}
+                  onChange={(e) =>
+                    updateVault((p) => ({
+                      ...p,
+                      finance: {
+                        ...p.finance,
+                        cloudConnectors: { ...p.finance.cloudConnectors, supabaseUrl: e.target.value },
+                      },
+                    }))
+                  }
+                  placeholder="Supabase Project URL (1 GB Free Encrypted Vault Sync)"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-slate-300">
+                  Supabase Anon Public Key
+                </label>
+                <input
+                  type="password"
+                  value={vault.finance.cloudConnectors.supabaseAnonKey}
+                  onChange={(e) =>
+                    updateVault((p) => ({
+                      ...p,
+                      finance: {
+                        ...p.finance,
+                        cloudConnectors: { ...p.finance.cloudConnectors, supabaseAnonKey: e.target.value },
+                      },
+                    }))
+                  }
+                  placeholder="Supabase Anon Public Key"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-slate-300">
+                  Cloudinary Cloud Name (25 GB Free Media Storage)
+                </label>
+                <input
+                  type="text"
+                  value={vault.finance.cloudConnectors.cloudinaryCloudName}
+                  onChange={(e) => {
+                    const nextCloud = e.target.value;
+                    updateVault((p) => {
+                      const prevPreset = p.finance.cloudConnectors.cloudinaryUploadPreset;
+                      const autoPreset =
+                        nextCloud.trim() === 'v42alfbj' && (!prevPreset || !prevPreset.trim())
+                          ? 'harun_vault'
+                          : prevPreset;
+                      return {
+                        ...p,
+                        finance: {
+                          ...p.finance,
+                          cloudConnectors: {
+                            ...p.finance.cloudConnectors,
+                            cloudinaryCloudName: nextCloud,
+                            cloudinaryUploadPreset: autoPreset,
+                          },
+                        },
+                      };
+                    });
+                  }}
+                  placeholder="Cloudinary Cloud Name (25 GB Free Media Storage)"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-slate-300">
+                  Cloudinary Unsigned Upload Preset
+                </label>
+                <input
+                  type="text"
+                  value={effectivePresetInputValue}
+                  onChange={(e) =>
+                    updateVault((p) => ({
+                      ...p,
+                      finance: {
+                        ...p.finance,
+                        cloudConnectors: {
+                          ...p.finance.cloudConnectors,
+                          cloudinaryUploadPreset: e.target.value,
+                        },
+                      },
+                    }))
+                  }
+                  placeholder="e.g. harun_vault"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-slate-300">
+                  Custom Backend Stream Worker / Proxy URL (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={vault.finance.cloudConnectors.customStreamProxyUrl}
+                  onChange={(e) =>
+                    updateVault((p) => ({
+                      ...p,
+                      finance: {
+                        ...p.finance,
+                        cloudConnectors: { ...p.finance.cloudConnectors, customStreamProxyUrl: e.target.value },
+                      },
+                    }))
+                  }
+                  placeholder="Custom Backend Stream Worker / Proxy URL (Optional)"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={cloudTesting}
+                onClick={handleSaveAndTestCloudStorage}
+                className="w-full min-h-[42px] rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-4 h-4 ${cloudTesting ? 'animate-spin' : ''}`} />
+                {cloudTesting ? 'Saving & Verifying Cloud Connectors...' : 'Save & Test Cloud Storage'}
+              </button>
+
+              {cloudTestResult && (
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10 space-y-1 text-[11px]">
+                  <div className={cloudTestResult.cloudinaryOk ? 'text-emerald-300' : 'text-slate-300'}>
+                    Cloudinary: {cloudTestResult.cloudinaryMessage}
+                  </div>
+                  <div className={cloudTestResult.supabaseOk ? 'text-emerald-300' : 'text-slate-300'}>
+                    Supabase: {cloudTestResult.supabaseMessage}
+                  </div>
+                </div>
+              )}
+            </div>
 
           {/* Auto-Extend Cloud Storage Engine (Visa & Ethiopian Banks) */}
           <div className="glass-panel rounded-2xl p-5 space-y-4">
@@ -765,12 +1643,13 @@ export const FinanceStorageView: React.FC = () => {
               </select>
               <input type="text" value={pmMask} onChange={(e) => setPmMask(e.target.value)} placeholder="Last 4 digits / Phone mask" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
               <input type="text" value={pmHolder} onChange={(e) => setPmHolder(e.target.value)} placeholder="Account Holder" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white" />
-              <input type="number" value={pmCap} onChange={(e) => setPmCap(Number(e.target.value))} placeholder="Monthly Cap (ETB)" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
+              <input type="number" min={1} value={pmCap} onChange={(e) => setPmCap(Math.max(1, Number(e.target.value) || 0))} placeholder="Monthly Cap (ETB)" className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white" />
             </div>
             <button
               type="button"
               onClick={() => {
-                if (!pmMask.trim()) return;
+                const safeCap = Math.round(Number(pmCap));
+                if (!pmMask.trim() || !Number.isFinite(safeCap) || safeCap <= 0) return;
                 SoundFX.chime();
                 updateVault((p) => ({
                   ...p,
@@ -778,10 +1657,10 @@ export const FinanceStorageView: React.FC = () => {
                     ...p.finance,
                     autoExtendCloud: {
                       ...p.finance.autoExtendCloud,
-                      monthlyCapEtb: pmCap,
+                      monthlyCapEtb: safeCap,
                       paymentMethods: [
                         ...p.finance.autoExtendCloud.paymentMethods,
-                        { id: `pm_${Date.now()}`, provider: pmProvider, accountMask: pmMask.trim(), holderName: pmHolder, monthlyCapEtb: pmCap, autoExtendEnabled: true },
+                        { id: `pm_${Date.now()}`, provider: pmProvider, accountMask: pmMask.trim(), holderName: pmHolder, monthlyCapEtb: safeCap, autoExtendEnabled: true },
                       ],
                     },
                   },
@@ -800,6 +1679,7 @@ export const FinanceStorageView: React.FC = () => {
                 </div>
               ))}
             </div>
+          </div>
           </div>
         </div>
       )}

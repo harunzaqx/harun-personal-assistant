@@ -10,8 +10,9 @@ import {
   getAllAudioRecordsFromIDB,
   getAudioRecordFromIDB,
   OfflineAudioListItem,
-  saveAudioRecordToIDB,
+  saveAudioRecordDetailed,
   updateAudioArtworkInIDB,
+  updateAudioCloudMetaInIDB,
   updateAudioDurationInIDB,
 } from '../utils/offlineAudioDB';
 import {
@@ -28,7 +29,13 @@ import {
 import { AudioMixMode, AudioSeparatorEngine, createAudioSeparatorEngine } from '../utils/audioSeparator';
 import { autoFetchTrackThumbnail } from '../utils/musicArtwork';
 import { createDefaultFeaturesV6 } from '../data/seedData';
-import { sanitizePlainText } from '../utils/sanitize';
+import { safeJsonParse, sanitizeMediaUrl, sanitizePlainText } from '../utils/sanitize';
+import {
+  canAutoCloudUpload,
+  DEFAULT_CLOUDINARY_FOLDER,
+  resolveCloudConnectorConfig,
+  uploadToCloudinary,
+} from '../utils/cloudStorage';
 
 export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const EQ_PRESETS: Record<string, number[]> = {
@@ -186,7 +193,7 @@ interface MusicContextValue {
 const MusicContext = createContext<MusicContextValue | null>(null);
 
 export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { updateVault, vault } = useVault();
+  const { updateVault, vault, incrementUpload, decrementUpload } = useVault();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const filtersRef = useRef<BiquadFilterNode[]>([]);
@@ -304,6 +311,11 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
+      const vaultMetaMap = new Map<string, OfflineAudioTrackMeta>();
+      for (const m of vault?.entertainment?.offlineAudioTracks || []) {
+        vaultMetaMap.set(m.id, m);
+      }
+
       const tracks: TrackItem[] = [];
       const metas: OfflineAudioListItem[] = [];
 
@@ -318,6 +330,11 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         }
         if (!blobUrl) continue;
+
+        const vaultMeta = vaultMetaMap.get(rec.id);
+        const cloudUrl = rec.cloudUrl || vaultMeta?.cloudUrl || '';
+        const cloudBytes = rec.cloudBytes ?? vaultMeta?.cloudBytes;
+        const cloudPublicId = rec.cloudPublicId || vaultMeta?.cloudPublicId || '';
 
         const cachedArt =
           rec.artwork ||
@@ -335,6 +352,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           source: rec.folderName ? `Offline (${rec.folderName})` : 'Offline Vault Audio',
           isLocal: true,
           signature: rec.signature,
+          ...(cloudUrl ? { cloudUrl, cloudBytes } : {}),
         });
         metas.push({
           id: rec.id,
@@ -347,6 +365,48 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           sizeBytes: Number(rec.sizeBytes) || rec.blob?.size || 0,
           mimeType: rec.mimeType || 'audio/mpeg',
           artwork: cachedArt,
+          ...(cloudUrl ? { cloudUrl, cloudBytes, cloudPublicId } : {}),
+        });
+      }
+
+      // Cross-device cloud tracks synced from encrypted vault when not yet cached in this device's IDB
+      for (const meta of vault?.entertainment?.offlineAudioTracks || []) {
+        if (activeIds.has(meta.id) || !meta.cloudUrl) continue;
+        const safeUrl = sanitizeMediaUrl(meta.cloudUrl);
+        if (!safeUrl) continue;
+        const cachedArt =
+          meta.artwork ||
+          vault?.entertainment?.trackArtworks?.[meta.signature] ||
+          safeStorageGet(`art_sig_${meta.signature}`) ||
+          '';
+
+        tracks.push({
+          id: meta.id,
+          title: meta.title,
+          artist: meta.artist,
+          duration: meta.duration || 0,
+          artwork: cachedArt,
+          streamUrl: safeUrl,
+          source: 'Cloud Vault (Cloudinary 25 GB)',
+          isLocal: false,
+          signature: meta.signature,
+          cloudUrl: safeUrl,
+          cloudBytes: meta.cloudBytes ?? meta.sizeBytes,
+        });
+        metas.push({
+          id: meta.id,
+          title: meta.title,
+          artist: meta.artist,
+          duration: meta.duration || 0,
+          signature: meta.signature,
+          folderName: meta.folderName || 'Cloud Vault',
+          dateAdded: meta.dateAdded,
+          sizeBytes: Number(meta.cloudBytes || meta.sizeBytes || 0),
+          mimeType: meta.mimeType || 'audio/mpeg',
+          artwork: cachedArt,
+          cloudUrl: safeUrl,
+          cloudBytes: meta.cloudBytes ?? meta.sizeBytes,
+          cloudPublicId: meta.cloudPublicId || '',
         });
       }
 
@@ -357,7 +417,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } finally {
       setOfflineLoading(false);
     }
-  }, [vault?.entertainment?.trackArtworks]);
+  }, [vault?.entertainment?.offlineAudioTracks, vault?.entertainment?.trackArtworks]);
 
   useEffect(() => {
     refreshOfflineLibrary();
@@ -464,6 +524,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Connect Web Audio 10-Band EQ + Pre-Separator Vocal Analyser + Real-Time Separator safely (never breaks playback on CORS)
   const ensureAudioGraph = useCallback(() => {
     const audio = audioRef.current;
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
     if (!audio || sourceConnectedRef.current) return;
     try {
       const AudioCtx =
@@ -742,7 +805,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const rawCache = safeStorageGet(`lyrics_sig_${sig}`) || safeStorageGet(`lyrics_${track.id}`);
         if (rawCache) {
           try {
-            const parsedCache = JSON.parse(rawCache) as { vocalRegions?: VocalRegion[] };
+            const parsedCache = safeJsonParse<{ vocalRegions?: VocalRegion[] }>(rawCache);
             if (Array.isArray(parsedCache.vocalRegions) && parsedCache.vocalRegions.length > 0) {
               cachedRegions = parsedCache.vocalRegions;
             }
@@ -782,13 +845,13 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const cached = safeStorageGet(`lyrics_sig_${sig}`) || safeStorageGet(`lyrics_${track.id}`);
       if (cached) {
         try {
-          const c = JSON.parse(cached) as {
+          const c = safeJsonParse<{
             syncedLyrics: string;
             plainLyrics: string;
             wordSyncedLyrics?: string;
             timingOffsetSec?: number;
             source: string;
-          };
+          }>(cached);
           const effectiveSynced = c.wordSyncedLyrics || c.syncedLyrics || '';
           if (effectiveSynced || c.plainLyrics) {
             setRawSyncedLyrics(effectiveSynced);
@@ -1178,12 +1241,61 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     ]
   );
 
+  const uploadAudioFileToCloud = useCallback(
+    async (trackId: string, file: File) => {
+      if (!canAutoCloudUpload(vault)) return;
+      const cfg = resolveCloudConnectorConfig(vault?.finance?.cloudConnectors);
+      incrementUpload();
+      try {
+        const res = await uploadToCloudinary(file, DEFAULT_CLOUDINARY_FOLDER, {
+          cloudName: cfg.cloudName,
+          uploadPreset: cfg.uploadPreset,
+          fileName: file.name,
+          timeoutMs: 120_000,
+        });
+        if (!res.ok) return;
+
+        await updateAudioCloudMetaInIDB(trackId, {
+          cloudUrl: res.secureUrl,
+          cloudBytes: res.bytes,
+          cloudPublicId: res.publicId,
+        });
+
+        setLocalTracks((prev) =>
+          prev.map((x) => (x.id === trackId ? { ...x, cloudUrl: res.secureUrl, cloudBytes: res.bytes } : x))
+        );
+        setOfflineTracksMeta((prev) =>
+          prev.map((x) =>
+            x.id === trackId
+              ? { ...x, cloudUrl: res.secureUrl, cloudBytes: res.bytes, cloudPublicId: res.publicId }
+              : x
+          )
+        );
+        updateVault((prev) => ({
+          ...prev,
+          entertainment: {
+            ...(prev.entertainment || { offlineLyricsMap: {} }),
+            offlineAudioTracks: (prev.entertainment?.offlineAudioTracks || []).map((m) =>
+              m.id === trackId
+                ? { ...m, cloudUrl: res.secureUrl, cloudBytes: res.bytes, cloudPublicId: res.publicId }
+                : m
+            ),
+          },
+        }));
+      } finally {
+        decrementUpload();
+      }
+    },
+    [decrementUpload, incrementUpload, updateVault, vault]
+  );
+
   const importOfflineFiles = useCallback(
     async (files: FileList | File[]): Promise<number> => {
       const arr = Array.from(files || []);
       if (arr.length === 0) return 0;
 
       const addedMetas: OfflineAudioTrackMeta[] = [];
+      const filesToUpload: Array<{ id: string; file: File }> = [];
       let count = 0;
 
       for (const file of arr) {
@@ -1197,7 +1309,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const id = `local_${meta.signature}_${file.size}`;
         const dateAdded = new Date().toISOString();
 
-        const ok = await saveAudioRecordToIDB({
+        const saveRes = await saveAudioRecordDetailed({
           id,
           title: meta.title,
           artist: meta.artist,
@@ -1209,8 +1321,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           mimeType: file.type || 'audio/mpeg',
           blob: file,
         });
-        if (ok) {
+        if (saveRes.quotaExceeded) {
+          throw new Error('Offline storage quota exceeded. Delete unused offline songs or free browser storage and retry.');
+        }
+        if (saveRes.ok) {
           count += 1;
+          filesToUpload.push({ id, file });
           addedMetas.push({
             id,
             title: meta.title,
@@ -1242,6 +1358,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       await refreshOfflineLibrary();
+      // Background auto-upload imported audio files to Cloudinary (25 GB) when online & Low-Data OFF
+      if (filesToUpload.length > 0 && canAutoCloudUpload(vault)) {
+        (async () => {
+          for (const item of filesToUpload) {
+            await uploadAudioFileToCloud(item.id, item.file);
+          }
+        })().catch(() => {});
+      }
       // Background auto-fetch cover thumbnails for newly imported songs
       if (
         addedMetas.length > 0 &&
@@ -1269,7 +1393,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       return count;
     },
-    [refreshOfflineLibrary, refreshTrackArtwork, updateVault, vault]
+    [refreshOfflineLibrary, refreshTrackArtwork, updateVault, uploadAudioFileToCloud, vault]
   );
 
   const importSingleOfflineTrack = useCallback(
@@ -1296,7 +1420,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const folderName = opts?.folderName || 'Single Track Vault';
       const dateAdded = new Date().toISOString();
 
-      const ok = await saveAudioRecordToIDB({
+      const saveRes = await saveAudioRecordDetailed({
         id,
         title: finalTitle,
         artist: finalArtist,
@@ -1308,7 +1432,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         mimeType: file.type || 'audio/mpeg',
         blob: file,
       });
-      if (!ok) return null;
+      if (saveRes.quotaExceeded) {
+        throw new Error('Offline storage quota exceeded. Free space or remove old offline songs and retry.');
+      }
+      if (!saveRes.ok) return null;
 
       let blobUrl = blobUrlsRef.current.get(id);
       if (!blobUrl) {
@@ -1372,6 +1499,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       await refreshOfflineLibrary();
+      if (canAutoCloudUpload(vault)) {
+        uploadAudioFileToCloud(id, file).catch(() => {});
+      }
       if (
         (typeof navigator === 'undefined' || navigator.onLine !== false) &&
         vault?.settings.performanceMode !== 'low-data'
@@ -1380,7 +1510,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       return trackItem;
     },
-    [refreshOfflineLibrary, refreshTrackArtwork, updateVault, vault]
+    [refreshOfflineLibrary, refreshTrackArtwork, updateVault, uploadAudioFileToCloud, vault]
   );
 
   const removeOfflineTrack = useCallback(

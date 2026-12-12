@@ -125,13 +125,28 @@ interface Registry {
 
 const BANNED_DEVICE_MESSAGE = 'Access Blocked: This device has been banned by the Administrator';
 
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function stripDangerousKeys<T>(val: T): T {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => stripDangerousKeys(item)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(val as Record<string, unknown>)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
+    clean[key] = stripDangerousKeys((val as Record<string, unknown>)[key]);
+  }
+  return clean as T;
+}
+
 function readRegistry(): Registry {
   try {
     if (!fs.existsSync(REGISTRY_PATH)) {
       return { users: [], devices: [], bannedDevices: [] };
     }
     const raw = fs.readFileSync(REGISTRY_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<Registry>;
+    const parsed = stripDangerousKeys(JSON.parse(raw) as Partial<Registry>);
     return {
       users: Array.isArray(parsed.users) ? parsed.users : [],
       devices: Array.isArray(parsed.devices) ? parsed.devices : [],
@@ -404,6 +419,12 @@ async function getAudiusNodes(): Promise<string[]> {
 }
 
 app.use(express.json({ limit: '15mb' }));
+app.use((req: Request, _res: Response, next: NextFunction) => {
+  if (req.body && typeof req.body === 'object') {
+    req.body = stripDangerousKeys(req.body);
+  }
+  next();
+});
 
 // ================== AUTH & ADMIN ROUTES ==================
 
@@ -1136,7 +1157,7 @@ app.get('/api/vault/:userId', (req: Request, res: Response) => {
     return;
   }
   try {
-    const data = JSON.parse(fs.readFileSync(vaultFile, 'utf8'));
+    const data = stripDangerousKeys(JSON.parse(fs.readFileSync(vaultFile, 'utf8')));
     res.json({ exists: true, payload: data });
   } catch {
     res.status(500).json({ error: 'Vault read error.' });

@@ -50,6 +50,23 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' }>({ time: 0, side: 'left' });
   const subInputRef = useRef<HTMLInputElement | null>(null);
 
+  const getInitialCorsMode = (url: string): 'anonymous' | undefined => {
+    if (!url) return undefined;
+    if (
+      url.startsWith('blob:') ||
+      url.startsWith('/api/') ||
+      (typeof window !== 'undefined' && url.startsWith(window.location.origin))
+    ) {
+      return 'anonymous';
+    }
+    return undefined;
+  };
+  const [corsMode, setCorsMode] = useState<'anonymous' | undefined>(() => getInitialCorsMode(src));
+
+  useEffect(() => {
+    setCorsMode(getInitialCorsMode(src));
+  }, [src]);
+
   useEffect(() => {
     if (theater) {
       registerBackHandler('cinema_theater', () => setTheater(false));
@@ -101,6 +118,11 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
 
     return () => {
       unsubscribe();
+      try {
+        if (!v.paused) v.pause();
+      } catch {
+        // ignore
+      }
       v.removeEventListener('timeupdate', onTime);
       v.removeEventListener('loadedmetadata', onMeta);
       v.removeEventListener('play', onPlay);
@@ -206,7 +228,12 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
           ref={videoRef}
           src={src}
           poster={poster}
-          crossOrigin="anonymous"
+          crossOrigin={corsMode}
+          onError={() => {
+            if (corsMode === 'anonymous' && !src.startsWith('blob:')) {
+              setCorsMode(undefined);
+            }
+          }}
           playsInline
           style={{ filter: `brightness(${brightness})` }}
           className="w-full h-full object-contain"

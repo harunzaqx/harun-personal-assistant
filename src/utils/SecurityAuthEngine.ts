@@ -12,6 +12,7 @@ import {
 import { createInitialVault, migrateVaultSchema } from '../data/seedData';
 import { BannedDeviceEntry, DeviceRecord, UserProfile, VaultData } from '../types/vault';
 import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageRemove, safeStorageSet } from './safeWeb';
+import { safeJsonParse } from './sanitize';
 
 export const OWNER_INIT_STORAGE_KEY = 'harun_owner_initialized';
 export const OWNER_PROFILE_STORAGE_KEY = 'harun_owner_profile';
@@ -187,7 +188,7 @@ function readLocalDevices(): DeviceRecord[] {
   const raw = safeStorageGet(DEVICE_REGISTRY_STORAGE_KEY);
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = safeJsonParse<unknown>(raw);
     return Array.isArray(parsed) ? (parsed as DeviceRecord[]) : [];
   } catch {
     return [];
@@ -202,7 +203,7 @@ function readLocalBannedDevices(): BannedDeviceEntry[] {
   const raw = safeStorageGet(BANNED_DEVICES_STORAGE_KEY);
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = safeJsonParse<unknown>(raw);
     return Array.isArray(parsed) ? (parsed as BannedDeviceEntry[]) : [];
   } catch {
     return [];
@@ -223,7 +224,7 @@ export function getLocalUsers(): LocalUserCredentialRecord[] {
   const raw = safeStorageGet(LOCAL_USERS_STORAGE_KEY);
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = safeJsonParse<unknown>(raw);
     return Array.isArray(parsed) ? (parsed as LocalUserCredentialRecord[]) : [];
   } catch {
     return [];
@@ -324,7 +325,7 @@ export function parseBackupPackage(rawText: string): {
   encryptedVault: EncryptedBlob;
   hasFullCredentials: boolean;
 } {
-  const pkg = JSON.parse(rawText) as LifeOsBackupPackage;
+  const pkg = safeJsonParse<LifeOsBackupPackage>(rawText);
   const encVault = pkg.encryptedVault || pkg.vault;
   const prof = pkg.ownerProfile || pkg.user;
   const creds = pkg.credentials || pkg.user;
@@ -379,7 +380,7 @@ export function commitBackupPackageToLocalStorage(parsed: {
   const others = getLocalUsers().filter((u) => u.role !== 'owner' && u.id !== record.id);
   saveLocalUsers([record, ...others]);
 
-  safeStorageSet(`vault_${record.id}`, JSON.stringify(encVault));
+  safeStorageSet(`vault_${record.id}`, JSON.stringify(encVault), { evictCachesOnQuota: true });
   safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
   safeStorageSet(
     OWNER_PROFILE_STORAGE_KEY,
@@ -595,17 +596,15 @@ export const SecurityAuthEngine = {
     const secA1Hash = await sha256Hex(params.secA1.trim().toLowerCase());
     const secA2Hash = await sha256Hex(params.secA2.trim().toLowerCase());
 
-    const initialVault = createInitialVault(params.fullName.trim());
-    const encrypted = await encryptVaultJson(initialVault, vaultKey, initialVault.schemaVersion);
-
     let userId = createUniqueId('usr');
     let sessionToken = `local_${generateSaltHex(16)}`;
     let finalFullName = params.fullName.trim();
     let finalUsername = params.username.trim();
     let finalEmail = params.email.trim().toLowerCase();
     let storageQuotaMb = 1024;
+    let registeredViaBackend = false;
 
-    // Step 2: Sync with Express API if available, otherwise proceed seamlessly on static Vercel
+    // Step 2: Sync with Express API if available, otherwise proceed seamlessly on static host
     try {
       const res = await fetchWithTimeout('/api/auth/register', {
         method: 'POST',
@@ -648,31 +647,46 @@ export const SecurityAuthEngine = {
           throw new Error(data.error || 'Could not initialize Owner Vault.');
         }
 
+        registeredViaBackend = true;
         userId = data.id;
         sessionToken = data.token;
         finalFullName = data.fullName || finalFullName;
         finalUsername = data.username || finalUsername;
         finalEmail = (data.email || finalEmail).toLowerCase();
         storageQuotaMb = data.storageQuotaMb || 1024;
-
-        await fetchWithTimeout(`/api/vault/${encodeURIComponent(userId)}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sessionToken}`,
-          },
-          body: JSON.stringify(encrypted),
-          timeoutMs: 8000,
-        }).catch(() => {});
       }
     } catch (err) {
       if (err instanceof Error && (err.message.includes('already exists') || err.message.includes('banned'))) {
         throw err;
       }
-      // Static domain (Vercel) fallback continues locally
+      // Static domain fallback continues locally
     }
 
     const createdAt = new Date().toISOString();
+    const initialVault = createInitialVault(finalFullName);
+    initialVault.security = {
+      bannedDevices: initialVault.security?.bannedDevices || [],
+      vaultRoleBinding: {
+        accountId: userId,
+        role: 'owner',
+        emailHash: await sha256Hex(finalEmail),
+        boundAt: createdAt,
+      },
+    };
+    const encrypted = await encryptVaultJson(initialVault, vaultKey, initialVault.schemaVersion);
+
+    if (registeredViaBackend) {
+      await fetchWithTimeout(`/api/vault/${encodeURIComponent(userId)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify(encrypted),
+        timeoutMs: 8000,
+      }).catch(() => {});
+    }
+
     const localRecord: LocalUserCredentialRecord = {
       id: userId,
       fullName: finalFullName,
@@ -692,7 +706,7 @@ export const SecurityAuthEngine = {
       createdAt,
     };
     upsertLocalUser(localRecord);
-    safeStorageSet(`vault_${userId}`, JSON.stringify(encrypted));
+    safeStorageSet(`vault_${userId}`, JSON.stringify(encrypted), { evictCachesOnQuota: true });
     safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
     safeStorageSet(
       OWNER_PROFILE_STORAGE_KEY,
@@ -897,7 +911,7 @@ export const SecurityAuthEngine = {
       const rawVault = safeStorageGet(`vault_${localUser.id}`);
       if (rawVault) {
         try {
-          const parsedBlob = JSON.parse(rawVault) as EncryptedBlob;
+          const parsedBlob = safeJsonParse<EncryptedBlob>(rawVault);
           const dec = await decryptVaultJson<Partial<VaultData>>(parsedBlob, vaultKey);
           preloadedVault = migrateVaultSchema(dec);
         } catch {
@@ -1059,8 +1073,17 @@ export const SecurityAuthEngine = {
     });
 
     const initial = createInitialVault(params.fullName.trim());
+    initial.security = {
+      bannedDevices: initial.security?.bannedDevices || [],
+      vaultRoleBinding: {
+        accountId: userId,
+        role: 'member',
+        emailHash: await sha256Hex(params.email.trim().toLowerCase()),
+        boundAt: createdAt,
+      },
+    };
     const enc = await encryptVaultJson(initial, vaultKey, initial.schemaVersion);
-    safeStorageSet(`vault_${userId}`, JSON.stringify(enc));
+    safeStorageSet(`vault_${userId}`, JSON.stringify(enc), { evictCachesOnQuota: true });
 
     upsertLocalDeviceSession({
       user: {
@@ -1267,6 +1290,10 @@ export const SecurityAuthEngine = {
       }
     }
 
+    if (restoredVault.security?.vaultRoleBinding?.role === 'member') {
+      throw new Error('Security Alert: This .lifeos backup belongs to a Member account and cannot be restored as Owner.');
+    }
+
     const finalUserRecord: LocalUserCredentialRecord = {
       ...parsed.user,
       salt: activeSalt,
@@ -1288,6 +1315,17 @@ export const SecurityAuthEngine = {
       createdAt: finalUserRecord.createdAt,
     };
 
+    restoredVault.security = {
+      bannedDevices: restoredVault.security?.bannedDevices || [],
+      vaultRoleBinding: {
+        accountId: finalUser.id,
+        role: 'owner',
+        emailHash: await sha256Hex(finalUser.email.toLowerCase()),
+        boundAt: finalUser.createdAt,
+      },
+    };
+    const boundEncryptedVault = await encryptVaultJson(restoredVault, vaultKey, restoredVault.schemaVersion);
+
     try {
       const res = await fetchWithTimeout('/api/auth/restore-owner', {
         method: 'POST',
@@ -1305,7 +1343,7 @@ export const SecurityAuthEngine = {
           secA1Hash: finalUserRecord.secA1Hash,
           secQ2: finalUserRecord.secQ2,
           secA2Hash: finalUserRecord.secA2Hash,
-          encryptedVault: parsed.encryptedVault,
+          encryptedVault: boundEncryptedVault,
         }),
         timeoutMs: 7000,
       });
@@ -1325,7 +1363,7 @@ export const SecurityAuthEngine = {
 
     commitBackupPackageToLocalStorage({
       user: finalUserRecord,
-      encryptedVault: parsed.encryptedVault,
+      encryptedVault: boundEncryptedVault,
       hasFullCredentials: true,
     });
 

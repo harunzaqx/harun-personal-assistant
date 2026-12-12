@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
+  Cloud,
   Download,
   Edit3,
   FolderOpen,
@@ -27,6 +28,7 @@ import { useMusic } from '../context/MusicContext';
 import { useVault } from '../context/VaultContext';
 import { TrackItem } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
+import { requestAudioFocus } from '../utils/audioCoordinator';
 import { getOfflineTrackSignature, parseOfflineTrackMeta } from '../utils/offlineLyrics';
 import { fetchWithTimeout, isJsonResponse, safeStorageGet } from '../utils/safeWeb';
 import { formatBytesCompact } from '../utils/offlineAudioDB';
@@ -264,8 +266,10 @@ export const MusicView: React.FC = () => {
       } else {
         setImportNotice('No supported audio files (.mp3, .m4a, .wav, .ogg, .flac) found in selection.');
       }
-    } catch {
-      setImportNotice('Failed to save one or more audio files into offline storage.');
+    } catch (err) {
+      setImportNotice(
+        err instanceof Error && err.message ? err.message : 'Failed to save one or more audio files into offline storage.'
+      );
     } finally {
       decrementUpload();
     }
@@ -325,8 +329,10 @@ export const MusicView: React.FC = () => {
       } else {
         setImportNotice(`Added "${savedTrack.title}" permanently to Offline Vault${singlePlaylistId ? ' & Playlist' : ''}.`);
       }
-    } catch {
-      setImportNotice('Failed to save single track into offline storage.');
+    } catch (err) {
+      setImportNotice(
+        err instanceof Error && err.message ? err.message : 'Failed to save single track into offline storage.'
+      );
     } finally {
       setSingleSaving(false);
       decrementUpload();
@@ -543,6 +549,7 @@ export const MusicView: React.FC = () => {
       return;
     }
     SoundFX.click();
+    requestAudioFocus('voice');
     setHeardTranscript('');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -1013,18 +1020,29 @@ export const MusicView: React.FC = () => {
                     </div>
                   </div>
 
-                  {(hasSynced || hasPlain) && (
-                    <span className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
-                      <CheckCircle2 className="w-3 h-3 shrink-0" />
-                      <span>
-                        {cachedLyric?.wordSyncedLyrics
-                          ? 'Word-Synced LRC'
-                          : hasSynced
-                            ? 'Synced LRC Saved'
-                            : 'Lyrics Cached'}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {(track.cloudUrl || idbMeta?.cloudUrl) && (
+                      <span
+                        title="Synced to Cloudinary (25 GB)"
+                        className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2 py-1 rounded-full bg-[#00F0FF]/15 border border-[#00F0FF]/35 text-[10px] font-semibold text-[#00F0FF]"
+                      >
+                        <Cloud className="w-3 h-3 shrink-0" />
+                        <span>Cloud</span>
                       </span>
-                    </span>
-                  )}
+                    )}
+                    {(hasSynced || hasPlain) && (
+                      <span className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
+                        <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        <span>
+                          {cachedLyric?.wordSyncedLyrics
+                            ? 'Word-Synced LRC'
+                            : hasSynced
+                              ? 'Synced LRC Saved'
+                              : 'Lyrics Cached'}
+                        </span>
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* BOTTOM ROW: Dedicated Action Controls Bar */}

@@ -12,11 +12,15 @@ import {
   Image as ImageIcon,
   MonitorSmartphone,
   Palette,
+  Printer,
   RefreshCw,
   Shield,
+  ShieldCheck,
   Sliders,
+  Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { SettingsTabId, useVault } from '../context/VaultContext';
 import { useMusic } from '../context/MusicContext';
@@ -24,11 +28,19 @@ import { BrandLogo } from '../components/Logo';
 import { DevicesManager } from '../components/DevicesManager';
 import { SoundFX } from '../utils/soundfx';
 import { SettingsState, VaultData } from '../types/vault';
-import { migrateVaultSchema } from '../data/seedData';
+import { BUILTIN_QUOTES, createDefaultFeaturesV8, migrateVaultSchema } from '../data/seedData';
 import { SecurityAuthEngine } from '../utils/SecurityAuthEngine';
 import { formatBytesCompact, getOfflineAudioStats, OfflineAudioStats } from '../utils/offlineAudioDB';
-import { escapeHTML } from '../utils/sanitize';
+import { escapeHTML, safeJsonParse } from '../utils/sanitize';
+import { getShashemenePrayerTimes } from '../utils/ethiopianDate';
 import { resolveEffectiveWallpaperId, WALLPAPER_CATALOG } from '../utils/wallpapers';
+import {
+  canAutoCloudUpload,
+  DEFAULT_CLOUDINARY_FOLDER,
+  resolveCloudConnectorConfig,
+  uploadToCloudinary,
+} from '../utils/cloudStorage';
+import { saveMediaBlobToIDB } from '../utils/offlineMediaCache';
 
 export const SettingsView: React.FC = () => {
   const {
@@ -42,13 +54,16 @@ export const SettingsView: React.FC = () => {
     runIntegrityCheck,
     saveStatus,
     lockSession,
+    incrementUpload,
+    decrementUpload,
     registerBackHandler,
     unregisterBackHandler,
   } = useVault();
   const { removeOfflineTrack } = useMusic();
   const tab = settingsTab;
   const setTab = useCallback((next: SettingsTabId) => setSettingsTab(next), [setSettingsTab]);
-  const [healResult, setHealResult] = useState<{ ok: boolean; issues: string[] } | null>(null);
+  const [healResult, setHealResult] = useState<{ ok: boolean; issues: string[]; duplicatesCleaned?: number } | null>(null);
+  const [survivalPackOpen, setSurvivalPackOpen] = useState(false);
   const [mergeMsg, setMergeMsg] = useState('');
 
   const [offlineStats, setOfflineStats] = useState<OfflineAudioStats>({
@@ -96,6 +111,15 @@ export const SettingsView: React.FC = () => {
     return () => unregisterBackHandler('settings_subtab');
   }, [registerBackHandler, setTab, tab, unregisterBackHandler]);
 
+  useEffect(() => {
+    if (survivalPackOpen) {
+      registerBackHandler('v8_survival_pack_modal', () => setSurvivalPackOpen(false));
+    } else {
+      unregisterBackHandler('v8_survival_pack_modal');
+    }
+    return () => unregisterBackHandler('v8_survival_pack_modal');
+  }, [registerBackHandler, survivalPackOpen, unregisterBackHandler]);
+
   if (!vault) return null;
 
   const updateSetting = <K extends keyof SettingsState>(key: K, val: SettingsState[K]) => {
@@ -125,10 +149,72 @@ export const SettingsView: React.FC = () => {
     reader.readAsDataURL(file);
   };
 
+  const handleWallpaperUpload = async (file: File) => {
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'];
+    if (!allowedTypes.includes(file.type.toLowerCase())) {
+      setMergeMsg('Unsupported wallpaper format. Choose PNG, JPEG, WEBP, or GIF.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setMergeMsg('Wallpaper exceeds 10 MB limit.');
+      return;
+    }
+
+    incrementUpload();
+    try {
+      await saveMediaBlobToIDB('custom_wallpaper', file, { kind: 'wallpaper' });
+
+      if (canAutoCloudUpload(vault)) {
+        setMergeMsg('Uploading custom wallpaper to Cloudinary (25 GB)...');
+        const cfg = resolveCloudConnectorConfig(vault.finance.cloudConnectors);
+        const cloudRes = await uploadToCloudinary(file, DEFAULT_CLOUDINARY_FOLDER, {
+          cloudName: cfg.cloudName,
+          uploadPreset: cfg.uploadPreset,
+          fileName: file.name,
+        });
+        if (cloudRes.ok) {
+          await saveMediaBlobToIDB('custom_wallpaper', file, {
+            kind: 'wallpaper',
+            cloudUrl: cloudRes.secureUrl,
+          });
+          updateVault((prev) => ({
+            ...prev,
+            settings: {
+              ...prev.settings,
+              wallpaperId: 'custom',
+              customWallpaperUrl: cloudRes.secureUrl,
+              customWallpaperBytes: cloudRes.bytes,
+              customWallpaperPublicId: cloudRes.publicId,
+            },
+          }));
+          SoundFX.chime();
+          setMergeMsg(`Custom wallpaper synced to Cloudinary (${formatBytesCompact(cloudRes.bytes)}).`);
+          return;
+        }
+      }
+
+      handleImageFile(file, (url) => {
+        updateVault((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            wallpaperId: 'custom',
+            customWallpaperUrl: url,
+            customWallpaperBytes: undefined,
+            customWallpaperPublicId: undefined,
+          },
+        }));
+        SoundFX.chime();
+      });
+    } finally {
+      decrementUpload();
+    }
+  };
+
   const handleSmartMergeImport = async (file: File) => {
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text) as { format?: string; encryptedVault?: unknown } & Partial<VaultData>;
+      const parsed = safeJsonParse<{ format?: string; encryptedVault?: unknown } & Partial<VaultData>>(text);
       if (parsed.subjects || parsed.mirror) {
         const merged = migrateVaultSchema(parsed);
         updateVault((prev) => ({
@@ -603,29 +689,229 @@ export const SettingsView: React.FC = () => {
                   className="w-4 h-4 accent-[#00F0FF]"
                 />
               </label>
-              <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 text-xs flex justify-between">
+              <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 text-xs flex flex-wrap items-center justify-between gap-2">
                 <span className="text-slate-300">Vault Sync Status</span>
-                <span className="font-mono text-[#00F0FF]">{saveStatus}</span>
+                <div className="flex items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-lg bg-[#F5B041]/15 border border-[#F5B041]/30 font-mono text-[11px] text-[#F5B041]">
+                    Changes Since Backup: {vault.changesSinceBackup}
+                  </span>
+                  <span className="font-mono text-[#00F0FF]">{saveStatus}</span>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  SoundFX.chime();
-                  setHealResult(runIntegrityCheck());
-                }}
-                className="min-h-[44px] px-5 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
-              >
-                <RefreshCw className="w-4 h-4" /> Run Self-Heal & Integrity Check
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  id="v8_self_heal_duplicates"
+                  type="button"
+                  onClick={() => {
+                    SoundFX.chime();
+                    setHealResult(runIntegrityCheck());
+                  }}
+                  className="min-h-[44px] px-5 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4" /> Self-Heal &amp; Duplicate Sweeper
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    SoundFX.click();
+                    setSurvivalPackOpen(true);
+                  }}
+                  className="min-h-[44px] px-5 rounded-xl bg-[#00F0FF]/15 border border-[#00F0FF]/40 text-[#00F0FF] font-bold text-xs flex items-center gap-2 cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4" /> Emergency Offline Survival Pack
+                </button>
+              </div>
               {healResult && (
-                <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-xs text-emerald-300 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  {healResult.ok
-                    ? 'All vault schemas, subject bounds, and numeric ledgers verified 100% healthy.'
-                    : `Healed ${healResult.issues.length} issue(s): ${healResult.issues.join(' ')}`}
+                <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-xs text-emerald-300 space-y-1">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    {healResult.ok
+                      ? 'All vault schemas, subject bounds, and numeric ledgers verified 100% healthy.'
+                      : `Healed ${healResult.issues.length} issue(s): ${healResult.issues.join(' ')}`}
+                  </div>
+                  <div className="font-mono text-[11px] text-emerald-200/90 pl-6">
+                    Duplicates Swept: {healResult.duplicatesCleaned ?? 0} record(s) cleaned cleanly.
+                  </div>
                 </div>
               )}
             </div>
+
+            {/* V8: 1-Click Emergency Offline Survival Pack Modal */}
+            {survivalPackOpen && (() => {
+              const v8 = vault.featuresV8 || createDefaultFeaturesV8();
+              const todayStr = new Date().toISOString().slice(0, 10);
+              const prayers = getShashemenePrayerTimes(new Date());
+              const topNotes = (vault.cornellNotes || []).slice(0, 6);
+              const pinnedLaws = v8.lawsOfWisdom.filter((l) => l.pinned);
+              const topQuotes = BUILTIN_QUOTES.slice(0, 6);
+
+              const downloadSurvivalHtml = () => {
+                SoundFX.chime();
+                const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Harun Emergency Offline Survival Pack — ${escapeHTML(todayStr)}</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #06080F; color: #E2E8F0; margin: 0; padding: 28px; line-height: 1.5; }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  h1 { color: #00F0FF; margin-bottom: 4px; }
+  .meta { color: #94A3B8; font-size: 13px; margin-bottom: 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+  .card { background: #0F172A; border: 1px solid rgba(255,255,255,0.14); border-radius: 16px; padding: 16px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 10px 0; font-size: 15px; color: #F5B041; }
+  .item { padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 13px; }
+  .item:last-child { border-bottom: none; }
+  .mono { font-family: ui-monospace, monospace; color: #00F0FF; }
+  @media print { body { background: #fff; color: #000; } .card { background: #fff; border-color: #cbd5e1; } h1, .mono { color: #0f172a; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>${escapeHTML(vault.settings.siteTitle)} — Offline Survival Pack</h1>
+  <div class="meta">Owner: ${escapeHTML(user?.fullName || 'Harun')} · Snapshot Date: ${escapeHTML(todayStr)} · Shashemene (EAT)</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Emergency ICE Medical &amp; Contacts</h2>
+      <div class="item"><strong>Blood Type:</strong> <span class="mono">${escapeHTML(v8.iceMedical.bloodType)}</span></div>
+      <div class="item"><strong>Hospital:</strong> ${escapeHTML(v8.iceMedical.emergencyHospital)}</div>
+      <div class="item"><strong>Doctor Phone:</strong> <span class="mono">${escapeHTML(v8.iceMedical.doctorPhone)}</span></div>
+      <div class="item"><strong>Allergies:</strong> ${escapeHTML(v8.iceMedical.allergies)}</div>
+      ${(vault.mirror.iceContacts || [])
+        .map((c) => `<div class="item"><strong>${escapeHTML(c.name)} (${escapeHTML(c.relation)}):</strong> <span class="mono">${escapeHTML(c.phone)}</span></div>`)
+        .join('')}
+    </div>
+
+    <div class="card">
+      <h2>Shashemene (EAT) Salah Schedule</h2>
+      ${prayers
+        .map((p) => `<div class="item"><strong>${escapeHTML(p.name)}:</strong> <span class="mono">${escapeHTML(p.time24)}</span></div>`)
+        .join('')}
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Pinned Laws of Wisdom &amp; Playbook</h2>
+    ${pinnedLaws
+      .map((l) => `<div class="item"><strong>[${escapeHTML(l.category)}]</strong> ${escapeHTML(l.rule)}</div>`)
+      .join('')}
+    ${(vault.mirror.playbookCodex || [])
+      .slice(0, 5)
+      .map((r) => `<div class="item">• ${escapeHTML(r)}</div>`)
+      .join('')}
+  </div>
+
+  <div class="card">
+    <h2>Pinned Cornell Study Cheat-Sheets</h2>
+    ${topNotes
+      .map(
+        (n) =>
+          `<div class="item"><strong>${escapeHTML(n.subject)} — ${escapeHTML(n.title)}</strong><br/><em>Cues:</em> ${escapeHTML(
+            n.cues
+          )}<br/><em>Summary:</em> ${escapeHTML(n.summary)}</div>`
+      )
+      .join('')}
+  </div>
+
+  <div class="card">
+    <h2>Anchor Quotes</h2>
+    ${topQuotes
+      .map((q) => `<div class="item">“${escapeHTML(q.text)}” — <em>${escapeHTML(q.author)}</em></div>`)
+      .join('')}
+  </div>
+</div>
+</body>
+</html>`;
+                const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `harun-survival-pack-${todayStr}.html`;
+                a.click();
+                URL.revokeObjectURL(url);
+                setMergeMsg('Downloaded standalone Offline Survival Pack HTML snapshot.');
+              };
+
+              return (
+                <div
+                  id="v8_survival_pack_modal"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="Emergency Offline Survival Pack"
+                  className="fixed inset-0 z-[115] bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+                >
+                  <div className="w-full max-w-3xl glass-panel rounded-3xl p-5 sm:p-6 border border-[#00F0FF]/35 max-h-[90vh] overflow-y-auto space-y-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
+                          <Sparkles className="w-5 h-5 text-[#F5B041]" /> Emergency Offline Survival Pack ({todayStr})
+                        </h3>
+                        <p className="text-xs text-slate-400">
+                          Instant standalone snapshot compiling Cornell summaries, Shashemene Salah times, ICE medical profile, and pinned Laws of Wisdom.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSurvivalPackOpen(false)}
+                        aria-label="Close Survival Pack"
+                        className="min-w-[40px] min-h-[40px] rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 flex items-center justify-center cursor-pointer"
+                      >
+                        <X className="w-5 h-5" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                      <div className="p-3.5 rounded-2xl bg-black/45 border border-white/10 space-y-1.5">
+                        <div className="font-bold text-rose-300">ICE Medical &amp; Family Contacts</div>
+                        <div className="text-slate-200">Blood: <span className="font-mono text-white">{v8.iceMedical.bloodType}</span> · {v8.iceMedical.emergencyHospital}</div>
+                        <div className="text-slate-400">Allergies: {v8.iceMedical.allergies} · Dr: {v8.iceMedical.doctorPhone}</div>
+                        {(vault.mirror.iceContacts || []).slice(0, 3).map((ic) => (
+                          <div key={ic.id} className="text-slate-300">{ic.name} ({ic.relation}): <span className="font-mono text-[#00F0FF]">{ic.phone}</span></div>
+                        ))}
+                      </div>
+                      <div className="p-3.5 rounded-2xl bg-black/45 border border-white/10 space-y-1.5">
+                        <div className="font-bold text-emerald-300">Today&apos;s Shashemene (EAT) Salah Times</div>
+                        {prayers.map((p) => (
+                          <div key={p.name} className="flex justify-between text-slate-200">
+                            <span>{p.name}</span>
+                            <span className="font-mono text-[#00F0FF]">{p.time24}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 rounded-2xl bg-black/45 border border-white/10 space-y-1.5 text-xs">
+                      <div className="font-bold text-[#F5B041]">Pinned Laws of Wisdom ({pinnedLaws.length}) &amp; Cornell Summaries ({topNotes.length})</div>
+                      {pinnedLaws.slice(0, 4).map((l) => (
+                        <div key={l.id} className="text-slate-200">• [{l.category}] {l.rule}</div>
+                      ))}
+                      {topNotes.slice(0, 3).map((n) => (
+                        <div key={n.id} className="text-slate-300">• <strong>{n.subject}:</strong> {n.title} — {n.summary}</div>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={downloadSurvivalHtml}
+                        className="min-h-[44px] px-5 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" /> Download Offline HTML Pack
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => window.print()}
+                        className="min-h-[44px] px-5 rounded-xl bg-white/10 hover:bg-white/15 text-white font-bold text-xs flex items-center gap-2 cursor-pointer"
+                      >
+                        <Printer className="w-4 h-4" /> Print Snapshot
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* 1-Click Offline Media & Vault Status Report */}
             <div className="glass-panel rounded-2xl p-6 border border-[#00F0FF]/25 space-y-4">
@@ -783,10 +1069,7 @@ export const SettingsView: React.FC = () => {
                   const f = e.target.files?.[0];
                   e.target.value = '';
                   if (f) {
-                    handleImageFile(f, (url) => {
-                      updateSetting('customWallpaperUrl', url);
-                      updateSetting('wallpaperId', 'custom');
-                    });
+                    handleWallpaperUpload(f);
                   }
                 }}
               />

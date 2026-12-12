@@ -2,6 +2,8 @@ import {
   DashboardWidgetId,
   FeaturesV6State,
   FeaturesV7State,
+  FeaturesV8State,
+  FeaturesV9State,
   QuoteItem,
   SubjectRecord,
   VaultData,
@@ -79,6 +81,220 @@ export function createDefaultFeaturesV7(dateStr?: string): FeaturesV7State {
     upcomingExams: [],
     sideHustles: [],
     weeklyDigests: [],
+  };
+}
+
+export function getDisciplineRank(level: number, xp = 0): {
+  level: number;
+  title: 'Seeker' | 'Builder' | 'Architect' | 'Master';
+  nextRankTitle: string;
+  nextRankLevel: number;
+  xpIntoLevel: number;
+  xpNeededForNext: number;
+} {
+  const safeLevel = Math.max(1, Math.floor(level));
+  const title =
+    safeLevel >= 50
+      ? 'Master'
+      : safeLevel >= 25
+      ? 'Architect'
+      : safeLevel >= 10
+      ? 'Builder'
+      : 'Seeker';
+  const nextRankLevel = safeLevel >= 50 ? 100 : safeLevel >= 25 ? 50 : safeLevel >= 10 ? 25 : 10;
+  const nextRankTitle =
+    safeLevel >= 50 ? 'Grand Master' : safeLevel >= 25 ? 'Master' : safeLevel >= 10 ? 'Architect' : 'Builder';
+  const xpIntoLevel = Math.max(0, xp % 250);
+  const xpNeededForNext = Math.max(0, 250 - xpIntoLevel);
+  return {
+    level: safeLevel,
+    title,
+    nextRankTitle,
+    nextRankLevel,
+    xpIntoLevel,
+    xpNeededForNext,
+  };
+}
+
+export function createDefaultFeaturesV8(dateStr?: string): FeaturesV8State {
+  const today = dateStr || new Date().toISOString().slice(0, 10);
+  return {
+    iceMedical: {
+      bloodType: 'O+',
+      allergies: 'None reported',
+      medicalNotes: 'No chronic conditions logged.',
+      emergencyHospital: 'Shashemene Referral Hospital',
+      doctorPhone: '+251 46 110 XXXX',
+    },
+    bookMeta: {
+      bk1: {
+        dailyPacePages: 15,
+        lessons: [
+          'Schedule uninterrupted deep work blocks with clear start and stop boundaries.',
+          'Guard attention ruthlessly from shallow social notifications.',
+          'Measure output in completed problem sets rather than hours seated.',
+        ],
+      },
+    },
+    familyContacts: [
+      {
+        id: 'fc_mother',
+        name: 'Mother',
+        relation: 'Mother',
+        birthday: '05-14',
+        promisesMade: 'Call/check in daily, keep grades strong, and assist with household needs.',
+        lastCheckedInDate: today,
+        notes: 'Primary family anchor & daily dua.',
+      },
+    ],
+    lawsOfWisdom: [
+      {
+        id: 'low_1',
+        category: 'Study',
+        rule: 'Understand the core derivation before memorizing formulas; review every mistake within 24 hours.',
+        pinned: true,
+        date: today,
+      },
+      {
+        id: 'low_2',
+        category: 'Money',
+        rule: 'Track every single birr and let daily safe-to-spend govern impulse wants.',
+        pinned: true,
+        date: today,
+      },
+      {
+        id: 'low_3',
+        category: 'Self-Control',
+        rule: 'When tired or tempted, run a 10-minute reset instead of breaking a promise to yourself.',
+        pinned: true,
+        date: today,
+      },
+      {
+        id: 'low_4',
+        category: 'Trust',
+        rule: 'Speak less, verify commitments, and treat kept promises as non-negotiable honor.',
+        pinned: false,
+        date: today,
+      },
+    ],
+    groupSplits: [],
+    challenges: [
+      {
+        id: 'ch_fajr_30',
+        title: '30-Day Fajr & Golden Hour Discipline',
+        category: 'Ibada',
+        startDate: today,
+        checkedDays: [1, 2, 3],
+        shieldUsedDay: null,
+        streakShieldAvailable: true,
+      },
+      {
+        id: 'ch_deep_study_30',
+        title: '30-Day 90-Min Deep Work Sprint',
+        category: 'Study',
+        startDate: today,
+        checkedDays: [1, 2],
+        shieldUsedDay: null,
+        streakShieldAvailable: true,
+      },
+    ],
+    decisions: [],
+    skillTree: [
+      {
+        id: 'st_webdev',
+        name: 'Full-Stack Web Engineering',
+        pillar: 'Web Development',
+        hoursPracticed: 14,
+        targetHours: 40,
+        subSkills: [
+          { id: 'sw_1', label: 'TypeScript Strict Modeling', unlocked: true },
+          { id: 'sw_2', label: 'React Architecture & State', unlocked: true },
+          { id: 'sw_3', label: 'Offline Storage & Cryptography', unlocked: false },
+        ],
+        nextMilestone: 'Ship 2 offline-first TypeScript apps',
+      },
+      {
+        id: 'st_ai',
+        name: 'AI Prompting & Reasoning Systems',
+        pillar: 'AI Prompting',
+        hoursPracticed: 8,
+        targetHours: 25,
+        subSkills: [
+          { id: 'sa_1', label: 'Structured Study Synthesis', unlocked: true },
+          { id: 'sa_2', label: 'Viva Simulation & Auditing', unlocked: false },
+        ],
+        nextMilestone: 'Build custom exam rubric prompts',
+      },
+      {
+        id: 'st_eng',
+        name: 'Academic English Fluency',
+        pillar: 'English Fluency',
+        hoursPracticed: 12,
+        targetHours: 30,
+        subSkills: [
+          { id: 'se_1', label: 'Analytical Essay Structure', unlocked: true },
+          { id: 'se_2', label: 'Precision Vocabulary (300+ terms)', unlocked: false },
+        ],
+        nextMilestone: 'Hit 92%+ in English Composition',
+      },
+      {
+        id: 'st_speak',
+        name: 'Public Speaking & Oral Viva',
+        pillar: 'Public Speaking',
+        hoursPracticed: 6,
+        targetHours: 20,
+        subSkills: [
+          { id: 'sp_1', label: 'Calm Pacing & Eye Contact', unlocked: true },
+          { id: 'sp_2', label: 'Zero-Filler Extempore Answer', unlocked: false },
+        ],
+        nextMilestone: 'Score 90%+ on 5 consecutive Oral Vivas',
+      },
+      {
+        id: 'st_fin',
+        name: 'Personal Cashflow & Saving',
+        pillar: 'Financial Discipline',
+        hoursPracticed: 9,
+        targetHours: 25,
+        subSkills: [
+          { id: 'sf_1', label: 'Daily Safe-to-Spend Tracking', unlocked: true },
+          { id: 'sf_2', label: 'Emergency Cushion Milestone', unlocked: false },
+        ],
+        nextMilestone: 'Maintain 30 days under daily budget',
+      },
+      {
+        id: 'st_lead',
+        name: 'Character & Self-Leadership',
+        pillar: 'Leadership',
+        hoursPracticed: 11,
+        targetHours: 30,
+        subSkills: [
+          { id: 'sl_1', label: 'Family Care Reliability', unlocked: true },
+          { id: 'sl_2', label: 'Group Accountability Ownership', unlocked: false },
+        ],
+        nextMilestone: 'Reach Discipline Rank Builder (Lvl 10)',
+      },
+    ],
+    brainDumps: [],
+    examSimulator: {
+      subjectId: 'math',
+      upcomingWeight: 40,
+      targetFinalScore: 95,
+    },
+    lastCelebratedRankLevel: 1,
+    morningLockDate: '',
+    morningLockedAt: '',
+  };
+}
+
+export function createDefaultFeaturesV9(): FeaturesV9State {
+  return {
+    pinnedWidgets: [
+      { instanceId: 'v9p_1', engineId: 'eat_clock_calendar', skinId: 'cyber_cyan', size: '1x1' },
+      { instanceId: 'v9p_2', engineId: 'next_salah_countdown', skinId: 'emerald_spiritual', size: '1x1' },
+      { instanceId: 'v9p_3', engineId: 'semester_pulse', skinId: 'obsidian_glass', size: '1x1' },
+      { instanceId: 'v9p_4', engineId: 'safe_to_spend_daily', skinId: 'royal_gold', size: '1x1' },
+    ],
+    customBrandProducts: [],
   };
 }
 
@@ -560,6 +776,7 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
         supabaseUrl: '',
         supabaseAnonKey: '',
         cloudinaryCloudName: '',
+        cloudinaryUploadPreset: '',
         customStreamProxyUrl: '',
       },
       autoExtendCloud: {
@@ -667,6 +884,8 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
     ],
     featuresV6: createDefaultFeaturesV6(today),
     featuresV7: createDefaultFeaturesV7(today),
+    featuresV8: createDefaultFeaturesV8(today),
+    featuresV9: createDefaultFeaturesV9(),
     settings: {
       siteTitle: 'Harun Personal Assistant',
       siteTagline: 'Private Life OS, Voice AI & Executive Manager',
@@ -723,7 +942,13 @@ export function migrateVaultSchema(raw: Partial<VaultData>): VaultData {
     finance: {
       ...base.finance,
       ...(raw.finance || {}),
-      cloudConnectors: { ...base.finance.cloudConnectors, ...(raw.finance?.cloudConnectors || {}) },
+      cloudConnectors: (() => {
+        const merged = { ...base.finance.cloudConnectors, ...(raw.finance?.cloudConnectors || {}) };
+        if (!merged.cloudinaryUploadPreset && merged.cloudinaryCloudName?.trim() === 'v42alfbj') {
+          merged.cloudinaryUploadPreset = 'harun_vault';
+        }
+        return merged;
+      })(),
       autoExtendCloud: { ...base.finance.autoExtendCloud, ...(raw.finance?.autoExtendCloud || {}) },
     },
     shadowVault: { ...base.shadowVault, ...(raw.shadowVault || {}) },
@@ -778,9 +1003,46 @@ export function migrateVaultSchema(raw: Partial<VaultData>): VaultData {
       sideHustles: Array.isArray(rawV7?.sideHustles) ? rawV7!.sideHustles : [],
       weeklyDigests: Array.isArray(rawV7?.weeklyDigests) ? rawV7!.weeklyDigests : [],
     },
+    featuresV8: (() => {
+      const defV8 = createDefaultFeaturesV8();
+      const rawV8 = raw.featuresV8;
+      if (!rawV8) return defV8;
+      return {
+        ...defV8,
+        ...rawV8,
+        iceMedical: { ...defV8.iceMedical, ...(rawV8.iceMedical || {}) },
+        bookMeta: rawV8.bookMeta && typeof rawV8.bookMeta === 'object' ? { ...defV8.bookMeta, ...rawV8.bookMeta } : defV8.bookMeta,
+        familyContacts: Array.isArray(rawV8.familyContacts) ? rawV8.familyContacts : defV8.familyContacts,
+        lawsOfWisdom: Array.isArray(rawV8.lawsOfWisdom) ? rawV8.lawsOfWisdom : defV8.lawsOfWisdom,
+        groupSplits: Array.isArray(rawV8.groupSplits) ? rawV8.groupSplits : [],
+        challenges: Array.isArray(rawV8.challenges) ? rawV8.challenges : defV8.challenges,
+        decisions: Array.isArray(rawV8.decisions) ? rawV8.decisions : [],
+        skillTree: Array.isArray(rawV8.skillTree) && rawV8.skillTree.length > 0 ? rawV8.skillTree : defV8.skillTree,
+        brainDumps: Array.isArray(rawV8.brainDumps) ? rawV8.brainDumps : [],
+        examSimulator: { ...defV8.examSimulator, ...(rawV8.examSimulator || {}) },
+        lastCelebratedRankLevel:
+          typeof rawV8.lastCelebratedRankLevel === 'number' && Number.isFinite(rawV8.lastCelebratedRankLevel)
+            ? rawV8.lastCelebratedRankLevel
+            : 1,
+      };
+    })(),
+    featuresV9: (() => {
+      const defV9 = createDefaultFeaturesV9();
+      const rawV9 = raw.featuresV9;
+      if (!rawV9) return defV9;
+      return {
+        pinnedWidgets: Array.isArray(rawV9.pinnedWidgets) ? rawV9.pinnedWidgets : defV9.pinnedWidgets,
+        customBrandProducts: Array.isArray(rawV9.customBrandProducts) ? rawV9.customBrandProducts : [],
+      };
+    })(),
     settings: { ...base.settings, ...(raw.settings || {}) },
     security: {
       bannedDevices: Array.isArray(raw.security?.bannedDevices) ? raw.security.bannedDevices : [],
+      ...(raw.security?.vaultRoleBinding &&
+      typeof raw.security.vaultRoleBinding.accountId === 'string' &&
+      (raw.security.vaultRoleBinding.role === 'owner' || raw.security.vaultRoleBinding.role === 'member')
+        ? { vaultRoleBinding: raw.security.vaultRoleBinding }
+        : {}),
     },
   };
 }

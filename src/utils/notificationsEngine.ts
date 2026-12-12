@@ -212,6 +212,33 @@ export function generateSmartNotifications(params: {
     }
   }
 
+  // 6. Vital Documents <= 30-Day Expiry Warnings (V8)
+  const todayStartMs = new Date(`${todayStr}T00:00:00`).getTime();
+  for (const doc of vault.mirror.vitalDocs || []) {
+    if (!doc.expiryDate) continue;
+    const expMs = new Date(`${doc.expiryDate}T00:00:00`).getTime();
+    if (Number.isNaN(expMs)) continue;
+    const daysLeft = Math.ceil((expMs - todayStartMs) / 86400000);
+    if (daysLeft <= 30) {
+      const id = `vital_doc_${doc.id}_${daysLeft <= 0 ? 'expired' : '30d'}`;
+      if (!isSnoozed(id)) {
+        items.push({
+          id,
+          category: 'admin',
+          severity: daysLeft <= 7 ? 'urgent' : 'warning',
+          title:
+            daysLeft <= 0
+              ? `Vital Doc Expired: ${doc.name}`
+              : `Vital Doc Expiring in ${daysLeft}d: ${doc.name}`,
+          body: `Expiry date ${doc.expiryDate}. Renew promptly in Family & Vital Docs.`,
+          targetView: 'mirror',
+          timeLabel: daysLeft <= 0 ? 'Expired' : `${daysLeft}d left`,
+          read: readSet.has(id),
+        });
+      }
+    }
+  }
+
   const severityOrder = { urgent: 0, warning: 1, celebration: 2, info: 3 };
   return items.sort((a, b) => Number(a.read) - Number(b.read) || severityOrder[a.severity] - severityOrder[b.severity]);
 }

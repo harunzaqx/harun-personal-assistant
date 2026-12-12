@@ -6,7 +6,10 @@ import {
   Download,
   Film,
   GraduationCap,
+  Inbox,
+  Layers,
   LayoutDashboard,
+  LayoutGrid,
   Lock,
   Menu,
   MessageSquareQuote,
@@ -46,6 +49,9 @@ import { FinanceStorageView } from './views/FinanceStorageView';
 import { WhatTheySayView } from './views/WhatTheySayView';
 import { HaveToBuyView } from './views/HaveToBuyView';
 import { SettingsView } from './views/SettingsView';
+import { WidgetsStudioView } from './views/WidgetsStudioView';
+import { BrandCollectionView } from './views/BrandCollectionView';
+import { BrainDumpQuickModal } from './components/BrainDumpQuickModal';
 import { ViewId } from './types/vault';
 import { SoundFX } from './utils/soundfx';
 import { usePWAInstall } from './hooks/usePWAInstall';
@@ -62,6 +68,8 @@ const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: React.ComponentType<{ 
   { id: 'discovery', label: 'For You & Quotes', icon: Compass },
   { id: 'mirror', label: 'Mirror & Vaults', icon: ShieldCheck },
   { id: 'finance', label: 'Budget & Cloud', icon: Wallet },
+  { id: 'widgets_studio', label: 'Widgets Studio', icon: LayoutGrid },
+  { id: 'brand_collection', label: 'Brand Collection', icon: Layers },
   { id: 'settings', label: 'Customizer', icon: Settings },
 ];
 
@@ -86,8 +94,18 @@ const LifeOSShell: React.FC = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [brainDumpOpen, setBrainDumpOpen] = useState(false);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  useEffect(() => {
+    if (brainDumpOpen) {
+      registerBackHandler('brain_dump_modal', () => setBrainDumpOpen(false));
+    } else {
+      unregisterBackHandler('brain_dump_modal');
+    }
+    return () => unregisterBackHandler('brain_dump_modal');
+  }, [brainDumpOpen, registerBackHandler, unregisterBackHandler]);
 
   useEffect(() => {
     if (mobileMenuOpen) {
@@ -134,6 +152,18 @@ const LifeOSShell: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
+
+  useEffect(() => {
+    const locked = !vault || !user;
+    if (locked) {
+      document.body.classList.add('lifeos-print-blocked');
+    } else {
+      document.body.classList.remove('lifeos-print-blocked');
+    }
+    return () => {
+      document.body.classList.remove('lifeos-print-blocked');
+    };
+  }, [user, vault]);
 
   if (!vault || !user) {
     return <AuthGate />;
@@ -229,6 +259,20 @@ const LifeOSShell: React.FC = () => {
             <span className="hidden sm:inline">Active</span>
           </button>
 
+          <button
+            type="button"
+            id="v8_brain_dump_btn"
+            onClick={() => {
+              SoundFX.click();
+              setBrainDumpOpen(true);
+            }}
+            title="Brain Dump Auto-Sorter"
+            className="min-w-[40px] min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-[#00F0FF]/12 hover:bg-[#00F0FF]/20 border border-[#00F0FF]/35 text-[#00F0FF] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition"
+          >
+            <Inbox className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden md:inline">Brain Dump</span>
+          </button>
+
           <NotificationCenter />
 
           <button
@@ -311,8 +355,10 @@ const LifeOSShell: React.FC = () => {
           {activeView === 'discovery' && <DiscoveryView />}
           {activeView === 'mirror' && <LifeMirrorView />}
           {activeView === 'finance' && <FinanceStorageView />}
+          {activeView === 'widgets_studio' && <WidgetsStudioView />}
+          {activeView === 'brand_collection' && <BrandCollectionView />}
           {activeView === 'settings' && <SettingsView />}
-          {activeView === 'admin' && <AdminPanel />}
+          {activeView === 'admin' && user.role === 'owner' && <AdminPanel />}
         </div>
       </main>
 
@@ -411,6 +457,7 @@ const LifeOSShell: React.FC = () => {
       )}
 
       <CommandPalette open={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} />
+      <BrainDumpQuickModal open={brainDumpOpen} onClose={() => setBrainDumpOpen(false)} />
       <FloatingAIOrb />
       <MiniPlayer />
     </div>

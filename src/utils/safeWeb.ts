@@ -7,12 +7,56 @@ export function safeStorageGet(key: string): string | null {
   }
 }
 
-export function safeStorageSet(key: string, value: string): boolean {
+const EVICTABLE_CACHE_PREFIXES = ['art_sig_', 'lyrics_sig_', 'lyrics_', 'vid_pos_'];
+
+export function evictNonCriticalCaches(): number {
+  let removed = 0;
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 0;
+    const keys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && EVICTABLE_CACHE_PREFIXES.some((p) => k.startsWith(p))) {
+        keys.push(k);
+      }
+    }
+    for (const k of keys) {
+      window.localStorage.removeItem(k);
+      removed += 1;
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return removed;
+}
+
+export function safeStorageSet(
+  key: string,
+  value: string,
+  opts?: { evictCachesOnQuota?: boolean }
+): boolean {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return false;
     window.localStorage.setItem(key, value);
     return true;
-  } catch {
+  } catch (err) {
+    const isQuota =
+      err instanceof DOMException &&
+      (err.name === 'QuotaExceededError' ||
+        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        err.code === 22 ||
+        err.code === 1014);
+    if (isQuota && opts?.evictCachesOnQuota) {
+      const freed = evictNonCriticalCaches();
+      if (freed > 0) {
+        try {
+          window.localStorage.setItem(key, value);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
     return false;
   }
 }

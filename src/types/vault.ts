@@ -11,6 +11,8 @@ export type ViewId =
   | 'what_they_say'
   | 'have_to_buy'
   | 'settings'
+  | 'widgets_studio'
+  | 'brand_collection'
   | 'admin';
 
 export interface UserProfile {
@@ -51,8 +53,16 @@ export interface BannedDeviceEntry {
   reason: string;
 }
 
+export interface VaultRoleBinding {
+  accountId: string;
+  role: 'owner' | 'member';
+  emailHash: string;
+  boundAt: string;
+}
+
 export interface SecurityVaultState {
   bannedDevices: BannedDeviceEntry[];
+  vaultRoleBinding?: VaultRoleBinding;
 }
 
 export type AssessmentReason =
@@ -208,6 +218,8 @@ export interface TrackItem {
   isLocal?: boolean;
   lrcLyrics?: string;
   signature?: string;
+  cloudUrl?: string;
+  cloudBytes?: number;
 }
 
 export interface VocalRegion {
@@ -241,6 +253,9 @@ export interface OfflineAudioTrackMeta {
   sizeBytes: number;
   mimeType: string;
   artwork?: string;
+  cloudUrl?: string;
+  cloudBytes?: number;
+  cloudPublicId?: string;
 }
 
 export interface MusicPlaylist {
@@ -365,7 +380,12 @@ export interface FinanceState {
     supabaseUrl: string;
     supabaseAnonKey: string;
     cloudinaryCloudName: string;
+    cloudinaryUploadPreset?: string;
     customStreamProxyUrl: string;
+    lastTestedAt?: string;
+    lastTestSummary?: string;
+    cloudinaryReady?: boolean;
+    supabaseReady?: boolean;
   };
   autoExtendCloud: {
     enabled: boolean;
@@ -420,6 +440,9 @@ export interface SavedMoment {
   title: string;
   caption: string;
   imageDataUrl: string;
+  cloudUrl?: string;
+  cloudBytes?: number;
+  cloudPublicId?: string;
   date: string;
 }
 
@@ -478,6 +501,8 @@ export interface SettingsState {
   performanceMode: '60fps' | 'balanced' | 'low-data';
   wallpaperId: WallpaperId;
   customWallpaperUrl: string;
+  customWallpaperBytes?: number;
+  customWallpaperPublicId?: string;
   wallpaperSpeed?: number; // 0.25 - 2.0
   wallpaperIntensity?: number; // 10 - 100
   wallpaperDim?: number; // 0 - 85
@@ -688,6 +713,175 @@ export interface FeaturesV7State {
   weeklyDigests: WeeklyDigestEntry[];
 }
 
+export type LawOfWisdomCategory = 'Study' | 'Money' | 'Self-Control' | 'Trust';
+
+export interface LawOfWisdomV8 {
+  id: string;
+  category: LawOfWisdomCategory;
+  rule: string;
+  pinned: boolean;
+  date: string;
+}
+
+export interface BookMetaV8 {
+  dailyPacePages: number;
+  lessons: string[];
+}
+
+export interface FamilyCareContactV8 {
+  id: string;
+  name: string;
+  relation: 'Mother' | 'Father' | 'Sibling' | 'Friend' | 'Mentor';
+  birthday: string;
+  promisesMade: string;
+  lastCheckedInDate: string;
+  notes: string;
+}
+
+export interface IceMedicalProfileV8 {
+  bloodType: string;
+  allergies: string;
+  medicalNotes: string;
+  emergencyHospital: string;
+  doctorPhone: string;
+}
+
+export interface GroupExpenseSplitV8 {
+  id: string;
+  title: string;
+  date: string;
+  participants: Array<{ name: string; paidEtb: number; shareEtb: number }>;
+  settled: boolean;
+  syncedToLedger: boolean;
+}
+
+export interface HabitChallengeV8 {
+  id: string;
+  title: string;
+  category: 'Ibada' | 'Study' | 'Finance' | 'Health' | 'Discipline';
+  startDate: string;
+  checkedDays: number[]; // 1..30
+  shieldUsedDay: number | null;
+  streakShieldAvailable: boolean;
+}
+
+export interface DecisionOptionV8 {
+  id: string;
+  name: string;
+  pros: string;
+  cons: string;
+  impactScore: number; // 1..10
+  costScore: number; // 1..10 (10 = affordable/high value)
+  timeScore: number; // 1..10 (10 = efficient time ROI)
+  alignmentScore: number; // 1..10
+}
+
+export interface DecisionMatrixEntryV8 {
+  id: string;
+  title: string;
+  options: DecisionOptionV8[];
+  spruceOpinion?: string;
+  createdAt: string;
+}
+
+export interface SkillTreeNodeV8 {
+  id: string;
+  name: string;
+  pillar:
+    | 'Web Development'
+    | 'AI Prompting'
+    | 'English Fluency'
+    | 'Public Speaking'
+    | 'Financial Discipline'
+    | 'Leadership';
+  hoursPracticed: number;
+  targetHours: number;
+  subSkills: Array<{ id: string; label: string; unlocked: boolean }>;
+  nextMilestone: string;
+}
+
+export interface BrainDumpLogV8 {
+  id: string;
+  rawText: string;
+  organizedCount: number;
+  createdAt: string;
+}
+
+export interface ExamSimulatorConfigV8 {
+  subjectId: string;
+  upcomingWeight: number;
+  targetFinalScore: number;
+}
+
+export interface FeaturesV8State {
+  iceMedical: IceMedicalProfileV8;
+  bookMeta: Record<string, BookMetaV8>;
+  familyContacts: FamilyCareContactV8[];
+  lawsOfWisdom: LawOfWisdomV8[];
+  groupSplits: GroupExpenseSplitV8[];
+  challenges: HabitChallengeV8[];
+  decisions: DecisionMatrixEntryV8[];
+  skillTree: SkillTreeNodeV8[];
+  brainDumps: BrainDumpLogV8[];
+  examSimulator: ExamSimulatorConfigV8;
+  lastCelebratedRankLevel: number;
+  morningLockDate: string;
+  morningLockedAt?: string;
+}
+
+export type WidgetEngineIdV9 =
+  | 'eat_clock_calendar'
+  | 'semester_pulse'
+  | 'subject_gpa_meter'
+  | 'next_exam_guard'
+  | 'cornell_flashcard_prompt'
+  | 'next_salah_countdown'
+  | 'golden_hour_barakah'
+  | 'digital_tasbih_tap'
+  | 'safe_to_spend_daily'
+  | 'have_to_buy_progress'
+  | 'music_lyrics_line'
+  | 'spruce_instant_ask'
+  | 'hydration_counter'
+  | 'xp_rank_habit_ring'
+  | 'family_care_pulse';
+
+export type WidgetSkinIdV9 =
+  | 'obsidian_glass'
+  | 'cyber_cyan'
+  | 'royal_gold'
+  | 'emerald_spiritual'
+  | 'minimal_matte'
+  | 'holographic_grad'
+  | 'retro_terminal'
+  | 'compact_pill';
+
+export type WidgetSizeV9 = '1x1' | '2x1' | '2x2';
+
+export interface PinnedWidgetV9 {
+  instanceId: string;
+  engineId: WidgetEngineIdV9;
+  skinId: WidgetSkinIdV9;
+  size: WidgetSizeV9;
+}
+
+export interface CustomBrandProductV9 {
+  id: string;
+  slug: string;
+  title: string;
+  tagline: string;
+  description: string;
+  category: string;
+  liveUrl: string;
+  accentHex: string;
+  createdAt: string;
+}
+
+export interface FeaturesV9State {
+  pinnedWidgets: PinnedWidgetV9[];
+  customBrandProducts: CustomBrandProductV9[];
+}
+
 export interface VaultData {
   schemaVersion: number;
   lastBackupAt: string;
@@ -727,6 +921,8 @@ export interface VaultData {
   haveToBuy: HaveToBuyItem[];
   featuresV6?: FeaturesV6State;
   featuresV7?: FeaturesV7State;
+  featuresV8?: FeaturesV8State;
+  featuresV9?: FeaturesV9State;
   settings: SettingsState;
   security?: SecurityVaultState;
 }

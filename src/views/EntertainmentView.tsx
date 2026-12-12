@@ -16,6 +16,7 @@ import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
+import { sanitizeMediaUrl } from '../utils/sanitize';
 
 const PIANO_NOTES = [
   { label: 'C4', freq: 261.63 },
@@ -263,7 +264,13 @@ export const EntertainmentView: React.FC = () => {
                 onClick={() => {
                   const trimmed = vidUrlInput.trim();
                   if (!trimmed) return;
-                  setActiveVideo({ src: trimmed, title: 'Direct Stream' });
+                  const safeUrl = sanitizeMediaUrl(trimmed);
+                  if (!safeUrl) {
+                    setVidError('Invalid or unsafe stream URL. Only http://, https://, or blob: video URLs are allowed.');
+                    return;
+                  }
+                  setVidError('');
+                  setActiveVideo({ src: safeUrl, title: 'Direct Stream' });
                 }}
                 className="min-h-[44px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer shrink-0"
               >

@@ -125,6 +125,20 @@
   .block-print-vault {
     display: none !important;
   }
+  body.lifeos-print-blocked *,
+  body.lifeos-vault-print-blocked * {
+    display: none !important;
+  }
+  body.lifeos-print-blocked::before,
+  body.lifeos-vault-print-blocked::before {
+    content: "Printing is strictly blocked while the Vault is locked or while protected secrets are open.";
+    display: block;
+    padding: 32px;
+    font-family: system-ui, sans-serif;
+    font-size: 14px;
+    font-weight: 700;
+    color: #0F172A;
+  }
 }
 
 @keyframes spinSlow {

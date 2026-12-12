@@ -9,6 +9,9 @@ export interface OfflineAudioRecord {
   sizeBytes: number;
   mimeType: string;
   artwork?: string;
+  cloudUrl?: string;
+  cloudBytes?: number;
+  cloudPublicId?: string;
   blob: Blob;
 }
 
@@ -23,6 +26,9 @@ export interface OfflineAudioListItem {
   sizeBytes: number;
   mimeType: string;
   artwork?: string;
+  cloudUrl?: string;
+  cloudBytes?: number;
+  cloudPublicId?: string;
 }
 
 export interface OfflineAudioStats {
@@ -68,20 +74,44 @@ function openAudioDB(): Promise<IDBDatabase> {
   });
 }
 
-export async function saveAudioRecordToIDB(record: OfflineAudioRecord): Promise<boolean> {
+export interface SaveAudioDetailedResult {
+  ok: boolean;
+  quotaExceeded: boolean;
+  error?: string;
+}
+
+export async function saveAudioRecordDetailed(record: OfflineAudioRecord): Promise<SaveAudioDetailedResult> {
   let db: IDBDatabase | null = null;
   try {
     db = await openAudioDB();
-    return await new Promise<boolean>((resolve) => {
+    return await new Promise<SaveAudioDetailedResult>((resolve) => {
       const tx = db!.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       store.put(record);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
+      tx.oncomplete = () => resolve({ ok: true, quotaExceeded: false });
+      const onFail = () => {
+        const err = tx.error;
+        const isQuota = Boolean(
+          err && (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED')
+        );
+        resolve({
+          ok: false,
+          quotaExceeded: isQuota,
+          error: err?.message || 'Failed to save audio file in offline IndexedDB.',
+        });
+      };
+      tx.onerror = onFail;
+      tx.onabort = onFail;
     });
-  } catch {
-    return false;
+  } catch (err) {
+    const isQuota =
+      err instanceof DOMException &&
+      (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+    return {
+      ok: false,
+      quotaExceeded: isQuota,
+      error: err instanceof Error ? err.message : 'IndexedDB write error.',
+    };
   } finally {
     try {
       db?.close();
@@ -89,6 +119,11 @@ export async function saveAudioRecordToIDB(record: OfflineAudioRecord): Promise<
       // ignore close error
     }
   }
+}
+
+export async function saveAudioRecordToIDB(record: OfflineAudioRecord): Promise<boolean> {
+  const res = await saveAudioRecordDetailed(record);
+  return res.ok;
 }
 
 export async function getAllAudioRecordsFromIDB(): Promise<OfflineAudioRecord[]> {
@@ -197,6 +232,43 @@ export async function updateAudioArtworkInIDB(id: string, artwork: string): Prom
   }
 }
 
+export async function updateAudioCloudMetaInIDB(
+  id: string,
+  meta: { cloudUrl: string; cloudBytes?: number; cloudPublicId?: string }
+): Promise<void> {
+  if (!id || !meta.cloudUrl) return;
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openAudioDB();
+    await new Promise<void>((resolve) => {
+      const tx = db!.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(id);
+      req.onsuccess = () => {
+        const existing = req.result as OfflineAudioRecord | undefined;
+        if (existing) {
+          store.put({
+            ...existing,
+            cloudUrl: meta.cloudUrl,
+            cloudBytes: meta.cloudBytes ?? existing.cloudBytes,
+            cloudPublicId: meta.cloudPublicId ?? existing.cloudPublicId,
+          });
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export async function deleteAudioRecordFromIDB(id: string): Promise<boolean> {
   let db: IDBDatabase | null = null;
   try {
@@ -234,6 +306,9 @@ export async function getOfflineAudioStats(): Promise<OfflineAudioStats> {
       sizeBytes: Number(r.sizeBytes) || r.blob?.size || 0,
       mimeType: r.mimeType || 'audio/mpeg',
       artwork: r.artwork || '',
+      cloudUrl: r.cloudUrl || '',
+      cloudBytes: r.cloudBytes,
+      cloudPublicId: r.cloudPublicId || '',
     }));
     return {
       count: records.length,

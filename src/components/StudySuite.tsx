@@ -15,11 +15,13 @@ import {
   Plus,
   Square,
   Timer,
+  Trash2,
   Volume2,
 } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
 import { useAI } from '../context/AIContext';
 import { SoundFX } from '../utils/soundfx';
+import { DeepWorkTunnelModal } from './DeepWorkTunnelModal';
 
 const ETHIOPIA_ATLAS = [
   { region: 'Shashemene (Oromia)', coords: '7.20° N, 38.60° E', facts: 'Major crossroads town in West Arsi Zone, Great Rift Valley corridor near Lake Awassa and Wondo Genet hot springs.' },
@@ -49,8 +51,10 @@ export const StudySuite: React.FC = () => {
   const [vivaSubject, setVivaSubject] = useState('Mathematics');
   const [vivaQuestion, setVivaQuestion] = useState('Explain the Fundamental Theorem of Calculus and give one concrete example.');
   const [vivaAnswer, setVivaAnswer] = useState('');
-  const [vivaGrade, setVivaGrade] = useState<{ score: number; feedback: string } | null>(null);
+  const [vivaGrade, setVivaGrade] = useState<{ score: number; feedback: string; missingTerms?: string } | null>(null);
   const [vivaLoading, setVivaLoading] = useState(false);
+  const [vivaListening, setVivaListening] = useState(false);
+  const vivaRecogRef = useRef<{ stop: () => void } | null>(null);
 
   // Cornell Notes + Blur Cheat Sheet
   const [cSubj, setCSubj] = useState('IT');
@@ -90,14 +94,18 @@ export const StudySuite: React.FC = () => {
   // Voice Memo Recorder
   const [recording, setRecording] = useState(false);
   const [memoTitle, setMemoTitle] = useState('');
+  const [memoTag, setMemoTag] = useState('Mathematics');
+  const [recordingSec, setRecordingSec] = useState(0);
   const [voiceMemoError, setVoiceMemoError] = useState('');
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const recordingSecRef = useRef(0);
 
-  // Speech / Essay Timer & Deep Work Tunnel Vision
+  // Speech / Essay Timer & Full-Screen Deep Work Tunnel Vision
   const [timerSec, setTimerSec] = useState(25 * 60);
   const [timerRunning, setTimerRunning] = useState(false);
+  const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -110,8 +118,22 @@ export const StudySuite: React.FC = () => {
       }
       mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
+      vivaRecogRef.current?.stop();
     };
   }, []);
+
+  useEffect(() => {
+    if (!recording) {
+      setRecordingSec(0);
+      recordingSecRef.current = 0;
+      return;
+    }
+    const id = window.setInterval(() => {
+      recordingSecRef.current += 1;
+      setRecordingSec(recordingSecRef.current);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [recording]);
 
   useEffect(() => {
     if (!timerRunning) return;
@@ -202,15 +224,105 @@ export const StudySuite: React.FC = () => {
     setVivaLoading(false);
   };
 
+  const toggleVivaVoiceAnswer = () => {
+    if (vivaListening && vivaRecogRef.current) {
+      vivaRecogRef.current.stop();
+      setVivaListening(false);
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onend: () => void;
+        onerror: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onend: () => void;
+        onerror: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const RecCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!RecCtor) {
+      setVivaAnswer((cur) => cur || 'Voice speech recognition unavailable in this browser — type your response below.');
+      return;
+    }
+    try {
+      const recog = new RecCtor();
+      recog.lang = 'en-US';
+      recog.interimResults = false;
+      recog.continuous = true;
+      recog.onresult = (event) => {
+        let transcript = '';
+        for (let i = 0; i < event.results.length; i++) {
+          transcript += `${event.results[i][0]?.transcript || ''} `;
+        }
+        setVivaAnswer(transcript.trim());
+      };
+      recog.onend = () => setVivaListening(false);
+      recog.onerror = () => setVivaListening(false);
+      vivaRecogRef.current = recog;
+      recog.start();
+      setVivaListening(true);
+    } catch {
+      setVivaListening(false);
+    }
+  };
+
   const gradeVivaAnswer = async () => {
     if (!vivaAnswer.trim()) return;
     SoundFX.click();
     setVivaLoading(true);
-    const prompt = `Grade this student answer from 0 to 100% for ${vivaSubject}.\nQuestion: ${vivaQuestion}\nAnswer: ${vivaAnswer}\nGive a concise score like "Score: 88%" and 2 sentences of feedback.`;
+    const prompt = `Grade this student oral viva answer from 0 to 100% for ${vivaSubject}.\nQuestion: ${vivaQuestion}\nStudent Answer: ${vivaAnswer}\nReply concisely starting with "Score: XX%" and include "Missing Key Terms: <comma-separated terms or None>" plus 2 sentences of feedback.`;
     const res = await sendMessageToSpruce(prompt);
     const m = res.match(/(\d{1,3})\s*%/);
-    const score = m ? Math.min(100, Number(m[1])) : 82;
-    setVivaGrade({ score, feedback: res });
+    const score = m ? Math.min(100, Number(m[1])) : 78;
+    const missingMatch = res.match(/Missing Key Terms:\s*([^\n]+)/i);
+    const missingTerms = missingMatch ? missingMatch[1].trim() : undefined;
+    setVivaGrade({ score, feedback: res, missingTerms });
+    if (score < 75) {
+      updateVault((prev) => ({
+        ...prev,
+        mistakes: [
+          {
+            id: `err_viva_${Date.now()}`,
+            subject: vivaSubject,
+            question: vivaQuestion,
+            myMistake: `Viva Score ${score}%: ${vivaAnswer.slice(0, 140)}`,
+            correctConcept: missingTerms ? `Review: ${missingTerms}` : res.slice(0, 180),
+            date: new Date().toISOString().slice(0, 10),
+          },
+          ...prev.mistakes,
+        ],
+        flashcards: [
+          {
+            id: `fc_viva_${Date.now()}`,
+            subject: vivaSubject,
+            front: vivaQuestion,
+            back: missingTerms ? `Key concepts: ${missingTerms}` : res.slice(0, 180),
+            intervalDays: 1,
+            nextReviewAt: Date.now(),
+            ease: 2.5,
+          },
+          ...prev.flashcards,
+        ],
+      }));
+    } else {
+      updateVault((prev) => ({
+        ...prev,
+        mirror: { ...prev.mirror, xp: prev.mirror.xp + 15 },
+      }));
+    }
     speakAsSpruce(res);
     setVivaLoading(false);
   };
@@ -246,6 +358,7 @@ export const StudySuite: React.FC = () => {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
       rec.onstop = () => {
+        const finalDuration = Math.max(1, recordingSecRef.current);
         const blob = new Blob(chunksRef.current, { type: mimeType || 'audio/mp4' });
         const reader = new FileReader();
         reader.onloadend = () => {
@@ -257,8 +370,8 @@ export const StudySuite: React.FC = () => {
               {
                 id: `vm_${Date.now()}`,
                 title: memoTitle.trim() || `Study Voice Note (${new Date().toLocaleTimeString()})`,
-                subject: cSubj,
-                durationSec: 15,
+                subject: memoTag || cSubj,
+                durationSec: finalDuration,
                 dataUrl,
                 createdAt: new Date().toISOString().slice(0, 10),
               },
@@ -421,7 +534,7 @@ export const StudySuite: React.FC = () => {
 
       {/* AI MOCK EXAMINER & ORAL VIVA */}
       {tool === 'viva' && (
-        <div className="glass-panel rounded-2xl p-5 space-y-4">
+        <div id="v8_oral_viva_simulator" className="glass-panel rounded-2xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <select
               value={vivaSubject}
@@ -432,14 +545,28 @@ export const StudySuite: React.FC = () => {
                 <option key={s.id} value={s.name}>{s.name}</option>
               ))}
             </select>
-            <button
-              type="button"
-              onClick={askSpruceVivaQuestion}
-              disabled={vivaLoading}
-              className="min-h-[42px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
-            >
-              {vivaLoading ? 'Preparing Question...' : 'Spruce: Ask Me a Viva Question'}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={toggleVivaVoiceAnswer}
+                className={`min-h-[42px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                  vivaListening
+                    ? 'bg-rose-500 text-white'
+                    : 'bg-[#00F0FF]/15 border border-[#00F0FF]/40 text-[#00F0FF]'
+                }`}
+              >
+                <Mic className="w-3.5 h-3.5" />
+                {vivaListening ? 'Stop Listening' : 'Speak Viva Answer'}
+              </button>
+              <button
+                type="button"
+                onClick={askSpruceVivaQuestion}
+                disabled={vivaLoading}
+                className="min-h-[42px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                {vivaLoading ? 'Preparing Question...' : 'Spruce: Ask Me a Viva Question'}
+              </button>
+            </div>
           </div>
           <div className="p-4 rounded-xl bg-black/50 border border-white/10 text-sm text-[#00F0FF] font-semibold">
             {vivaQuestion}
@@ -448,7 +575,7 @@ export const StudySuite: React.FC = () => {
             rows={3}
             value={vivaAnswer}
             onChange={(e) => setVivaAnswer(e.target.value)}
-            placeholder="Type your answer clearly..."
+            placeholder="Speak via mic or type your oral viva answer clearly..."
             className="w-full p-3 rounded-xl bg-black/50 border border-white/15 text-sm text-white"
           />
           <button
@@ -460,8 +587,20 @@ export const StudySuite: React.FC = () => {
             Submit Answer for 0–100% Grading
           </button>
           {vivaGrade && (
-            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-xs text-slate-100 space-y-1">
-              <div className="font-mono font-bold text-emerald-400 text-base">Viva Grade: {vivaGrade.score}%</div>
+            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-xs text-slate-100 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono font-bold text-emerald-400 text-base">Viva Grade: {vivaGrade.score}%</span>
+                {vivaGrade.score < 75 && (
+                  <span className="px-2.5 py-0.5 rounded-lg bg-amber-500/20 text-[#F5B041] font-semibold">
+                    Auto-saved to Mistakes &amp; Flashcards
+                  </span>
+                )}
+              </div>
+              {vivaGrade.missingTerms && (
+                <div className="p-2.5 rounded-lg bg-black/40 border border-[#F5B041]/30 text-[#F5B041]">
+                  <strong>Missing Key Terms:</strong> {vivaGrade.missingTerms}
+                </div>
+              )}
               <p>{vivaGrade.feedback}</p>
             </div>
           )}
@@ -718,16 +857,39 @@ export const StudySuite: React.FC = () => {
         </div>
       )}
 
-      {/* VOICE MEMO RECORDER */}
+      {/* VOICE MEMO RECORDER STUDIO */}
       {tool === 'voicememos' && (
-        <div className="glass-panel rounded-2xl p-5 space-y-4">
+        <div id="v8_voice_memo_studio" className="glass-panel rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="font-display font-bold text-white text-sm">Offline Lecture &amp; Idea Voice Memo Studio</h4>
+              <p className="text-xs text-slate-400">Encrypted directly inside your vault for offline playback &amp; review.</p>
+            </div>
+            {recording && (
+              <span className="px-3 py-1 rounded-xl bg-rose-500/20 border border-rose-400/40 font-mono text-xs font-bold text-rose-300 tabular-nums">
+                REC {String(Math.floor(recordingSec / 60)).padStart(2, '0')}:{String(recordingSec % 60).padStart(2, '0')}
+              </span>
+            )}
+          </div>
+
           <div className="flex flex-wrap gap-2">
+            <select
+              value={memoTag}
+              onChange={(e) => setMemoTag(e.target.value)}
+              className="min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+            >
+              {vault.subjects.map((s) => (
+                <option key={s.id} value={s.name}>{s.name}</option>
+              ))}
+              <option value="Quick Idea">Quick Idea</option>
+              <option value="Personal Reflection">Personal Reflection</option>
+            </select>
             <input
               type="text"
               value={memoTitle}
               onChange={(e) => setMemoTitle(e.target.value)}
-              placeholder="Voice memo label..."
-              className="flex-1 min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+              placeholder="Lecture / idea label..."
+              className="flex-1 min-w-[180px] min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
             />
             <button
               type="button"
@@ -748,11 +910,28 @@ export const StudySuite: React.FC = () => {
           <div className="space-y-2">
             {vault.voiceMemos.map((vm) => (
               <div key={vm.id} className="p-3 rounded-xl bg-black/40 border border-white/10 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold text-white">{vm.title}</div>
-                  <div className="text-[11px] text-slate-400">{vm.subject} · {vm.createdAt}</div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold text-white truncate">{vm.title}</div>
+                  <div className="text-[11px] text-slate-400 font-mono">
+                    {vm.subject} · {Math.floor(vm.durationSec / 60)}m {vm.durationSec % 60}s · {vm.createdAt}
+                  </div>
                 </div>
-                <audio controls src={vm.dataUrl} className="h-8" />
+                <div className="flex items-center gap-2">
+                  <audio controls src={vm.dataUrl} className="h-8" />
+                  <button
+                    type="button"
+                    aria-label="Delete voice memo"
+                    onClick={() =>
+                      updateVault((prev) => ({
+                        ...prev,
+                        voiceMemos: prev.voiceMemos.filter((x) => x.id !== vm.id),
+                      }))
+                    }
+                    className="p-2 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -786,9 +965,23 @@ export const StudySuite: React.FC = () => {
             >
               {timerRunning ? 'Pause' : 'Start Focus'}
             </button>
+            {tool === 'tunnel' && (
+              <button
+                type="button"
+                onClick={() => {
+                  SoundFX.click();
+                  setTunnelModalOpen(true);
+                }}
+                className="min-h-[40px] px-5 rounded-xl bg-gradient-to-r from-[#00F0FF] to-[#10B981] text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Focus className="w-4 h-4" /> Launch Full-Screen Tunnel Vision (+30 XP)
+              </button>
+            )}
           </div>
         </div>
       )}
+
+      <DeepWorkTunnelModal open={tunnelModalOpen} onClose={() => setTunnelModalOpen(false)} />
     </div>
   );
 };
