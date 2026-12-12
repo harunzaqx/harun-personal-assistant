@@ -36,6 +36,11 @@ interface VaultContextValue {
   vault: VaultData | null;
   activeView: ViewId;
   setActiveView: (v: ViewId) => void;
+  navHistoryStack: ViewId[];
+  canGoBack: boolean;
+  goBack: () => void;
+  registerBackHandler: (id: string, handler: () => void) => void;
+  unregisterBackHandler: (id: string) => void;
   settingsTab: SettingsTabId;
   setSettingsTab: (t: SettingsTabId) => void;
   openDevicesManager: () => void;
@@ -69,6 +74,10 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const vaultKeyRef = useRef<CryptoKey | null>(null);
 
   const [activeView, setActiveViewState] = useState<ViewId>('dashboard');
+  const [navHistoryStack, setNavHistoryStack] = useState<ViewId[]>([]);
+  const [backHandlersCount, setBackHandlersCount] = useState(0);
+  const backHandlersRef = useRef<Array<{ id: string; handler: () => void }>>([]);
+  const activeViewRef = useRef<ViewId>('dashboard');
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('seo');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [activeUploadsCount, setActiveUploadsCount] = useState(0);
@@ -79,6 +88,10 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const lastActivityRef = useRef<number>(Date.now());
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
 
   const refreshPendingCount = useCallback(async () => {
     try {
@@ -105,18 +118,108 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     refreshPendingCount();
   }, [refreshPendingCount]);
 
-  const setActiveView = useCallback((v: ViewId) => {
-    SoundFX.swoosh();
-    setActiveViewState(v);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+  const pushBrowserHistory = useCallback((stateTag: string) => {
+    try {
+      window.history.pushState({ lifeosNav: stateTag, ts: Date.now() }, '', window.location.href);
+    } catch {
+      // ignore sandboxed iframe history restrictions
+    }
   }, []);
+
+  const registerBackHandler = useCallback(
+    (id: string, handler: () => void) => {
+      const exists = backHandlersRef.current.some((item) => item.id === id);
+      backHandlersRef.current = [
+        ...backHandlersRef.current.filter((item) => item.id !== id),
+        { id, handler },
+      ];
+      setBackHandlersCount(backHandlersRef.current.length);
+      if (!exists) {
+        pushBrowserHistory(`sub_${id}`);
+      }
+    },
+    [pushBrowserHistory]
+  );
+
+  const unregisterBackHandler = useCallback((id: string) => {
+    const next = backHandlersRef.current.filter((item) => item.id !== id);
+    if (next.length !== backHandlersRef.current.length) {
+      backHandlersRef.current = next;
+      setBackHandlersCount(next.length);
+    }
+  }, []);
+
+  const setActiveView = useCallback(
+    (v: ViewId) => {
+      SoundFX.swoosh();
+      const prevView = activeViewRef.current;
+      if (v !== prevView) {
+        setNavHistoryStack((prev) => [...prev.slice(-24), prevView]);
+        pushBrowserHistory(`view_${v}`);
+      }
+      setActiveViewState(v);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [pushBrowserHistory]
+  );
+
+  const goBack = useCallback(() => {
+    SoundFX.click();
+    // 1. Step back through open modals / sub-views / expanded decks first
+    const topHandler = backHandlersRef.current[backHandlersRef.current.length - 1];
+    if (topHandler) {
+      backHandlersRef.current = backHandlersRef.current.slice(0, -1);
+      setBackHandlersCount(backHandlersRef.current.length);
+      try {
+        topHandler.handler();
+      } catch {
+        // ignore handler error
+      }
+      return;
+    }
+
+    // 2. Step back through view navigation history stack
+    setNavHistoryStack((prev) => {
+      if (prev.length > 0) {
+        const target = prev[prev.length - 1];
+        setActiveViewState(target);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return prev.slice(0, -1);
+      }
+      if (activeViewRef.current !== 'dashboard') {
+        setActiveViewState('dashboard');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      return prev;
+    });
+  }, []);
+
+  // Android Hardware / Browser Back Button Support
+  useEffect(() => {
+    if (!vault) return;
+    const onPopState = () => {
+      const hasSub = backHandlersRef.current.length > 0;
+      const canStep = hasSub || navHistoryStack.length > 0 || activeViewRef.current !== 'dashboard';
+      if (canStep) {
+        goBack();
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [goBack, navHistoryStack.length, vault]);
+
+  const canGoBack = backHandlersCount > 0 || navHistoryStack.length > 0 || activeView !== 'dashboard';
 
   const openDevicesManager = useCallback(() => {
     SoundFX.swoosh();
     setSettingsTab('devices');
+    if (activeViewRef.current !== 'settings') {
+      setNavHistoryStack((prev) => [...prev.slice(-24), activeViewRef.current]);
+      pushBrowserHistory('view_settings_devices');
+    }
     setActiveViewState('settings');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  }, [pushBrowserHistory]);
 
   const persistEncryptedVault = useCallback(
     async (dataToSave: VaultData, currentUser: UserProfile, currentToken: string, key: CryptoKey) => {
@@ -208,7 +311,11 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       SecurityAuthEngine.ensureCurrentDeviceRegistered(loggedInUser);
       SoundFX.muted = !loaded.settings.soundFxEnabled;
       setVault(loaded);
+      setNavHistoryStack([]);
+      backHandlersRef.current = [];
+      setBackHandlersCount(0);
       setActiveViewState('dashboard');
+      pushBrowserHistory('root_dashboard');
       const activeCnt = await SecurityAuthEngine.getActiveDevicesCount(sessionToken);
       setActiveDevicesCount(Math.max(1, activeCnt));
       if (loggedInUser.role === 'owner') {
@@ -563,6 +670,11 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         vault,
         activeView,
         setActiveView,
+        navHistoryStack,
+        canGoBack,
+        goBack,
+        registerBackHandler,
+        unregisterBackHandler,
         settingsTab,
         setSettingsTab,
         openDevicesManager,

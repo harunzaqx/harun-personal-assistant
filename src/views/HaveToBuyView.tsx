@@ -12,6 +12,7 @@ import {
 import { useVault } from '../context/VaultContext';
 import { BuyHorizon, BuyPriority, HaveToBuyItem } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
+import { createDefaultFeaturesV7 } from '../data/seedData';
 
 const HORIZON_TABS: Array<{ id: BuyHorizon; label: string; short: string; defaultDays: number; presets: string[] }> = [
   {
@@ -310,6 +311,59 @@ export const HaveToBuyView: React.FC<{ embedded?: boolean }> = ({ embedded = fal
           </button>
         </div>
       )}
+
+      {/* Feature #5: "What If" Daily Cut & Purchase Acceleration Slider */}
+      {(() => {
+        const f7 = vault.featuresV7 || createDefaultFeaturesV7();
+        const dailyCut = f7.budgetWhatIfDailyCutEtb ?? 50;
+        const monthlyExtra = dailyCut * 30;
+        const nextActive = items.find((i) => !i.purchased);
+        const remNextEtb = nextActive
+          ? Math.max(0, (nextActive.currency === 'USD' ? nextActive.estimatedCost * 125 : nextActive.estimatedCost) -
+              (nextActive.currency === 'USD' ? nextActive.savedSoFar * 125 : nextActive.savedSoFar))
+          : 0;
+        const origDays = nextActive
+          ? parseTimelineDays(nextActive.targetTimeline, nextActive.horizon, nextActive.targetDaysEstimate)
+          : 0;
+        const origDaily = origDays > 0 ? remNextEtb / origDays : 0;
+        const acceleratedDays = dailyCut + origDaily > 0 ? Math.max(1, Math.ceil(remNextEtb / (dailyCut + origDaily))) : origDays;
+        const daysSaved = Math.max(0, origDays - acceleratedDays);
+
+        return (
+          <div id="v7_have_to_buy_whatif" className="glass-panel rounded-2xl p-4 border border-[#00F0FF]/25 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-[#00F0FF] flex items-center gap-1.5">
+                  <TrendingUp className="w-4 h-4" /> “What If” Daily Savings Accelerator
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Test cutting <strong className="text-white">{dailyCut} ETB/day</strong> (+{monthlyExtra.toLocaleString()} ETB/mo) toward your purchases.
+                </div>
+              </div>
+              <span className="font-mono text-xs font-bold text-emerald-300">
+                {nextActive
+                  ? `"${nextActive.itemName}": ${daysSaved > 0 ? `${daysSaved} days sooner!` : `${acceleratedDays} days total`}`
+                  : `+${(dailyCut * 365).toLocaleString()} ETB / year`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={500}
+              step={10}
+              value={dailyCut}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                updateVault((prev) => {
+                  const cur = prev.featuresV7 || createDefaultFeaturesV7();
+                  return { ...prev, featuresV7: { ...cur, budgetWhatIfDailyCutEtb: val } };
+                });
+              }}
+              className="w-full accent-[#00F0FF]"
+            />
+          </div>
+        );
+      })()}
 
       {/* 3 Time-Horizon Tabs */}
       <div className="flex flex-wrap gap-2">

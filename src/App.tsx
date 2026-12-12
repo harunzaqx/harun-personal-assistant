@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
   Bot,
   Compass,
   Download,
@@ -32,6 +33,7 @@ import { MiniPlayer } from './components/MiniPlayer';
 import { FloatingAIOrb } from './components/FloatingAIOrb';
 import { AdminPanel } from './components/AdminPanel';
 import { CommandPalette } from './components/CommandPalette';
+import { NotificationCenter } from './components/NotificationCenter';
 import { DashboardView } from './views/DashboardView';
 import { SchoolView } from './views/SchoolView';
 import { IbadaView } from './views/IbadaView';
@@ -69,6 +71,10 @@ const LifeOSShell: React.FC = () => {
     vault,
     activeView,
     setActiveView,
+    canGoBack,
+    goBack,
+    registerBackHandler,
+    unregisterBackHandler,
     lockSession,
     updateVault,
     isPrivacyBlurred,
@@ -82,6 +88,33 @@ const LifeOSShell: React.FC = () => {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  useEffect(() => {
+    if (mobileMenuOpen) {
+      registerBackHandler('mobile_drawer', () => setMobileMenuOpen(false));
+    } else {
+      unregisterBackHandler('mobile_drawer');
+    }
+    return () => unregisterBackHandler('mobile_drawer');
+  }, [mobileMenuOpen, registerBackHandler, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (commandPaletteOpen) {
+      registerBackHandler('command_palette', () => setCommandPaletteOpen(false));
+    } else {
+      unregisterBackHandler('command_palette');
+    }
+    return () => unregisterBackHandler('command_palette');
+  }, [commandPaletteOpen, registerBackHandler, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (showIOSGuide) {
+      registerBackHandler('ios_pwa_guide', () => setShowIOSGuide(false));
+    } else {
+      unregisterBackHandler('ios_pwa_guide');
+    }
+    return () => unregisterBackHandler('ios_pwa_guide');
+  }, [showIOSGuide, registerBackHandler, unregisterBackHandler]);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -118,7 +151,7 @@ const LifeOSShell: React.FC = () => {
 
       {/* STICKY TOP QUICK-BAR (z-topbar) */}
       <header className="sticky top-0 z-topbar w-full h-14 px-3 py-2 sm:px-4 lg:px-6 glass-panel border-b border-white/10 flex items-center justify-between gap-2 overflow-hidden no-print">
-        <div className="flex items-center gap-2 sm:gap-3 flex-1 min-w-0 overflow-hidden">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-0 overflow-hidden">
           <button
             type="button"
             onClick={() => setMobileMenuOpen(true)}
@@ -127,6 +160,18 @@ const LifeOSShell: React.FC = () => {
           >
             <Menu className="w-5 h-5" />
           </button>
+          {canGoBack && (
+            <button
+              type="button"
+              onClick={goBack}
+              aria-label="Go Back"
+              title="Go Back"
+              className="min-w-[44px] min-h-[44px] px-2 sm:px-3 rounded-xl bg-[#00F0FF]/12 hover:bg-[#00F0FF]/20 border border-[#00F0FF]/35 text-[#00F0FF] text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition"
+            >
+              <ArrowLeft className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Back</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveView('dashboard')}
@@ -176,12 +221,15 @@ const LifeOSShell: React.FC = () => {
             type="button"
             onClick={openDevicesManager}
             title="Active Devices Manager"
-            className="min-w-[40px] min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-emerald-500/12 border border-emerald-400/35 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap hover:bg-emerald-500/20 transition"
+            className="min-w-[40px] min-h-[40px] px-2 sm:px-3 rounded-xl bg-emerald-500/12 border border-emerald-400/35 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap hover:bg-emerald-500/20 transition"
           >
             <MonitorSmartphone className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden md:inline">Devices:</span>
-            <span className="font-mono">{activeDevicesCount} Active</span>
+            <span className="font-mono">{activeDevicesCount}</span>
+            <span className="hidden sm:inline">Active</span>
           </button>
+
+          <NotificationCenter />
 
           <button
             type="button"

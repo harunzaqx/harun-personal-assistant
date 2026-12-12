@@ -1,18 +1,23 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   CheckCircle2,
   Download,
   Edit3,
   FolderOpen,
+  HardDrive,
   ListPlus,
   Mic,
   MicOff,
   Music2,
   Play,
   Plus,
+  Quote,
   Search,
+  Shuffle,
   Sparkles,
   Subtitles,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useMusic } from '../context/MusicContext';
@@ -21,9 +26,19 @@ import { TrackItem } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
 import { getOfflineTrackSignature, parseOfflineTrackMeta } from '../utils/offlineLyrics';
 import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
+import { formatBytesCompact } from '../utils/offlineAudioDB';
+import { tokenizeLyricsForSongbook } from '../utils/lyricsEngine';
+import { sanitizePlainText } from '../utils/sanitize';
 
 export const MusicView: React.FC = () => {
-  const { vault, updateVault, incrementUpload, decrementUpload } = useVault();
+  const {
+    vault,
+    updateVault,
+    incrementUpload,
+    decrementUpload,
+    registerBackHandler,
+    unregisterBackHandler,
+  } = useVault();
   const {
     playTrack,
     playNextInQueue,
@@ -33,15 +48,32 @@ export const MusicView: React.FC = () => {
     fetchLyricsForTrack,
     searchAndSaveLyricsForTrack,
     saveTrackLyricsToVault,
+    localTracks,
+    offlineTracksMeta,
+    offlineStorageMb,
+    offlineLoading,
+    importOfflineFiles,
+    importSingleOfflineTrack,
+    removeOfflineTrack,
   } = useMusic();
 
   const [query, setQuery] = useState('');
   const [correctedNote, setCorrectedNote] = useState('');
   const [results, setResults] = useState<TrackItem[]>([]);
   const [searching, setSearching] = useState(false);
-  const [localTracks, setLocalTracks] = useState<TrackItem[]>([]);
+  const [localFilter, setLocalFilter] = useState('');
+  const [importNotice, setImportNotice] = useState('');
   const [newPlaylistName, setNewPlaylistName] = useState('');
-  const [tab, setTab] = useState<'discover' | 'local' | 'playlists' | 'favorites'>('discover');
+  const [tab, setTab] = useState<'discover' | 'local' | 'playlists' | 'favorites' | 'songbook'>('discover');
+
+  // Songbook & Karaoke Reader State
+  const [songbookFilter, setSongbookFilter] = useState('');
+  const [selectedSongbookSig, setSelectedSongbookSig] = useState<string>('');
+  const [pickedWord, setPickedWord] = useState<{ word: string; line: string; detectedLang: 'en' | 'am' | 'om' } | null>(null);
+  const [vocabEn, setVocabEn] = useState('');
+  const [vocabOm, setVocabOm] = useState('');
+  const [vocabAm, setVocabAm] = useState('');
+  const [songbookToast, setSongbookToast] = useState('');
 
   // Batch Offline Auto-Lyrics Search State
   const [batchProgress, setBatchProgress] = useState<{
@@ -70,8 +102,16 @@ export const MusicView: React.FC = () => {
   const micCtxRef = useRef<AudioContext | null>(null);
   const micRecRef = useRef<{ stop?: () => void } | null>(null);
   const micRafRef = useRef<number>(0);
-  const localBlobUrlsRef = useRef<string[]>([]);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const singleInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Single Music File Quick-Edit Import Modal State (v7)
+  const [pendingSingleFile, setPendingSingleFile] = useState<File | null>(null);
+  const [singleTitle, setSingleTitle] = useState('');
+  const [singleArtist, setSingleArtist] = useState('');
+  const [singleLang, setSingleLang] = useState<'auto' | 'en' | 'am' | 'om'>('auto');
+  const [singlePlaylistId, setSinglePlaylistId] = useState('');
+  const [singleSaving, setSingleSaving] = useState(false);
 
   const stopSoundSearchResources = () => {
     cancelAnimationFrame(micRafRef.current);
@@ -93,10 +133,37 @@ export const MusicView: React.FC = () => {
     return () => {
       batchCancelRef.current = true;
       stopSoundSearchResources();
-      localBlobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
-      localBlobUrlsRef.current = [];
     };
   }, []);
+
+  useEffect(() => {
+    if (editingTrack) {
+      registerBackHandler('music_lyrics_modal', () => setEditingTrack(null));
+    } else {
+      unregisterBackHandler('music_lyrics_modal');
+    }
+    return () => unregisterBackHandler('music_lyrics_modal');
+  }, [editingTrack, registerBackHandler, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (pendingSingleFile) {
+      registerBackHandler('v7_single_song_modal', () => {
+        if (!singleSaving) setPendingSingleFile(null);
+      });
+    } else {
+      unregisterBackHandler('v7_single_song_modal');
+    }
+    return () => unregisterBackHandler('v7_single_song_modal');
+  }, [pendingSingleFile, registerBackHandler, singleSaving, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (tab !== 'discover') {
+      registerBackHandler('music_subtab', () => setTab('discover'));
+    } else {
+      unregisterBackHandler('music_subtab');
+    }
+    return () => unregisterBackHandler('music_subtab');
+  }, [registerBackHandler, tab, unregisterBackHandler]);
 
   const runSearch = async (searchText: string) => {
     const q = searchText.trim();
@@ -174,37 +241,84 @@ export const MusicView: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleBulkFolderImport = (files: FileList | null) => {
+  const handleBulkFolderImport = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     incrementUpload();
+    setImportNotice('');
     try {
-      const imported: TrackItem[] = [];
-      Array.from(files).forEach((file) => {
-        if (!file.type.startsWith('audio/') && !/\.(mp3|m4a|wav|ogg|flac|aac|opus|wma)$/i.test(file.name)) return;
-        const meta = parseOfflineTrackMeta(file.name);
-        const blobUrl = URL.createObjectURL(file);
-        localBlobUrlsRef.current.push(blobUrl);
-        imported.push({
-          id: `local_${file.name}_${file.size}`,
-          title: meta.title,
-          artist: meta.artist,
-          duration: 0,
-          artwork: '',
-          streamUrl: blobUrl,
-          source: 'Local Device Audio',
-          isLocal: true,
-          signature: meta.signature,
-        });
+      const count = await importOfflineFiles(files);
+      setTab('local');
+      if (count > 0) {
+        SoundFX.chime();
+        setImportNotice(`Saved ${count} song(s) permanently to Offline IndexedDB Storage.`);
+      } else {
+        setImportNotice('No supported audio files (.mp3, .m4a, .wav, .ogg, .flac) found in selection.');
+      }
+    } catch {
+      setImportNotice('Failed to save one or more audio files into offline storage.');
+    } finally {
+      decrementUpload();
+    }
+  };
+
+  const handleOpenSingleSongPicker = (file: File | null) => {
+    if (!file) return;
+    SoundFX.click();
+    const parsed = parseOfflineTrackMeta(file.name);
+    setPendingSingleFile(file);
+    setSingleTitle(parsed.title);
+    setSingleArtist(parsed.artist === 'Local Library' ? '' : parsed.artist);
+    setSingleLang('auto');
+    setSinglePlaylistId('');
+  };
+
+  const handleConfirmSingleImport = async (playImmediately: boolean) => {
+    if (!pendingSingleFile || singleSaving) return;
+    SoundFX.chime();
+    setSingleSaving(true);
+    incrementUpload();
+    try {
+      const savedTrack = await importSingleOfflineTrack(pendingSingleFile, {
+        title: singleTitle.trim() || pendingSingleFile.name,
+        artist: singleArtist.trim() || 'Local Library',
+        folderName: 'Single Track Vault',
+        playlistId: singlePlaylistId || undefined,
       });
 
-      setLocalTracks((prev) => {
-        const existingIds = new Set(prev.map((t) => t.id));
-        const fresh = imported.filter((t) => !existingIds.has(t.id));
-        return [...fresh, ...prev];
-      });
+      if (!savedTrack) {
+        setImportNotice('Unsupported audio file format. Please choose MP3, M4A, WAV, OGG, or FLAC.');
+        setPendingSingleFile(null);
+        return;
+      }
+
       setTab('local');
-      SoundFX.chime();
+      setPendingSingleFile(null);
+
+      // Auto-search lyrics right away (if online and not in low-data mode)
+      const canFetchOnline =
+        (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+        vault?.settings.performanceMode !== 'low-data';
+
+      if (canFetchOnline) {
+        searchAndSaveLyricsForTrack(savedTrack, savedTrack.title, savedTrack.artist, singleLang)
+          .then((res) => {
+            if (res.found) {
+              setImportNotice(`Saved "${savedTrack.title}" to Offline Vault + cached ${res.source} lyrics!`);
+            }
+          })
+          .catch(() => {});
+      }
+
+      if (playImmediately) {
+        playTrack(savedTrack, [savedTrack, ...localTracks.filter((x) => x.id !== savedTrack.id)]);
+        setImportNotice(`Now playing "${savedTrack.title}" (saved permanently in IndexedDB).`);
+      } else {
+        setImportNotice(`Added "${savedTrack.title}" permanently to Offline Vault${singlePlaylistId ? ' & Playlist' : ''}.`);
+      }
+    } catch {
+      setImportNotice('Failed to save single track into offline storage.');
     } finally {
+      setSingleSaving(false);
       decrementUpload();
     }
   };
@@ -439,10 +553,41 @@ export const MusicView: React.FC = () => {
     }
   };
 
+  const savedLyricsVault = useMemo(
+    () => ({
+      ...(vault?.entertainment?.offlineLyricsMap || {}),
+      ...(vault?.entertainment?.savedLyricsVault || {}),
+    }),
+    [vault?.entertainment?.offlineLyricsMap, vault?.entertainment?.savedLyricsVault]
+  );
+
+  const songbookEntries = useMemo(() => {
+    const entries = Object.values(savedLyricsVault).filter(
+      (e) => Boolean(e.wordSyncedLyrics || e.syncedLyrics || e.plainLyrics)
+    );
+    const q = songbookFilter.trim().toLowerCase();
+    return entries
+      .filter((e) => !q || e.title.toLowerCase().includes(q) || e.artist.toLowerCase().includes(q))
+      .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  }, [savedLyricsVault, songbookFilter]);
+
+  useEffect(() => {
+    if (songbookEntries.length > 0 && (!selectedSongbookSig || !savedLyricsVault[selectedSongbookSig])) {
+      setSelectedSongbookSig(songbookEntries[0].signature);
+    }
+  }, [savedLyricsVault, selectedSongbookSig, songbookEntries]);
+
   if (!vault) return null;
 
-  const offlineLyricsMap = vault.entertainment?.offlineLyricsMap || {};
-  const totalVaultLyricsCount = Object.keys(offlineLyricsMap).length;
+  const totalVaultLyricsCount = Object.keys(savedLyricsVault).length;
+
+  const filteredLocalTracks = localFilter.trim()
+    ? localTracks.filter(
+        (t) =>
+          t.title.toLowerCase().includes(localFilter.trim().toLowerCase()) ||
+          t.artist.toLowerCase().includes(localFilter.trim().toLowerCase())
+      )
+    : localTracks;
 
   const favoriteTracks = [
     ...results,
@@ -450,7 +595,74 @@ export const MusicView: React.FC = () => {
     ...vault.playlists.flatMap((p) => p.tracks),
   ].filter((t, idx, arr) => vault.favoriteTrackIds.includes(t.id) && arr.findIndex((x) => x.id === t.id) === idx);
 
-  const visibleTracks = tab === 'discover' ? results : tab === 'local' ? localTracks : favoriteTracks;
+  const visibleTracks = tab === 'discover' ? results : tab === 'local' ? filteredLocalTracks : favoriteTracks;
+
+  const activeSongbookEntry = selectedSongbookSig ? savedLyricsVault[selectedSongbookSig] : songbookEntries[0];
+  const songbookLines = activeSongbookEntry
+    ? tokenizeLyricsForSongbook(
+        activeSongbookEntry.wordSyncedLyrics || activeSongbookEntry.syncedLyrics || '',
+        activeSongbookEntry.plainLyrics || ''
+      )
+    : [];
+
+  const handlePickSongbookWord = (rawWord: string, lineText: string) => {
+    SoundFX.click();
+    const cleaned = rawWord.replace(/^[("'«„]+|[)"'».,!?;:።፣፤፥]+$/g, '').trim() || rawWord;
+    const isAmharic = /[\u1200-\u137F]/.test(cleaned);
+    const detectedLang: 'en' | 'am' | 'om' = isAmharic ? 'am' : 'en';
+    setPickedWord({ word: cleaned, line: lineText, detectedLang });
+    setVocabEn(isAmharic ? '' : cleaned);
+    setVocabOm('');
+    setVocabAm(isAmharic ? cleaned : '');
+    setSongbookToast('');
+  };
+
+  const handleSaveWordToVocab = () => {
+    if (!pickedWord) return;
+    if (!vocabEn.trim() && !vocabOm.trim() && !vocabAm.trim()) return;
+    SoundFX.chime();
+    updateVault((prev) => ({
+      ...prev,
+      mirror: {
+        ...prev.mirror,
+        xp: prev.mirror.xp + 5,
+        vocab: [
+          {
+            id: `voc_${Date.now()}`,
+            en: sanitizePlainText(vocabEn.trim() || pickedWord.word, 120),
+            om: sanitizePlainText(vocabOm.trim() || '-', 120),
+            am: sanitizePlainText(vocabAm.trim() || '-', 120),
+          },
+          ...prev.mirror.vocab,
+        ],
+      },
+    }));
+    setSongbookToast(`Saved "${pickedWord.word}" to Trilingual Vocabulary (+5 XP)!`);
+    setPickedWord(null);
+  };
+
+  const handleSaveLineAsQuote = () => {
+    if (!pickedWord || !activeSongbookEntry) return;
+    SoundFX.chime();
+    const cleanLine = sanitizePlainText(pickedWord.line, 400);
+    const isAmharic = /[\u1200-\u137F]/.test(cleanLine);
+    updateVault((prev) => ({
+      ...prev,
+      mirror: { ...prev.mirror, xp: prev.mirror.xp + 5 },
+      customQuotes: [
+        {
+          id: `sq_${Date.now()}`,
+          text: cleanLine,
+          author: `${activeSongbookEntry.artist} — ${activeSongbookEntry.title}`,
+          lang: isAmharic ? 'am' : pickedWord.detectedLang === 'om' ? 'om' : 'en',
+          isCustom: true,
+        },
+        ...prev.customQuotes,
+      ],
+    }));
+    setSongbookToast('Saved lyric line to Quotes Sanctuary (+5 XP)!');
+    setPickedWord(null);
+  };
 
   return (
     <div className="space-y-6">
@@ -472,6 +684,27 @@ export const MusicView: React.FC = () => {
             {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
             {listening ? 'Stop Sound Search' : 'Sound Search (Mic)'}
           </button>
+          <button
+            type="button"
+            id="v7_import_single_song_btn"
+            onClick={() => singleInputRef.current?.click()}
+            className="min-h-[44px] px-4 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-xs font-semibold text-emerald-300 flex items-center gap-2 cursor-pointer"
+          >
+            <Plus className="w-4 h-4 shrink-0" />
+            Import Single Song
+          </button>
+          <input
+            ref={singleInputRef}
+            id="v7_single_audio_input"
+            type="file"
+            accept="audio/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0] || null;
+              e.target.value = '';
+              handleOpenSingleSongPicker(f);
+            }}
+          />
           <button
             type="button"
             onClick={() => folderInputRef.current?.click()}
@@ -541,14 +774,18 @@ export const MusicView: React.FC = () => {
       <div className="flex flex-wrap gap-2">
         {[
           { id: 'discover', label: `Online Results (${results.length})` },
-          { id: 'local', label: `Local Folder (${localTracks.length})` },
+          { id: 'local', label: `Offline Vault (${localTracks.length})` },
+          { id: 'songbook', label: `Songbook Reader (${songbookEntries.length})` },
           { id: 'playlists', label: `Playlists (${vault.playlists.length})` },
           { id: 'favorites', label: `Favorites (${favoriteTracks.length})` },
         ].map((t) => (
           <button
             key={t.id}
             type="button"
-            onClick={() => setTab(t.id as typeof tab)}
+            onClick={() => {
+              SoundFX.click();
+              setTab(t.id as typeof tab);
+            }}
             className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold cursor-pointer transition ${
               tab === t.id ? 'bg-[#00F0FF] text-slate-950' : 'bg-white/5 text-slate-300 hover:bg-white/10'
             }`}
@@ -558,20 +795,34 @@ export const MusicView: React.FC = () => {
         ))}
       </div>
 
-      {/* OFFLINE LIBRARY AUTO-LYRICS ENGINE HEADER */}
+      {/* OFFLINE LIBRARY AUTO-LYRICS & INDEXEDDB STORAGE HEADER */}
       {tab === 'local' && (
         <div className="glass-panel rounded-2xl p-4 border border-[#00F0FF]/25 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-sm font-display font-bold text-white flex items-center gap-2">
-                <Subtitles className="w-4 h-4 text-[#F5B041] shrink-0" />
-                Offline Library &amp; Auto-Synced Vault Lyrics
+                <HardDrive className="w-4 h-4 text-[#00F0FF] shrink-0" />
+                Persistent Offline Audio Vault (IndexedDB) &amp; Synced Lyrics
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Filenames are cleaned automatically (EN / አማርኛ / Afaan Oromo). Saved lyrics play 100% offline from your encrypted vault ({totalVaultLyricsCount} cached).
+                {offlineLoading
+                  ? 'Restoring saved offline tracks from IndexedDB...'
+                  : `${localTracks.length} track(s) stored permanently (${offlineStorageMb.toFixed(2)} MB) · ${totalVaultLyricsCount} lyrics cached for 100% offline playback.`}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {localTracks.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rnd = localTracks[Math.floor(Math.random() * localTracks.length)];
+                    playTrack(rnd, [...localTracks].sort(() => Math.random() - 0.5));
+                  }}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-[#00F0FF] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Shuffle className="w-4 h-4" /> Shuffle Offline
+                </button>
+              )}
               {batchProgress.running ? (
                 <button
                   type="button"
@@ -596,6 +847,27 @@ export const MusicView: React.FC = () => {
             </div>
           </div>
 
+          {localTracks.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="auth-input-row flex-1 min-w-[200px] !min-h-[40px] !px-3">
+                <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <input
+                  type="text"
+                  value={localFilter}
+                  onChange={(e) => setLocalFilter(e.target.value)}
+                  placeholder="Filter offline songs by title or artist..."
+                  className="auth-input !text-xs !min-h-[38px]"
+                />
+              </div>
+            </div>
+          )}
+
+          {importNotice && (
+            <div className="p-3 rounded-xl bg-emerald-500/12 border border-emerald-400/35 text-xs text-emerald-300">
+              {importNotice}
+            </div>
+          )}
+
           {batchProgress.statusText && (
             <div className="p-3 rounded-xl bg-black/50 border border-white/10 text-xs text-[#00F0FF] flex items-center justify-between gap-2">
               <span className="min-w-0 break-words">{batchProgress.statusText}</span>
@@ -609,14 +881,25 @@ export const MusicView: React.FC = () => {
 
           {localTracks.length === 0 && (
             <div className="p-4 rounded-xl bg-black/35 border border-dashed border-white/15 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-3">
-              <span>Import an entire folder of MP3/M4A/WAV songs from your phone or PC to clean tags and auto-cache synced lyrics.</span>
-              <button
-                type="button"
-                onClick={() => folderInputRef.current?.click()}
-                className="min-h-[44px] px-4 rounded-xl bg-[#00F0FF]/15 border border-[#00F0FF]/40 text-[#00F0FF] font-semibold cursor-pointer"
-              >
-                Choose Music Folder
-              </button>
+              <span>
+                Import a single MP3/M4A/WAV song or an entire folder — audio files save permanently to IndexedDB so they stay ready offline even after closing or reloading.
+              </span>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => singleInputRef.current?.click()}
+                  className="min-h-[44px] px-4 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 font-semibold cursor-pointer"
+                >
+                  + Add 1 Track
+                </button>
+                <button
+                  type="button"
+                  onClick={() => folderInputRef.current?.click()}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#00F0FF]/15 border border-[#00F0FF]/40 text-[#00F0FF] font-semibold cursor-pointer"
+                >
+                  Choose Music Folder
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -627,9 +910,10 @@ export const MusicView: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {visibleTracks.map((track, _, list) => {
             const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
-            const cachedLyric = offlineLyricsMap[sig];
-            const hasSynced = Boolean(cachedLyric?.syncedLyrics);
+            const cachedLyric = savedLyricsVault[sig];
+            const hasSynced = Boolean(cachedLyric?.wordSyncedLyrics || cachedLyric?.syncedLyrics);
             const hasPlain = Boolean(cachedLyric?.plainLyrics);
+            const idbMeta = track.isLocal ? offlineTracksMeta.find((m) => m.id === track.id) : undefined;
 
             return (
               <div
@@ -654,16 +938,23 @@ export const MusicView: React.FC = () => {
                   <div className="text-sm font-semibold text-white truncate">{track.title}</div>
                   <div className="text-xs text-slate-400 truncate">
                     {track.artist} · {track.source}
+                    {idbMeta ? ` · ${formatBytesCompact(idbMeta.sizeBytes)}` : ''}
                   </div>
                   {(hasSynced || hasPlain) && (
                     <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>{hasSynced ? 'Synced LRC Saved' : 'Lyrics Cached'}</span>
+                      <span>
+                        {cachedLyric?.wordSyncedLyrics
+                          ? 'Word-Synced LRC Saved'
+                          : hasSynced
+                            ? 'Synced LRC Saved'
+                            : 'Lyrics Cached'}
+                      </span>
                     </div>
                   )}
                 </div>
 
-                <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                <div className="flex flex-wrap items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
                     title="Play Now"
@@ -700,7 +991,17 @@ export const MusicView: React.FC = () => {
                   >
                     <Edit3 className="w-4 h-4" />
                   </button>
-                  {!track.isLocal && (
+                  {track.isLocal ? (
+                    <button
+                      type="button"
+                      title="Remove from Offline Storage"
+                      aria-label="Remove from Offline Storage"
+                      onClick={() => removeOfflineTrack(track.id)}
+                      className="min-w-[44px] min-h-[44px] rounded-xl bg-rose-500/12 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       title="Download Audio"
@@ -714,6 +1015,190 @@ export const MusicView: React.FC = () => {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* OFFLINE LYRICS & SONGBOOK READER / KARAOKE PRACTICE MODE */}
+      {tab === 'songbook' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-4 glass-panel rounded-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display font-bold text-white text-sm flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-[#00F0FF]" /> Offline Songbook ({songbookEntries.length})
+              </h2>
+            </div>
+            <div className="auth-input-row !min-h-[40px] !px-3">
+              <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <input
+                type="text"
+                value={songbookFilter}
+                onChange={(e) => setSongbookFilter(e.target.value)}
+                placeholder="Search saved songs..."
+                className="auth-input !text-xs !min-h-[38px]"
+              />
+            </div>
+            <div className="space-y-1.5 max-h-[440px] overflow-y-auto pr-1">
+              {songbookEntries.length === 0 ? (
+                <div className="p-4 rounded-xl bg-black/40 border border-white/10 text-xs text-slate-400 text-center">
+                  No cached lyrics in your Songbook yet. Play any song or use Auto-Search Lyrics in Offline Vault to build your offline Songbook.
+                </div>
+              ) : (
+                songbookEntries.map((entry) => {
+                  const active = activeSongbookEntry?.signature === entry.signature;
+                  return (
+                    <button
+                      key={entry.signature}
+                      type="button"
+                      onClick={() => {
+                        SoundFX.click();
+                        setSelectedSongbookSig(entry.signature);
+                        setPickedWord(null);
+                      }}
+                      className={`w-full p-3 rounded-xl border text-left cursor-pointer transition ${
+                        active
+                          ? 'bg-[#00F0FF]/15 border-[#00F0FF]/50 text-white'
+                          : 'bg-black/35 border-white/10 text-slate-300 hover:border-white/25'
+                      }`}
+                    >
+                      <div className="text-xs font-bold truncate">{entry.title}</div>
+                      <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                        {entry.artist} · {entry.source}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-8 glass-panel rounded-2xl p-5 space-y-4">
+            {activeSongbookEntry ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
+                  <div className="min-w-0">
+                    <h3 className="font-display text-lg font-bold text-white truncate">
+                      {activeSongbookEntry.title}
+                    </h3>
+                    <p className="text-xs text-slate-400 truncate">
+                      {activeSongbookEntry.artist} · Tap any word (EN / አማርኛ / Afaan Oromo) to save to Vocabulary or Quotes Sanctuary
+                    </p>
+                  </div>
+                  {(() => {
+                    const matchedTrack = [...localTracks, ...results].find(
+                      (t) => (t.signature || getOfflineTrackSignature(t.artist, t.title)) === activeSongbookEntry.signature
+                    );
+                    return matchedTrack ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playTrack(matchedTrack, matchedTrack.isLocal ? localTracks : results);
+                          setDeckExpanded(true);
+                        }}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        <Play className="w-3.5 h-3.5" /> Play &amp; Practice Karaoke
+                      </button>
+                    ) : null;
+                  })()}
+                </div>
+
+                {songbookToast && (
+                  <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-400/35 text-xs text-emerald-300">
+                    {songbookToast}
+                  </div>
+                )}
+
+                {pickedWord && (
+                  <div className="p-4 rounded-2xl bg-[#00F0FF]/10 border border-[#00F0FF]/35 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-[#00F0FF]">
+                          Selected Word: <span className="text-white font-display text-sm">{pickedWord.word}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-300 mt-0.5 italic">“{pickedWord.line}”</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPickedWord(null)}
+                        className="p-1.5 rounded-lg bg-white/10 text-slate-300 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={vocabEn}
+                        onChange={(e) => setVocabEn(e.target.value)}
+                        placeholder="English meaning..."
+                        className="min-h-[38px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                      />
+                      <input
+                        type="text"
+                        value={vocabOm}
+                        onChange={(e) => setVocabOm(e.target.value)}
+                        placeholder="Afaan Oromo..."
+                        className="min-h-[38px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                      />
+                      <input
+                        type="text"
+                        value={vocabAm}
+                        onChange={(e) => setVocabAm(e.target.value)}
+                        placeholder="አማርኛ..."
+                        className="min-h-[38px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSaveWordToVocab}
+                        className="min-h-[40px] px-4 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Save to Trilingual Vocabulary
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSaveLineAsQuote}
+                        className="min-h-[40px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Quote className="w-3.5 h-3.5" /> Save Line to Quotes Sanctuary
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-3 max-h-[460px] overflow-y-auto pr-2 leading-relaxed">
+                  {songbookLines.map((line) => (
+                    <div key={line.lineIndex} className="space-y-1">
+                      {line.partTag && (
+                        <span className="inline-block px-2 py-0.5 rounded-md bg-[#F5B041]/15 border border-[#F5B041]/30 text-[10px] font-bold uppercase tracking-wider text-[#F5B041]">
+                          {line.partTag}
+                        </span>
+                      )}
+                      {!line.isSectionHeader && (
+                        <div className="flex flex-wrap gap-x-1.5 gap-y-1 text-sm text-slate-200">
+                          {line.words.map((w, wIdx) => (
+                            <button
+                              key={`${line.lineIndex}_${wIdx}`}
+                              type="button"
+                              onClick={() => handlePickSongbookWord(w, line.rawLine)}
+                              className="px-1 py-0.5 rounded-md hover:bg-[#00F0FF]/20 hover:text-[#00F0FF] transition cursor-pointer"
+                            >
+                              {w}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div className="py-12 text-center text-sm text-slate-400">
+                Select a song on the left to read lyrics offline and collect vocabulary words.
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -908,6 +1393,131 @@ export const MusicView: React.FC = () => {
                 className="auth-btn rounded-xl bg-white/10 text-white font-semibold px-4"
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* SINGLE SONG QUICK-EDIT IMPORT MODAL (v7) */}
+      {pendingSingleFile && (
+        <div
+          id="v7_single_song_modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="v7_single_song_title"
+          className="auth-modal-overlay"
+        >
+          <div className="auth-card glass-panel rounded-3xl p-5 sm:p-6 shadow-2xl border border-emerald-400/35 max-w-lg">
+            <div className="flex items-center justify-between gap-3 mb-4">
+              <div className="min-w-0">
+                <h2 id="v7_single_song_title" className="font-display text-lg font-bold text-white truncate">
+                  Import Single Offline Song
+                </h2>
+                <p className="text-xs text-slate-400 truncate">
+                  {pendingSingleFile.name} · {formatBytesCompact(pendingSingleFile.size)}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={singleSaving}
+                onClick={() => setPendingSingleFile(null)}
+                aria-label="Cancel single song import"
+                className="min-w-[44px] min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center text-white shrink-0 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 mb-5">
+              <div className="auth-field !mb-0">
+                <label className="auth-label">Cleaned Song Title</label>
+                <div className="auth-input-row">
+                  <input
+                    id="v7_single_title_input"
+                    type="text"
+                    value={singleTitle}
+                    onChange={(e) => setSingleTitle(e.target.value)}
+                    placeholder="Song title..."
+                    className="auth-input"
+                  />
+                </div>
+              </div>
+
+              <div className="auth-field !mb-0">
+                <label className="auth-label">Artist Name</label>
+                <div className="auth-input-row">
+                  <input
+                    id="v7_single_artist_input"
+                    type="text"
+                    value={singleArtist}
+                    onChange={(e) => setSingleArtist(e.target.value)}
+                    placeholder="e.g. Teddy Afro, Hachalu, Maher Zain..."
+                    className="auth-input"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="auth-label mb-1.5">Lyrics Search Language Tag</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'en', label: '[EN] English' },
+                    { id: 'om', label: '[OM] Afaan Oromo' },
+                    { id: 'am', label: '[AM] አማርኛ' },
+                  ].map((l) => (
+                    <button
+                      key={l.id}
+                      type="button"
+                      onClick={() => setSingleLang(l.id as typeof singleLang)}
+                      className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold cursor-pointer ${
+                        singleLang === l.id ? 'bg-[#F5B041] text-slate-950' : 'bg-white/5 text-slate-300'
+                      }`}
+                    >
+                      {l.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {vault.playlists.length > 0 && (
+                <div>
+                  <label className="auth-label mb-1.5 block">Add to Playlist (Optional)</label>
+                  <select
+                    id="v7_single_playlist_select"
+                    value={singlePlaylistId}
+                    onChange={(e) => setSinglePlaylistId(e.target.value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-black/55 border border-white/15 text-xs text-white"
+                  >
+                    <option value="">Offline Vault Only (No specific playlist)</option>
+                    {vault.playlists.map((pl) => (
+                      <option key={pl.id} value={pl.id}>
+                        {pl.name} ({pl.tracks.length} tracks)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                disabled={singleSaving}
+                onClick={() => handleConfirmSingleImport(true)}
+                className="min-h-[46px] flex-1 px-4 rounded-xl bg-gradient-to-r from-[#00F0FF] to-[#0EA5E9] text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <Play className="w-4 h-4 shrink-0" />
+                {singleSaving ? 'Saving to IndexedDB...' : 'Play Immediately'}
+              </button>
+              <button
+                type="button"
+                disabled={singleSaving}
+                onClick={() => handleConfirmSingleImport(false)}
+                className="min-h-[46px] flex-1 px-4 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <ListPlus className="w-4 h-4 shrink-0" />
+                Add to Offline Playlist
               </button>
             </div>
           </div>

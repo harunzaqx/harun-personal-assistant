@@ -1,23 +1,41 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
+  Brain,
   Calculator,
   Calendar,
+  CheckSquare,
   History,
+  Mic,
+  MicOff,
   Pencil,
   Plus,
   Printer,
   Sparkles,
+  Target,
   Trash2,
   TrendingUp,
   UserCheck,
+  Users,
   X,
 } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
-import { AssessmentCategory, AssessmentReason, ScoreLogEntry, SubjectRecord } from '../types/vault';
+import { useAI } from '../context/AIContext';
+import {
+  AssessmentCategory,
+  AssessmentReason,
+  FeynmanSessionEntry,
+  PeerBenchmarkEntry,
+  ScoreLogEntry,
+  SubjectRecord,
+  UpcomingExamEntry,
+} from '../types/vault';
 import { StudySuite } from '../components/StudySuite';
+import { AchievementCardModal } from '../components/AchievementCardModal';
 import { SoundFX } from '../utils/soundfx';
 import { toEthiopianDate } from '../utils/ethiopianDate';
+import { createDefaultFeaturesV6, createDefaultFeaturesV7 } from '../data/seedData';
+import { sanitizePlainText } from '../utils/sanitize';
 
 const ASSESSMENT_REASONS: AssessmentReason[] = [
   'Mid Exam',
@@ -185,14 +203,66 @@ function evaluateScoreExpression(raw: string): { ok: boolean; value: number } {
 }
 
 export const SchoolView: React.FC = () => {
-  const { vault, updateVault, metrics } = useVault();
-  const [tab, setTab] = useState<'this' | 'next' | 'history' | 'suite' | 'timetable'>('this');
+  const { vault, updateVault, metrics, registerBackHandler, unregisterBackHandler } = useVault();
+  const { sendMessageToSpruce, sending: aiSending } = useAI();
+  const [tab, setTab] = useState<'this' | 'next' | 'history' | 'suite' | 'timetable' | 'mastery_lab'>('this');
   const [selectedSubject, setSelectedSubject] = useState<SubjectRecord | null>(null);
   const [isNextMode, setIsNextMode] = useState(false);
 
-  // Add Subject modal
+  // Add Subject & Rank Card modals
   const [showAddSubj, setShowAddSubj] = useState(false);
   const [newSubjName, setNewSubjName] = useState('');
+  const [showRankCard, setShowRankCard] = useState(false);
+
+  // Feature #2: Peer Accountability Comparison Log
+  const [peerSubjectId, setPeerSubjectId] = useState('');
+  const [peerLabel, setPeerLabel] = useState('Mid Exam');
+  const [peerMyScore, setPeerMyScore] = useState(88);
+  const [peerClassTop, setPeerClassTop] = useState(96);
+  const [peerGroupAvg, setPeerGroupAvg] = useState(82);
+
+  // Feature #7: Feynman Technique Active Recall Explainer
+  const [feynmanSubject, setFeynmanSubject] = useState('Mathematics');
+  const [feynmanTopic, setFeynmanTopic] = useState('');
+  const [feynmanText, setFeynmanText] = useState('');
+  const [feynmanListening, setFeynmanListening] = useState(false);
+  const [feynmanNotice, setFeynmanNotice] = useState('');
+  const feynmanRecRef = useRef<any>(null);
+
+  // Feature #10: Exam Day Countdown & Bag Checklist Guard
+  const [examSubjectName, setExamSubjectName] = useState('Mathematics');
+  const [examTitle, setExamTitle] = useState('Midterm Exam');
+  const [examDate, setExamDate] = useState(() => {
+    const d = new Date(Date.now() + 3 * 86400000);
+    return d.toISOString().slice(0, 10);
+  });
+
+  useEffect(() => {
+    if (selectedSubject) {
+      registerBackHandler('school_subject_modal', () => setSelectedSubject(null));
+    } else {
+      unregisterBackHandler('school_subject_modal');
+    }
+    return () => unregisterBackHandler('school_subject_modal');
+  }, [registerBackHandler, selectedSubject, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (showAddSubj) {
+      registerBackHandler('school_add_subject', () => setShowAddSubj(false));
+    } else {
+      unregisterBackHandler('school_add_subject');
+    }
+    return () => unregisterBackHandler('school_add_subject');
+  }, [registerBackHandler, showAddSubj, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (tab !== 'this') {
+      registerBackHandler('school_subtab', () => setTab('this'));
+    } else {
+      unregisterBackHandler('school_subtab');
+    }
+    return () => unregisterBackHandler('school_subtab');
+  }, [registerBackHandler, tab, unregisterBackHandler]);
 
   // Structured Assessment Form (Reason, Out Of, Get, On, By)
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
@@ -500,6 +570,17 @@ export const SchoolView: React.FC = () => {
         </div>
         <div className="flex flex-wrap gap-2">
           <button
+            id="v7_school_rank_card_btn"
+            type="button"
+            onClick={() => {
+              SoundFX.click();
+              setShowRankCard(true);
+            }}
+            className="min-h-[42px] px-4 rounded-xl bg-[#F5B041]/15 border border-[#F5B041]/40 hover:bg-[#F5B041]/25 text-xs font-semibold text-[#F5B041] flex items-center gap-1.5 cursor-pointer"
+          >
+            <Award className="w-4 h-4" /> Rank Card PNG
+          </button>
+          <button
             type="button"
             onClick={() => window.print()}
             className="min-h-[42px] px-4 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
@@ -561,6 +642,7 @@ export const SchoolView: React.FC = () => {
           { id: 'history', label: 'Past-Year Archive' },
           { id: 'suite', label: 'Study Suite & AI Viva' },
           { id: 'timetable', label: 'Weekly Timetable' },
+          { id: 'mastery_lab', label: 'Peer Log, Feynman & Exams' },
         ].map((t) => (
           <button
             key={t.id}
@@ -647,6 +729,137 @@ export const SchoolView: React.FC = () => {
             </h3>
             <canvas ref={radarCanvasRef} width={720} height={210} className="w-full h-48 rounded-xl bg-black/40 border border-white/10" />
           </div>
+
+          {/* Interactive Exam Grade & Semester Target Reverse-Calculator */}
+          {(() => {
+            const targetAvg = Math.max(
+              1,
+              Math.min(100, vault.featuresV6?.reverseCalcTargetAvg ?? 95)
+            );
+            const subjRows = activeSubjects.map((s) => {
+              const st = computeSubjectStats(s);
+              const neededPoints = round2(Math.max(0, targetAvg - st.totalGet));
+              const achievable = st.maxAverage >= targetAvg;
+              const secured = st.totalGet >= targetAvg;
+              const requiredOfRemainingPct =
+                st.remainingPoints > 0 ? Math.round((neededPoints / st.remainingPoints) * 1000) / 10 : 0;
+              return {
+                subject: s,
+                stats: st,
+                neededPoints,
+                achievable,
+                secured,
+                requiredOfRemainingPct,
+              };
+            });
+
+            const totalGetAll = round2(subjRows.reduce((a, r) => a + r.stats.totalGet, 0));
+            const totalRemAll = round2(subjRows.reduce((a, r) => a + r.stats.remainingPoints, 0));
+            const totalMaxAll = round2(subjRows.reduce((a, r) => a + r.stats.maxAverage, 0));
+            const desiredTotalAll = round2(targetAvg * subjRows.length);
+            const neededTotalAll = round2(Math.max(0, desiredTotalAll - totalGetAll));
+            const overallReqPct = totalRemAll > 0 ? Math.round((neededTotalAll / totalRemAll) * 1000) / 10 : 0;
+
+            return (
+              <div className="glass-panel rounded-2xl p-5 border border-[#F5B041]/25 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                      <Target className="w-4 h-4 text-[#F5B041]" /> Semester Target Reverse-Calculator
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Set your desired final semester score out of 100% — see the exact score needed on remaining exams/assessments per subject.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[85, 90, 95, 98, 100].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          SoundFX.click();
+                          updateVault((prev) => {
+                            const f6 = prev.featuresV6 || createDefaultFeaturesV6();
+                            return { ...prev, featuresV6: { ...f6, reverseCalcTargetAvg: preset } };
+                          });
+                        }}
+                        className={`min-h-[36px] px-2.5 rounded-lg font-mono text-xs font-bold cursor-pointer ${
+                          targetAvg === preset
+                            ? 'bg-[#F5B041] text-slate-950'
+                            : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                        }`}
+                      >
+                        {preset}%
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      step={0.5}
+                      value={targetAvg}
+                      onChange={(e) => {
+                        const val = Math.max(1, Math.min(100, Number(e.target.value) || 95));
+                        updateVault((prev) => {
+                          const f6 = prev.featuresV6 || createDefaultFeaturesV6();
+                          return { ...prev, featuresV6: { ...f6, reverseCalcTargetAvg: val } };
+                        });
+                      }}
+                      className="w-16 min-h-[36px] px-2 rounded-lg bg-black/50 border border-[#00F0FF]/40 font-mono text-xs font-bold text-[#00F0FF] text-center"
+                    />
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                  <span className="text-slate-300">
+                    Overall Goal: <strong className="text-[#F5B041]">{desiredTotalAll}</strong> / {subjRows.length * 100} pts ({targetAvg}% avg)
+                  </span>
+                  <span className={totalMaxAll >= desiredTotalAll ? 'text-[#00F0FF]' : 'text-rose-300'}>
+                    {totalGetAll >= desiredTotalAll
+                      ? 'Target Already Secured!'
+                      : totalMaxAll < desiredTotalAll
+                        ? `Impossible (Overall Ceiling: ${round2(totalMaxAll / Math.max(1, subjRows.length))}%)`
+                        : `Need ${neededTotalAll} of ${totalRemAll} remaining pts (${overallReqPct}% avg on remaining work)`}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  {subjRows.map((row) => (
+                    <div
+                      key={row.subject.id}
+                      className={`p-3 rounded-xl border text-xs space-y-1.5 ${
+                        row.secured
+                          ? 'bg-emerald-500/12 border-emerald-400/35'
+                          : !row.achievable
+                            ? 'bg-rose-500/10 border-rose-400/30'
+                            : 'bg-black/40 border-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-display font-bold text-white truncate">{row.subject.name}</span>
+                        <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                          {row.stats.totalGet}/{row.stats.totalOutOf}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono">
+                        {row.secured ? (
+                          <span className="text-emerald-300 font-bold">Secured ({row.stats.totalGet} ≥ {targetAvg})</span>
+                        ) : !row.achievable ? (
+                          <span className="text-rose-300 font-bold">
+                            Max Ceiling {row.stats.maxAverage}% (&lt; {targetAvg}%)
+                          </span>
+                        ) : (
+                          <span className="text-[#00F0FF]">
+                            Need <strong>{row.neededPoints}</strong> / {row.stats.remainingPoints} left ({row.requiredOfRemainingPct}%)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -748,6 +961,534 @@ export const SchoolView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* TAB 6: PEER BENCHMARKS (#2), FEYNMAN ACTIVE RECALL (#7), EXAM COUNTDOWN & BAG GUARD (#10) */}
+      {tab === 'mastery_lab' && (() => {
+        const v7 = vault.featuresV7 || createDefaultFeaturesV7();
+        const activeSubjForPeer =
+          vault.subjects.find((s) => s.id === (peerSubjectId || vault.subjects[0]?.id)) || vault.subjects[0];
+        const todayStr = new Date().toISOString().slice(0, 10);
+
+        const handleSavePeerBenchmark = () => {
+          if (!activeSubjForPeer) return;
+          const cleanLabel = sanitizePlainText(peerLabel, 60) || 'Assessment';
+          const entry: PeerBenchmarkEntry = {
+            id: `v7_peer_${Date.now()}`,
+            subjectId: activeSubjForPeer.id,
+            subjectName: activeSubjForPeer.name,
+            assessmentLabel: cleanLabel,
+            myScorePct: Math.max(0, Math.min(100, Number(peerMyScore) || 0)),
+            classTopPct: Math.max(0, Math.min(100, Number(peerClassTop) || 0)),
+            studyGroupAvgPct: Math.max(0, Math.min(100, Number(peerGroupAvg) || 0)),
+            date: todayStr,
+          };
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              featuresV7: {
+                ...cur,
+                peerBenchmarks: [entry, ...cur.peerBenchmarks].slice(0, 40),
+              },
+            };
+          });
+          SoundFX.chime();
+        };
+
+        const toggleFeynmanMic = () => {
+          if (feynmanListening) {
+            try {
+              feynmanRecRef.current?.stop?.();
+            } catch {
+              // ignore
+            }
+            setFeynmanListening(false);
+            return;
+          }
+          const win = window as unknown as {
+            SpeechRecognition?: new () => any;
+            webkitSpeechRecognition?: new () => any;
+          };
+          const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
+          if (!SR) {
+            setFeynmanNotice('Voice input unavailable in this browser — type your Feynman explanation below.');
+            return;
+          }
+          try {
+            const rec = new SR();
+            rec.lang = 'en-US';
+            rec.interimResults = false;
+            rec.onresult = (ev: any) => {
+              const transcript = ev.results?.[0]?.[0]?.transcript || '';
+              if (transcript) {
+                setFeynmanText((prev) => (prev ? `${prev} ${transcript}` : transcript));
+              }
+              setFeynmanListening(false);
+            };
+            rec.onerror = () => setFeynmanListening(false);
+            rec.onend = () => setFeynmanListening(false);
+            feynmanRecRef.current = rec;
+            rec.start();
+            setFeynmanListening(true);
+            setFeynmanNotice('');
+          } catch {
+            setFeynmanListening(false);
+          }
+        };
+
+        const handleGradeFeynman = async () => {
+          const cleanTopic = sanitizePlainText(feynmanTopic, 80);
+          const cleanExpl = sanitizePlainText(feynmanText, 1200);
+          if (!cleanTopic || cleanExpl.length < 12) {
+            setFeynmanNotice('Enter a topic name and explain it simply (at least 12 characters).');
+            return;
+          }
+          setFeynmanNotice('Grading explanation clarity...');
+          const prompt = `Evaluate this student's Feynman Technique explanation for ${feynmanSubject} — Topic: "${cleanTopic}". Explanation: "${cleanExpl}". Return STRICT JSON ONLY: {"score": 0-100, "feedback": "1 concise sentence identifying missing steps or praise."}`;
+          let clarityScore = Math.min(96, Math.max(48, Math.round(45 + Math.min(45, cleanExpl.split(/\s+/).length * 1.4))));
+          let gapsFeedback = 'Clear intuition! Add one concrete formula or real-world example to reach 100% mastery.';
+          try {
+            const reply = await sendMessageToSpruce(prompt);
+            const jsonMatch = reply.match(/\{[\s\S]*\}/);
+            if (jsonMatch) {
+              const parsed = JSON.parse(jsonMatch[0]) as { score?: number; feedback?: string };
+              if (typeof parsed.score === 'number' && Number.isFinite(parsed.score)) {
+                clarityScore = Math.max(0, Math.min(100, Math.round(parsed.score)));
+              }
+              if (parsed.feedback) {
+                gapsFeedback = sanitizePlainText(parsed.feedback, 220);
+              }
+            } else if (reply.trim()) {
+              gapsFeedback = sanitizePlainText(reply, 220);
+            }
+          } catch {
+            // Deterministic local fallback already initialized above
+          }
+
+          const session: FeynmanSessionEntry = {
+            id: `v7_feyn_${Date.now()}`,
+            subject: sanitizePlainText(feynmanSubject, 40) || 'General',
+            topic: cleanTopic,
+            explanation: cleanExpl,
+            clarityScore,
+            gapsFeedback,
+            date: todayStr,
+          };
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              mirror: { ...prev.mirror, xp: prev.mirror.xp + 20 },
+              featuresV7: {
+                ...cur,
+                feynmanSessions: [session, ...cur.feynmanSessions].slice(0, 30),
+              },
+            };
+          });
+          SoundFX.chime();
+          setFeynmanTopic('');
+          setFeynmanText('');
+          setFeynmanNotice(`Scored ${clarityScore}% clarity (+20 XP).`);
+        };
+
+        const DEFAULT_CHECKLIST_ITEMS = ['Student ID', 'Calculator & Pens', 'Key Formulas Sheet', 'Early Sleep (8h)'];
+        const handleAddExam = () => {
+          const cleanTitle = sanitizePlainText(examTitle, 70);
+          if (!cleanTitle || !examDate) return;
+          const checklist: Record<string, boolean> = {};
+          DEFAULT_CHECKLIST_ITEMS.forEach((item) => {
+            checklist[item] = false;
+          });
+          const item: UpcomingExamEntry = {
+            id: `v7_exam_${Date.now()}`,
+            subjectName: sanitizePlainText(examSubjectName, 45) || 'Mathematics',
+            title: cleanTitle,
+            examDate,
+            readinessChecklist: checklist,
+          };
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              featuresV7: {
+                ...cur,
+                upcomingExams: [...cur.upcomingExams, item].sort((a, b) => a.examDate.localeCompare(b.examDate)),
+              },
+            };
+          });
+          SoundFX.chime();
+          setExamTitle('');
+        };
+
+        const toggleExamCheck = (examId: string, key: string) => {
+          SoundFX.click();
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              featuresV7: {
+                ...cur,
+                upcomingExams: cur.upcomingExams.map((ex) =>
+                  ex.id === examId
+                    ? {
+                        ...ex,
+                        readinessChecklist: {
+                          ...ex.readinessChecklist,
+                          [key]: !ex.readinessChecklist[key],
+                        },
+                      }
+                    : ex
+                ),
+              },
+            };
+          });
+        };
+
+        const removeExam = (examId: string) => {
+          SoundFX.click();
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              featuresV7: {
+                ...cur,
+                upcomingExams: cur.upcomingExams.filter((ex) => ex.id !== examId),
+              },
+            };
+          });
+        };
+
+        return (
+          <div className="space-y-6">
+            {/* FEATURE #10: EXAM COUNTDOWN & BAG/READINESS GUARD */}
+            <section id="v7_exam_countdown_guard" className="glass-panel rounded-2xl p-5 space-y-4 border border-[#00F0FF]/25">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                    <CheckSquare className="w-5 h-5 text-[#00F0FF]" /> Exam Day Countdown &amp; Readiness Guard
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Automatically feeds 48h &amp; 24h Smart Notification Center alerts and tracks bag essentials.
+                  </p>
+                </div>
+                <span className="text-xs font-mono text-[#F5B041]">
+                  {v7.upcomingExams.length} Scheduled
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                <select
+                  value={examSubjectName}
+                  onChange={(e) => setExamSubjectName(e.target.value)}
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                >
+                  {vault.subjects.map((s) => (
+                    <option key={s.id} value={s.name}>{s.name}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={examTitle}
+                  onChange={(e) => setExamTitle(e.target.value)}
+                  placeholder="Exam title (e.g. Midterm Exam)"
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <input
+                  type="date"
+                  value={examDate}
+                  onChange={(e) => setExamDate(e.target.value)}
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddExam}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
+                >
+                  Schedule Exam
+                </button>
+              </div>
+
+              {v7.upcomingExams.length === 0 ? (
+                <div className="p-4 rounded-xl bg-black/40 border border-white/10 text-xs text-slate-400 text-center">
+                  No upcoming exams added yet. Schedule your next test above for automatic 48h/24h alerts &amp; bag prep checklist.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {v7.upcomingExams.map((ex) => {
+                    const diffDays = Math.ceil(
+                      (new Date(`${ex.examDate}T08:00:00`).getTime() - Date.now()) / 86400000
+                    );
+                    const checks = Object.entries(ex.readinessChecklist || {});
+                    const doneCount = checks.filter(([, ok]) => ok).length;
+                    const urgent = diffDays <= 2 && diffDays >= 0;
+                    return (
+                      <div
+                        key={ex.id}
+                        className={`p-4 rounded-2xl bg-black/45 border space-y-3 ${
+                          urgent ? 'border-[#F5B041]/55' : 'border-white/10'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-mono text-[#00F0FF]">{ex.subjectName}</div>
+                            <div className="font-display font-bold text-sm text-white truncate">{ex.title}</div>
+                            <div className="text-[11px] font-mono text-slate-400">
+                              {ex.examDate} ({formatSafeEthDate(ex.examDate)})
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`px-2.5 py-1 rounded-lg font-mono text-xs font-bold ${
+                                diffDays < 0
+                                  ? 'bg-white/10 text-slate-400'
+                                  : urgent
+                                  ? 'bg-[#F5B041]/20 text-[#F5B041]'
+                                  : 'bg-[#00F0FF]/15 text-[#00F0FF]'
+                              }`}
+                            >
+                              {diffDays < 0 ? 'Passed' : diffDays === 0 ? 'TODAY' : `${diffDays}d left`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => removeExam(ex.id)}
+                              aria-label="Remove exam"
+                              className="p-1.5 rounded-lg bg-white/5 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="text-[11px] text-slate-400 flex justify-between">
+                          <span>Bag &amp; Sleep Readiness</span>
+                          <span className="font-mono text-emerald-300">{doneCount}/{checks.length} ready</span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {checks.map(([item, checked]) => (
+                            <button
+                              key={item}
+                              type="button"
+                              onClick={() => toggleExamCheck(ex.id, item)}
+                              className={`px-2.5 py-2 rounded-lg text-[11px] text-left border transition cursor-pointer flex items-center gap-1.5 ${
+                                checked
+                                  ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                                  : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/10'
+                              }`}
+                            >
+                              <span className={`w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0 ${checked ? 'bg-emerald-400 border-emerald-400 text-slate-950 font-bold' : 'border-white/30'}`}>
+                                {checked ? '✓' : ''}
+                              </span>
+                              <span className="truncate">{item}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* FEATURE #7: ACTIVE RECALL & FEYNMAN TECHNIQUE EXPLAINER */}
+            <section id="v7_feynman_lab" className="glass-panel rounded-2xl p-5 space-y-4 border border-[#F5B041]/25">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                    <Brain className="w-5 h-5 text-[#F5B041]" /> Active Recall &amp; Feynman Technique Lab
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Explain any concept in plain language (type or speak) — Spruce grades your clarity from 0–100% and pinpoints gaps.
+                  </p>
+                </div>
+                <span className="text-xs font-mono text-emerald-400">+20 XP / Session</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <select
+                  value={feynmanSubject}
+                  onChange={(e) => setFeynmanSubject(e.target.value)}
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                >
+                  {vault.subjects.map((s) => (
+                    <option key={s.id} value={s.name}>{s.name}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={feynmanTopic}
+                  onChange={(e) => setFeynmanTopic(e.target.value)}
+                  placeholder="Concept (e.g. Quadratic Roots, Supply & Demand)"
+                  className="sm:col-span-2 min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+              </div>
+
+              <textarea
+                rows={3}
+                value={feynmanText}
+                onChange={(e) => setFeynmanText(e.target.value)}
+                placeholder="Teach it as if explaining to a 12-year-old without peeking at your notes..."
+                className="w-full p-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white leading-relaxed"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={toggleFeynmanMic}
+                    className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer border ${
+                      feynmanListening
+                        ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                        : 'bg-white/5 border-white/15 text-slate-200 hover:bg-white/10'
+                    }`}
+                  >
+                    {feynmanListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4 text-[#00F0FF]" />}
+                    {feynmanListening ? 'Stop Voice' : 'Speak Explanation'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={aiSending}
+                    onClick={handleGradeFeynman}
+                    className="min-h-[42px] px-5 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    {aiSending ? 'Evaluating...' : 'Grade Clarity & Save'}
+                  </button>
+                </div>
+                {feynmanNotice && <span className="text-xs text-[#00F0FF]">{feynmanNotice}</span>}
+              </div>
+
+              {v7.feynmanSessions.length > 0 && (
+                <div className="space-y-2 max-h-64 overflow-y-auto">
+                  {v7.feynmanSessions.slice(0, 8).map((fs) => (
+                    <div key={fs.id} className="p-3 rounded-xl bg-black/45 border border-white/10 space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-white">
+                          {fs.subject}: <span className="text-[#00F0FF]">{fs.topic}</span>
+                        </span>
+                        <span className="font-mono font-bold text-[#F5B041] shrink-0">
+                          Clarity {fs.clarityScore}% · {fs.date}
+                        </span>
+                      </div>
+                      <p className="text-slate-400 line-clamp-2">{fs.explanation}</p>
+                      <div className="text-[11px] text-emerald-300">Feedback: {fs.gapsFeedback}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* FEATURE #2: STUDY BUDDY & PEER ACCOUNTABILITY COMPARISON LOG */}
+            <section id="v7_peer_benchmark_log" className="glass-panel rounded-2xl p-5 space-y-4 border border-white/10">
+              <div>
+                <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                  <Users className="w-5 h-5 text-emerald-400" /> Peer Accountability &amp; Class Benchmark Log
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Track how your score compares with the Class Top Score and Study Group Average per exam.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                <select
+                  value={activeSubjForPeer?.id || ''}
+                  onChange={(e) => setPeerSubjectId(e.target.value)}
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                >
+                  {vault.subjects.map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={peerLabel}
+                  onChange={(e) => setPeerLabel(e.target.value)}
+                  placeholder="Assessment (e.g. Quiz 2)"
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <label className="flex flex-col text-[10px] text-slate-400">
+                  My %
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={peerMyScore}
+                    onChange={(e) => setPeerMyScore(Number(e.target.value))}
+                    className="min-h-[36px] mt-0.5 px-2.5 rounded-lg bg-black/50 border border-white/15 text-xs font-mono text-[#00F0FF]"
+                  />
+                </label>
+                <label className="flex flex-col text-[10px] text-slate-400">
+                  Class Top %
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={peerClassTop}
+                    onChange={(e) => setPeerClassTop(Number(e.target.value))}
+                    className="min-h-[36px] mt-0.5 px-2.5 rounded-lg bg-black/50 border border-white/15 text-xs font-mono text-[#F5B041]"
+                  />
+                </label>
+                <label className="flex flex-col text-[10px] text-slate-400">
+                  Group Avg %
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={peerGroupAvg}
+                    onChange={(e) => setPeerGroupAvg(Number(e.target.value))}
+                    className="min-h-[36px] mt-0.5 px-2.5 rounded-lg bg-black/50 border border-white/15 text-xs font-mono text-emerald-300"
+                  />
+                </label>
+              </div>
+              <button
+                type="button"
+                onClick={handleSavePeerBenchmark}
+                className="min-h-[42px] px-5 rounded-xl bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                Log Benchmark Comparison
+              </button>
+
+              {v7.peerBenchmarks.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {v7.peerBenchmarks.slice(0, 10).map((pb) => {
+                    const diffVsGroup = round2(pb.myScorePct - pb.studyGroupAvgPct);
+                    const gapToTop = round2(pb.classTopPct - pb.myScorePct);
+                    return (
+                      <div key={pb.id} className="p-3.5 rounded-xl bg-black/45 border border-white/10 text-xs space-y-1.5">
+                        <div className="flex justify-between gap-2">
+                          <span className="font-semibold text-white">{pb.subjectName} · {pb.assessmentLabel}</span>
+                          <span className="font-mono text-[11px] text-slate-400">{pb.date}</span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 font-mono text-center pt-1">
+                          <div className="p-1.5 rounded-lg bg-white/5">
+                            <div className="text-[10px] text-slate-400">You</div>
+                            <div className="text-[#00F0FF] font-bold">{pb.myScorePct}%</div>
+                          </div>
+                          <div className="p-1.5 rounded-lg bg-white/5">
+                            <div className="text-[10px] text-slate-400">Class Top</div>
+                            <div className="text-[#F5B041] font-bold">{pb.classTopPct}%</div>
+                          </div>
+                          <div className="p-1.5 rounded-lg bg-white/5">
+                            <div className="text-[10px] text-slate-400">Group Avg</div>
+                            <div className="text-emerald-300 font-bold">{pb.studyGroupAvgPct}%</div>
+                          </div>
+                        </div>
+                        <div className="flex justify-between text-[11px] pt-0.5">
+                          <span className={diffVsGroup >= 0 ? 'text-emerald-400' : 'text-rose-300'}>
+                            {diffVsGroup >= 0 ? `+${diffVsGroup}% above group` : `${diffVsGroup}% vs group`}
+                          </span>
+                          <span className="text-slate-400">
+                            {gapToTop <= 0 ? 'Class #1 Match!' : `${gapToTop}% behind top`}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        );
+      })()}
 
       {/* DEEP-DIVE SUBJECT MODAL (REASON / OUT OF / GET / ON / BY -> LOSS, REMAINING & MAX AVG) */}
       {selectedSubject && (() => {
@@ -1272,6 +2013,7 @@ export const SchoolView: React.FC = () => {
           </div>
         </div>
       )}
+      <AchievementCardModal open={showRankCard} onClose={() => setShowRankCard(false)} />
     </div>
   );
 };

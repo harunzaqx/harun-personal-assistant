@@ -1,8 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Award,
   BookMarked,
   CalendarDays,
   Check,
+  Clock,
   Copy,
   Eye,
   EyeOff,
@@ -11,18 +14,70 @@ import {
   ImagePlus,
   KeyRound,
   Lock,
+  Pin,
+  Plus,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
+  Trash2,
   Unlock,
+  Users,
 } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
 import { ethiopianToGregorian, toEthiopianDate } from '../utils/ethiopianDate';
 import { sha256Hex } from '../utils/crypto';
 import { SoundFX } from '../utils/soundfx';
+import { createDefaultFeaturesV7 } from '../data/seedData';
+import { sanitizePlainText } from '../utils/sanitize';
+import {
+  DistractionLogEntry,
+  TrustedCircleContact,
+  WeeklyDigestEntry,
+  WisdomRuleEntry,
+} from '../types/vault';
 
 export const LifeMirrorView: React.FC = () => {
-  const { vault, updateVault, metrics, incrementUpload, decrementUpload } = useVault();
-  const [tab, setTab] = useState<'mirror' | 'diary' | 'skills' | 'family' | 'shadow'>('mirror');
+  const {
+    vault,
+    updateVault,
+    metrics,
+    incrementUpload,
+    decrementUpload,
+    registerBackHandler,
+    unregisterBackHandler,
+  } = useVault();
+  const [tab, setTab] = useState<'mirror' | 'diary' | 'skills' | 'family' | 'shadow' | 'wisdom_focus'>('mirror');
+
+  useEffect(() => {
+    if (tab !== 'mirror') {
+      registerBackHandler('mirror_subtab', () => setTab('mirror'));
+    } else {
+      unregisterBackHandler('mirror_subtab');
+    }
+    return () => unregisterBackHandler('mirror_subtab');
+  }, [registerBackHandler, tab, unregisterBackHandler]);
+
+  // Feature #4: Wisdom Rules Board
+  const [wisdomRuleInput, setWisdomRuleInput] = useState('');
+
+  // Feature #8: Screen-Time & Distraction Firewall Logger
+  const [focusStudyMin, setFocusStudyMin] = useState(90);
+  const [focusDistractMin, setFocusDistractMin] = useState(25);
+  const [focusNote, setFocusNote] = useState('');
+
+  // Feature #9: Network, Mentors & Trusted Circle Directory
+  const [circleName, setCircleName] = useState('');
+  const [circleRole, setCircleRole] = useState('');
+  const [circleMet, setCircleMet] = useState('');
+  const [circleAdvice, setCircleAdvice] = useState('');
+  const [circleHelp, setCircleHelp] = useState('');
+  const [circleFollowUp, setCircleFollowUp] = useState('');
+  const [circleContact, setCircleContact] = useState('');
+
+  // Feature #12: Weekly Life Review & Growth Scorecard
+  const [digestWin, setDigestWin] = useState('');
+  const [digestLesson, setDigestLesson] = useState('');
+  const [digestFocus, setDigestFocus] = useState('');
 
   // Ethiopian Calendar Converter
   const [gregInput, setGregInput] = useState(new Date().toISOString().slice(0, 10));
@@ -166,6 +221,7 @@ export const LifeMirrorView: React.FC = () => {
           { id: 'skills', label: 'Skills, Books & Vocab' },
           { id: 'family', label: 'Mother Care, Docs & Moments' },
           { id: 'shadow', label: 'Double-Locked Shame & Passwords' },
+          { id: 'wisdom_focus', label: 'Wisdom, Firewall, Circle & Review' },
         ].map((t) => (
           <button
             key={t.id}
@@ -754,6 +810,589 @@ export const LifeMirrorView: React.FC = () => {
           )}
         </div>
       )}
+
+      {/* TAB 6: WISDOM RULES (#4), DISTRACTION FIREWALL (#8), TRUSTED CIRCLE (#9) & WEEKLY LIFE REVIEW (#12) */}
+      {tab === 'wisdom_focus' && (() => {
+        const v7 = vault.featuresV7 || createDefaultFeaturesV7();
+        const todayStr = new Date().toISOString().slice(0, 10);
+
+        // Safe public wisdom surfaced ONLY from mastered shadow lessons + non-secret reflections
+        const masteredShadowLessons = (vault.shadowVault.shameLogs || []).filter((s) => s.lessonMastered === true);
+        const warningReflections = (vault.whatTheySay || []).filter(
+          (w) => w.impactTag === 'Hurtful / Lesson Learned' || w.impactTag === 'Warning / Red Flag'
+        );
+
+        const totalDeepStudyMin = v7.distractionLogs.reduce((a, l) => a + l.deepStudyMin, 0);
+        const totalDistractMin = v7.distractionLogs.reduce((a, l) => a + l.distractionMin, 0);
+        const focusRatio =
+          totalDeepStudyMin + totalDistractMin > 0
+            ? Math.round((totalDeepStudyMin / (totalDeepStudyMin + totalDistractMin)) * 100)
+            : 100;
+        const todayDistractionMin = v7.distractionLogs
+          .filter((l) => l.date === todayStr)
+          .reduce((a, l) => a + l.distractionMin, 0);
+        const limitExceeded = todayDistractionMin > v7.dailyDistractionLimitMin;
+
+        // 7-day earned income from Hustles
+        const weekAgoMs = Date.now() - 7 * 86400000;
+        const weeklyEarnedEtb = Math.round(
+          v7.sideHustles
+            .filter((h) => h.status === 'Completed' && new Date(h.date).getTime() >= weekAgoMs)
+            .reduce((sum, h) => sum + (h.currency === 'USD' ? h.amount * 125 : h.amount), 0)
+        );
+        const weeklyDeepHours = Math.round(
+          (v7.distractionLogs
+            .filter((l) => new Date(l.date).getTime() >= weekAgoMs)
+            .reduce((s, l) => s + l.deepStudyMin, 0) /
+            60) *
+            10
+        ) / 10;
+
+        const addWisdomRule = (ruleText: string, source: WisdomRuleEntry['source']) => {
+          const clean = sanitizePlainText(ruleText, 240);
+          if (!clean) return;
+          const entry: WisdomRuleEntry = {
+            id: `v7_wis_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            rule: clean,
+            source,
+            pinned: true,
+            date: todayStr,
+          };
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              featuresV7: {
+                ...cur,
+                wisdomRules: [entry, ...cur.wisdomRules],
+              },
+            };
+          });
+          SoundFX.chime();
+        };
+
+        const togglePinRule = (id: string) => {
+          SoundFX.click();
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              featuresV7: {
+                ...cur,
+                wisdomRules: cur.wisdomRules.map((r) => (r.id === id ? { ...r, pinned: !r.pinned } : r)),
+              },
+            };
+          });
+        };
+
+        const deleteRule = (id: string) => {
+          SoundFX.click();
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              featuresV7: {
+                ...cur,
+                wisdomRules: cur.wisdomRules.filter((r) => r.id !== id),
+              },
+            };
+          });
+        };
+
+        const addFocusLog = () => {
+          const entry: DistractionLogEntry = {
+            id: `v7_foc_${Date.now()}`,
+            date: todayStr,
+            deepStudyMin: Math.max(0, Math.round(Number(focusStudyMin) || 0)),
+            distractionMin: Math.max(0, Math.round(Number(focusDistractMin) || 0)),
+            note: sanitizePlainText(focusNote, 120) || 'Daily Focus Audit',
+          };
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              mirror: { ...prev.mirror, xp: prev.mirror.xp + (entry.distractionMin <= cur.dailyDistractionLimitMin ? 15 : 5) },
+              featuresV7: {
+                ...cur,
+                distractionLogs: [entry, ...cur.distractionLogs].slice(0, 60),
+              },
+            };
+          });
+          setFocusNote('');
+          SoundFX.chime();
+        };
+
+        const addTrustedContact = () => {
+          const cleanName = sanitizePlainText(circleName, 70);
+          if (!cleanName) return;
+          const contact: TrustedCircleContact = {
+            id: `v7_circ_${Date.now()}`,
+            name: cleanName,
+            roleOrTitle: sanitizePlainText(circleRole, 60) || 'Mentor / Ally',
+            howWeMet: sanitizePlainText(circleMet, 100),
+            keyAdvice: sanitizePlainText(circleAdvice, 220),
+            howICanHelp: sanitizePlainText(circleHelp, 160),
+            nextFollowUp: circleFollowUp || '',
+            contact: sanitizePlainText(circleContact, 80),
+          };
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              featuresV7: {
+                ...cur,
+                trustedCircle: [contact, ...cur.trustedCircle],
+              },
+            };
+          });
+          setCircleName('');
+          setCircleRole('');
+          setCircleMet('');
+          setCircleAdvice('');
+          setCircleHelp('');
+          setCircleFollowUp('');
+          setCircleContact('');
+          SoundFX.chime();
+        };
+
+        const saveWeeklyDigest = () => {
+          const win = sanitizePlainText(digestWin, 220);
+          const lesson = sanitizePlainText(digestLesson, 220);
+          const focus = sanitizePlainText(digestFocus, 220);
+          if (!win && !lesson && !focus) return;
+          const summary = `Salah ${metrics.salahConsistencyPct}% · Avg ${metrics.semesterAvgPct}% · Deep Study ${weeklyDeepHours}h · Earned ${weeklyEarnedEtb} ETB`;
+          const digest: WeeklyDigestEntry = {
+            id: `v7_wk_${Date.now()}`,
+            weekLabel: `${ethConverted.monthName} ${ethConverted.day}, ${ethConverted.year} E.C.`,
+            topWin: win || 'Stayed disciplined.',
+            biggestLesson: lesson || 'Protected focus.',
+            nextWeekFocus: focus || '100% Semester Mastery.',
+            scoreSummary: summary,
+            createdAt: todayStr,
+          };
+          updateVault((prev) => {
+            const cur = prev.featuresV7 || createDefaultFeaturesV7();
+            return {
+              ...prev,
+              mirror: { ...prev.mirror, xp: prev.mirror.xp + 35 },
+              featuresV7: {
+                ...cur,
+                weeklyDigests: [digest, ...cur.weeklyDigests].slice(0, 30),
+              },
+            };
+          });
+          setDigestWin('');
+          setDigestLesson('');
+          setDigestFocus('');
+          SoundFX.chime();
+        };
+
+        return (
+          <div className="space-y-6">
+            {/* FEATURE #12: WEEKLY LIFE REVIEW & GROWTH SCORECARD */}
+            <section id="v7_weekly_review" className="glass-panel rounded-2xl p-5 space-y-4 border border-[#F5B041]/30">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                    <Award className="w-5 h-5 text-[#F5B041]" /> Weekly Life Review &amp; Growth Scorecard
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Auto-compiles your past 7 days across Salah, Study Focus, Semester Avg, and Skill Income (+35 XP per digest).
+                  </p>
+                </div>
+                <span className="text-xs font-mono text-[#00F0FF]">{ethConverted.formatted}</span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[11px] text-slate-400">7-Day Salah</div>
+                  <div className="font-mono text-lg font-bold text-emerald-400">{metrics.salahConsistencyPct}%</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[11px] text-slate-400">7-Day Deep Study</div>
+                  <div className="font-mono text-lg font-bold text-[#00F0FF]">{weeklyDeepHours}h</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[11px] text-slate-400">Semester Avg</div>
+                  <div className="font-mono text-lg font-bold text-white">{metrics.semesterAvgPct}%</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[11px] text-slate-400">7-Day Earned Skill</div>
+                  <div className="font-mono text-lg font-bold text-[#F5B041]">{weeklyEarnedEtb.toLocaleString()} ETB</div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  type="text"
+                  value={digestWin}
+                  onChange={(e) => setDigestWin(e.target.value)}
+                  placeholder="Biggest win this week..."
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  value={digestLesson}
+                  onChange={(e) => setDigestLesson(e.target.value)}
+                  placeholder="Biggest lesson learned..."
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  value={digestFocus}
+                  onChange={(e) => setDigestFocus(e.target.value)}
+                  placeholder="Next week's #1 non-negotiable..."
+                  className="min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={saveWeeklyDigest}
+                className="min-h-[42px] px-5 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                Save Weekly Digest (+35 XP)
+              </button>
+
+              {v7.weeklyDigests.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-56 overflow-y-auto">
+                  {v7.weeklyDigests.map((wd) => (
+                    <div key={wd.id} className="p-3.5 rounded-xl bg-black/45 border border-white/10 text-xs space-y-1">
+                      <div className="flex justify-between gap-2">
+                        <span className="font-semibold text-[#F5B041]">{wd.weekLabel}</span>
+                        <span className="font-mono text-[11px] text-slate-400">{wd.createdAt}</span>
+                      </div>
+                      <div className="text-[11px] font-mono text-[#00F0FF]">{wd.scoreSummary}</div>
+                      <div className="text-slate-200"><strong className="text-emerald-300">Win:</strong> {wd.topWin}</div>
+                      <div className="text-slate-300"><strong className="text-[#F5B041]">Lesson:</strong> {wd.biggestLesson}</div>
+                      <div className="text-slate-300"><strong className="text-[#00F0FF]">Next Focus:</strong> {wd.nextWeekFocus}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* FEATURE #8: SMART SCREEN-TIME & DISTRACTION FIREWALL LOGGER */}
+            <section id="v7_distraction_firewall" className="glass-panel rounded-2xl p-5 space-y-4 border border-[#00F0FF]/25">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                    <Clock className="w-5 h-5 text-[#00F0FF]" /> Screen-Time &amp; Distraction Firewall
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Compare daily deep study vs. phone/social time. Exceeding your limit triggers a Notification Center warning.
+                  </p>
+                </div>
+                <div className="text-right">
+                  <span className={`font-mono text-sm font-bold ${focusRatio >= 75 ? 'text-emerald-400' : 'text-[#F5B041]'}`}>
+                    Focus Ratio: {focusRatio}%
+                  </span>
+                </div>
+              </div>
+
+              {limitExceeded && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-400/40 text-xs text-rose-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-300" />
+                  Distraction Firewall Alert: Today&apos;s {todayDistractionMin}m social/phone usage exceeded your {v7.dailyDistractionLimitMin}m limit. Activate No-Zero-Day focus mode!
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <label className="flex flex-col text-[11px] text-slate-400">
+                  Daily Limit (min)
+                  <input
+                    type="number"
+                    min={10}
+                    max={300}
+                    value={v7.dailyDistractionLimitMin}
+                    onChange={(e) => {
+                      const val = Math.max(10, Math.min(300, Number(e.target.value) || 45));
+                      updateVault((prev) => {
+                        const cur = prev.featuresV7 || createDefaultFeaturesV7();
+                        return { ...prev, featuresV7: { ...cur, dailyDistractionLimitMin: val } };
+                      });
+                    }}
+                    className="min-h-[40px] mt-1 px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-[#F5B041]"
+                  />
+                </label>
+                <label className="flex flex-col text-[11px] text-slate-400">
+                  Deep Study (min)
+                  <input
+                    type="number"
+                    min={0}
+                    value={focusStudyMin}
+                    onChange={(e) => setFocusStudyMin(Number(e.target.value))}
+                    className="min-h-[40px] mt-1 px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-[#00F0FF]"
+                  />
+                </label>
+                <label className="flex flex-col text-[11px] text-slate-400">
+                  Phone / Distraction (min)
+                  <input
+                    type="number"
+                    min={0}
+                    value={focusDistractMin}
+                    onChange={(e) => setFocusDistractMin(Number(e.target.value))}
+                    className="min-h-[40px] mt-1 px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-rose-300"
+                  />
+                </label>
+                <label className="flex flex-col text-[11px] text-slate-400">
+                  Trigger / Note
+                  <input
+                    type="text"
+                    value={focusNote}
+                    onChange={(e) => setFocusNote(e.target.value)}
+                    placeholder="e.g. Locked phone away"
+                    className="min-h-[40px] mt-1 px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                  />
+                </label>
+              </div>
+              <button
+                type="button"
+                onClick={addFocusLog}
+                className="min-h-[42px] px-5 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                Log Daily Study vs. Distraction
+              </button>
+
+              {v7.distractionLogs.length > 0 && (
+                <div className="space-y-2 max-h-48 overflow-y-auto">
+                  {v7.distractionLogs.slice(0, 10).map((dl) => (
+                    <div key={dl.id} className="p-3 rounded-xl bg-black/45 border border-white/10 text-xs flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-semibold text-white">{dl.note}</span>
+                        <span className="text-[11px] font-mono text-slate-400 ml-2">{dl.date}</span>
+                      </div>
+                      <div className="flex items-center gap-3 font-mono">
+                        <span className="text-[#00F0FF]">Deep: {dl.deepStudyMin}m</span>
+                        <span className={dl.distractionMin > v7.dailyDistractionLimitMin ? 'text-rose-300 font-bold' : 'text-slate-300'}>
+                          Distraction: {dl.distractionMin}m
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* FEATURE #4: PERSONAL "MISTAKES I WILL NEVER REPEAT" WISDOM RULES BOARD */}
+            <section id="v7_wisdom_board" className="glass-panel rounded-2xl p-5 space-y-4 border border-emerald-400/25">
+              <div>
+                <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-emerald-400" /> “Mistakes I Will Never Repeat” Wisdom Rules Board
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Turn hard lessons into permanent personal commandments. Unmastered Shadow Vault secrets remain hidden behind your PIN.
+                </p>
+              </div>
+
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={wisdomRuleInput}
+                  onChange={(e) => setWisdomRuleInput(e.target.value)}
+                  placeholder="Write an ironclad rule (e.g. Never skip Fajr for late-night scrolling)..."
+                  className="flex-1 min-h-[42px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!wisdomRuleInput.trim()) return;
+                    addWisdomRule(wisdomRuleInput, 'Personal Rule');
+                    setWisdomRuleInput('');
+                  }}
+                  className="min-h-[42px] px-4 rounded-xl bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <Plus className="w-4 h-4" /> Pin Rule
+                </button>
+              </div>
+
+              {(masteredShadowLessons.length > 0 || warningReflections.length > 0) && (
+                <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 space-y-2">
+                  <div className="text-[11px] font-semibold text-[#F5B041]">
+                    Auto-Surfaced Mastered Lessons &amp; Red-Flag Reflections (Click to Promote to Iron Rule):
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {masteredShadowLessons.slice(0, 4).map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => addWisdomRule(s.reflection || s.title, 'Shadow Vault')}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-[11px] text-emerald-200 hover:bg-emerald-500/25 cursor-pointer text-left"
+                      >
+                        + {s.title}
+                      </button>
+                    ))}
+                    {warningReflections.slice(0, 4).map((w) => (
+                      <button
+                        key={w.id}
+                        type="button"
+                        onClick={() => addWisdomRule(w.reflection || `${w.personName}: ${w.content}`, 'What They Say')}
+                        className="px-3 py-1.5 rounded-lg bg-[#F5B041]/15 border border-[#F5B041]/30 text-[11px] text-[#F5B041] hover:bg-[#F5B041]/25 cursor-pointer text-left"
+                      >
+                        + {w.personName}: {(w.reflection || w.content).slice(0, 44)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {v7.wisdomRules.length === 0 ? (
+                  <div className="md:col-span-2 p-4 rounded-xl bg-black/40 border border-white/10 text-xs text-slate-400 text-center">
+                    No pinned rules yet. Add your first life rule above or promote a mastered lesson.
+                  </div>
+                ) : (
+                  v7.wisdomRules.map((r) => (
+                    <div
+                      key={r.id}
+                      className={`p-3.5 rounded-xl bg-black/45 border flex items-start justify-between gap-2 text-xs ${
+                        r.pinned ? 'border-emerald-400/40' : 'border-white/10'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white leading-relaxed">{r.rule}</div>
+                        <div className="text-[10px] font-mono text-slate-400 mt-1">
+                          Source: {r.source} · {r.date}
+                        </div>
+                      </div>
+                      <div className="flex gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => togglePinRule(r.id)}
+                          aria-label="Pin rule"
+                          className={`p-1.5 rounded-lg cursor-pointer ${
+                            r.pinned ? 'bg-emerald-400/20 text-emerald-300' : 'bg-white/5 text-slate-400'
+                          }`}
+                        >
+                          <Pin className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteRule(r.id)}
+                          aria-label="Delete rule"
+                          className="p-1.5 rounded-lg bg-white/5 text-slate-400 hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </section>
+
+            {/* FEATURE #9: PERSONAL NETWORK, MENTORS & TRUSTED CIRCLE DIRECTORY */}
+            <section id="v7_trusted_circle" className="glass-panel rounded-2xl p-5 space-y-4 border border-white/10">
+              <div>
+                <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                  <Users className="w-5 h-5 text-[#00F0FF]" /> Mentors &amp; Trusted Circle Directory
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Keep teachers, mentors, study partners, and loyal allies close — track advice given and how you can add value back.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  type="text"
+                  value={circleName}
+                  onChange={(e) => setCircleName(e.target.value)}
+                  placeholder="Full Name *"
+                  className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  value={circleRole}
+                  onChange={(e) => setCircleRole(e.target.value)}
+                  placeholder="Role (e.g. Physics Teacher, Mentor)"
+                  className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  value={circleContact}
+                  onChange={(e) => setCircleContact(e.target.value)}
+                  placeholder="Phone / Handle"
+                  className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  value={circleMet}
+                  onChange={(e) => setCircleMet(e.target.value)}
+                  placeholder="How we met / context"
+                  className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  value={circleAdvice}
+                  onChange={(e) => setCircleAdvice(e.target.value)}
+                  placeholder="Best advice they shared"
+                  className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  value={circleHelp}
+                  onChange={(e) => setCircleHelp(e.target.value)}
+                  placeholder="How I can help / thank them"
+                  className="min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                />
+                <label className="flex items-center gap-2 text-[11px] text-slate-400 sm:col-span-2">
+                  <span>Next Follow-Up:</span>
+                  <input
+                    type="date"
+                    value={circleFollowUp}
+                    onChange={(e) => setCircleFollowUp(e.target.value)}
+                    className="min-h-[38px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={addTrustedContact}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs cursor-pointer"
+                >
+                  Save to Circle
+                </button>
+              </div>
+
+              {v7.trustedCircle.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {v7.trustedCircle.map((c) => (
+                    <div key={c.id} className="p-4 rounded-xl bg-black/45 border border-white/10 text-xs space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-display font-bold text-sm text-white">{c.name}</div>
+                          <div className="text-[11px] text-[#00F0FF]">{c.roleOrTitle}{c.contact ? ` · ${c.contact}` : ''}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateVault((prev) => {
+                              const cur = prev.featuresV7 || createDefaultFeaturesV7();
+                              return {
+                                ...prev,
+                                featuresV7: {
+                                  ...cur,
+                                  trustedCircle: cur.trustedCircle.filter((x) => x.id !== c.id),
+                                },
+                              };
+                            })
+                          }
+                          aria-label="Remove contact"
+                          className="p-1.5 rounded-lg bg-white/5 text-slate-400 hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {c.howWeMet && <div className="text-slate-400">Context: {c.howWeMet}</div>}
+                      {c.keyAdvice && <div className="text-slate-200"><strong className="text-[#F5B041]">Advice:</strong> {c.keyAdvice}</div>}
+                      {c.howICanHelp && <div className="text-emerald-300">Value Back: {c.howICanHelp}</div>}
+                      {c.nextFollowUp && <div className="text-[11px] font-mono text-slate-400">Follow-Up: {c.nextFollowUp}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        );
+      })()}
     </div>
   );
 };

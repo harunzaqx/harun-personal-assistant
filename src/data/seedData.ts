@@ -1,4 +1,86 @@
-import { QuoteItem, SubjectRecord, VaultData, LifeQuestionEntry } from '../types/vault';
+import {
+  DashboardWidgetId,
+  FeaturesV6State,
+  FeaturesV7State,
+  QuoteItem,
+  SubjectRecord,
+  VaultData,
+  LifeQuestionEntry,
+} from '../types/vault';
+
+export const DEFAULT_DASHBOARD_WIDGET_ORDER: DashboardWidgetId[] = [
+  'clock_weather_eth',
+  'next_salah_barakah',
+  'top3_no_zero',
+  'school_rank_weakest',
+  'budget_have_to_buy',
+  'spruce_quick_ask',
+  'music_lyrics_peek',
+  'xp_self_trust_streak',
+  'daily_quote_question',
+  'hydration_focus_pad',
+];
+
+export function createDefaultDailyNonNegotiables(dateStr?: string) {
+  const date = dateStr || new Date().toISOString().slice(0, 10);
+  return {
+    date,
+    lockedIn: false,
+    items: [
+      { id: 'nn_study', slot: 'Study' as const, text: '90 min focused problem solving on priority subject', done: false },
+      { id: 'nn_ibada', slot: 'Ibada / Character' as const, text: 'Pray all 5 Salah on time & review daily Surah', done: false },
+      { id: 'nn_life', slot: 'Life / Skill' as const, text: 'Honor Mother & execute 1 high-value craft sprint', done: false },
+    ],
+  };
+}
+
+export function createDefaultFeaturesV6(dateStr?: string): FeaturesV6State {
+  return {
+    dailyNonNegotiables: createDefaultDailyNonNegotiables(dateStr),
+    mediaBookmarks: [],
+    reverseCalcTargetAvg: 95,
+  };
+}
+
+export function createDefaultFeaturesV7(dateStr?: string): FeaturesV7State {
+  const today = dateStr || new Date().toISOString().slice(0, 10);
+  return {
+    notificationState: {
+      readIds: [],
+      snoozedUntil: {},
+      clearedBeforeTs: 0,
+      nativePushEnabled: false,
+    },
+    dashboardWidgets: {
+      visibleIds: [...DEFAULT_DASHBOARD_WIDGET_ORDER],
+      order: [...DEFAULT_DASHBOARD_WIDGET_ORDER],
+      hydrationMl: 750,
+      hydrationDate: today,
+      scratchpad: '',
+      minimumViableDayDate: '',
+      minimumViableChecks: {},
+    },
+    goldenHourLogs: {},
+    peerBenchmarks: [],
+    wisdomRules: [
+      {
+        id: 'wr_default_1',
+        rule: 'Protect Fajr, honor Mother’s peace, and start exam revision 14 days early.',
+        source: 'Personal Rule',
+        pinned: true,
+        date: today,
+      },
+    ],
+    budgetWhatIfDailyCutEtb: 100,
+    feynmanSessions: [],
+    distractionLogs: [],
+    dailyDistractionLimitMin: 45,
+    trustedCircle: [],
+    upcomingExams: [],
+    sideHustles: [],
+    weeklyDigests: [],
+  };
+}
 
 export const CORE_SUBJECTS_DEFAULT: SubjectRecord[] = [
   {
@@ -418,6 +500,8 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
     videoBookmarks: [],
     entertainment: {
       offlineLyricsMap: {},
+      savedLyricsVault: {},
+      offlineAudioTracks: [],
     },
     watchlist: [
       { id: 'w1', title: 'Clean Code & Systems Architecture', type: 'Book', status: 'Watching', rating: 5, notes: 'Essential software craft.' },
@@ -580,6 +664,8 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
         createdAt: new Date().toISOString(),
       },
     ],
+    featuresV6: createDefaultFeaturesV6(today),
+    featuresV7: createDefaultFeaturesV7(today),
     settings: {
       siteTitle: 'Harun Personal Assistant',
       siteTagline: 'Private Life OS, Voice AI & Executive Manager',
@@ -595,6 +681,11 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
       performanceMode: 'balanced',
       wallpaperId: 'obsidian-aurora',
       customWallpaperUrl: '',
+      wallpaperSpeed: 1,
+      wallpaperIntensity: 70,
+      wallpaperDim: 25,
+      wallpaperBlurPx: 0,
+      wallpaperAutoTimeSync: false,
       showStatusIndicators: true,
       aiVibe: 'adaptive',
       spruceVoiceName: '',
@@ -607,6 +698,22 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
 
 export function migrateVaultSchema(raw: Partial<VaultData>): VaultData {
   const base = createInitialVault();
+  const mergedLyrics = {
+    ...(raw.entertainment?.offlineLyricsMap || {}),
+    ...(raw.entertainment?.savedLyricsVault || {}),
+  };
+  const rawFeatures = raw.featuresV6;
+  const fallbackFeatures = createDefaultFeaturesV6();
+  const rawV7 = raw.featuresV7;
+  const defaultV7 = createDefaultFeaturesV7();
+
+  const mergedOrder = Array.isArray(rawV7?.dashboardWidgets?.order)
+    ? Array.from(new Set([...rawV7!.dashboardWidgets!.order, ...DEFAULT_DASHBOARD_WIDGET_ORDER]))
+    : [...DEFAULT_DASHBOARD_WIDGET_ORDER];
+  const mergedVisible = Array.isArray(rawV7?.dashboardWidgets?.visibleIds)
+    ? rawV7!.dashboardWidgets!.visibleIds
+    : [...DEFAULT_DASHBOARD_WIDGET_ORDER];
+
   return {
     ...base,
     ...raw,
@@ -620,11 +727,52 @@ export function migrateVaultSchema(raw: Partial<VaultData>): VaultData {
     },
     shadowVault: { ...base.shadowVault, ...(raw.shadowVault || {}) },
     entertainment: {
-      offlineLyricsMap: { ...(raw.entertainment?.offlineLyricsMap || {}) },
+      offlineLyricsMap: mergedLyrics,
+      savedLyricsVault: mergedLyrics,
+      offlineAudioTracks: Array.isArray(raw.entertainment?.offlineAudioTracks)
+        ? raw.entertainment!.offlineAudioTracks
+        : [],
     },
     mirror: { ...base.mirror, ...(raw.mirror || {}) },
     whatTheySay: Array.isArray(raw.whatTheySay) ? raw.whatTheySay : [],
     haveToBuy: Array.isArray(raw.haveToBuy) ? raw.haveToBuy : [],
+    featuresV6: {
+      dailyNonNegotiables:
+        rawFeatures?.dailyNonNegotiables && Array.isArray(rawFeatures.dailyNonNegotiables.items)
+          ? rawFeatures.dailyNonNegotiables
+          : fallbackFeatures.dailyNonNegotiables,
+      mediaBookmarks: Array.isArray(rawFeatures?.mediaBookmarks) ? rawFeatures.mediaBookmarks : [],
+      reverseCalcTargetAvg:
+        typeof rawFeatures?.reverseCalcTargetAvg === 'number' && Number.isFinite(rawFeatures.reverseCalcTargetAvg)
+          ? rawFeatures.reverseCalcTargetAvg
+          : 95,
+    },
+    featuresV7: {
+      ...defaultV7,
+      ...(rawV7 || {}),
+      notificationState: {
+        ...defaultV7.notificationState,
+        ...(rawV7?.notificationState || {}),
+        readIds: Array.isArray(rawV7?.notificationState?.readIds) ? rawV7!.notificationState!.readIds : [],
+        snoozedUntil: rawV7?.notificationState?.snoozedUntil || {},
+      },
+      dashboardWidgets: {
+        ...defaultV7.dashboardWidgets,
+        ...(rawV7?.dashboardWidgets || {}),
+        order: mergedOrder,
+        visibleIds: mergedVisible,
+        minimumViableChecks: rawV7?.dashboardWidgets?.minimumViableChecks || {},
+      },
+      goldenHourLogs: rawV7?.goldenHourLogs || {},
+      peerBenchmarks: Array.isArray(rawV7?.peerBenchmarks) ? rawV7!.peerBenchmarks : [],
+      wisdomRules: Array.isArray(rawV7?.wisdomRules) ? rawV7!.wisdomRules : defaultV7.wisdomRules,
+      feynmanSessions: Array.isArray(rawV7?.feynmanSessions) ? rawV7!.feynmanSessions : [],
+      distractionLogs: Array.isArray(rawV7?.distractionLogs) ? rawV7!.distractionLogs : [],
+      trustedCircle: Array.isArray(rawV7?.trustedCircle) ? rawV7!.trustedCircle : [],
+      upcomingExams: Array.isArray(rawV7?.upcomingExams) ? rawV7!.upcomingExams : [],
+      sideHustles: Array.isArray(rawV7?.sideHustles) ? rawV7!.sideHustles : [],
+      weeklyDigests: Array.isArray(rawV7?.weeklyDigests) ? rawV7!.weeklyDigests : [],
+    },
     settings: { ...base.settings, ...(raw.settings || {}) },
     security: {
       bannedDevices: Array.isArray(raw.security?.bannedDevices) ? raw.security.bannedDevices : [],

@@ -1,10 +1,20 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { OfflineLyricCacheEntry, TrackItem } from '../types/vault';
+import { OfflineAudioTrackMeta, OfflineLyricCacheEntry, TrackItem } from '../types/vault';
 import { useVault } from './VaultContext';
 import { SoundFX } from '../utils/soundfx';
-import { getOfflineTrackSignature } from '../utils/offlineLyrics';
+import { getOfflineTrackSignature, parseOfflineTrackMeta } from '../utils/offlineLyrics';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
+import {
+  deleteAudioRecordFromIDB,
+  getAllAudioRecordsFromIDB,
+  OfflineAudioListItem,
+  saveAudioRecordToIDB,
+  updateAudioDurationInIDB,
+} from '../utils/offlineAudioDB';
+import { buildTimedLyricsTimeline, TimedLyricLine } from '../utils/lyricsEngine';
+import { createDefaultFeaturesV6 } from '../data/seedData';
+import { sanitizePlainText } from '../utils/sanitize';
 
 export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const EQ_PRESETS: Record<string, number[]> = {
@@ -67,9 +77,32 @@ interface MusicContextValue {
   setVisualizerMode: (m: 'bars' | 'ring' | 'vinyl') => void;
   analyserNode: AnalyserNode | null;
   lyricsLines: LrcLine[];
+  timedLyrics: TimedLyricLine[];
+  rawSyncedLyrics: string;
   plainLyrics: string;
   lyricsSource: string;
   lyricsLoading: boolean;
+  lyricOffsetSec: number;
+  adjustLyricOffset: (deltaSec: number) => void;
+  resetLyricOffset: () => void;
+  getRawAudioTime: () => number;
+  localTracks: TrackItem[];
+  offlineTracksMeta: OfflineAudioListItem[];
+  offlineStorageMb: number;
+  offlineLoading: boolean;
+  importOfflineFiles: (files: FileList | File[]) => Promise<number>;
+  importSingleOfflineTrack: (
+    file: File,
+    opts?: {
+      title?: string;
+      artist?: string;
+      folderName?: string;
+      playlistId?: string;
+    }
+  ) => Promise<TrackItem | null>;
+  removeOfflineTrack: (trackId: string) => Promise<void>;
+  refreshOfflineLibrary: () => Promise<void>;
+  bookmarkCurrentAudioMoment: (note?: string) => boolean;
   playTrack: (track: TrackItem, replaceQueue?: TrackItem[]) => void;
   playNextInQueue: (track: TrackItem) => void;
   addToQueue: (track: TrackItem) => void;
@@ -96,7 +129,13 @@ interface MusicContextValue {
     customArtist?: string,
     langHint?: 'auto' | 'en' | 'am' | 'om'
   ) => Promise<LyricsSearchResult>;
-  saveTrackLyricsToVault: (track: TrackItem, syncedLyrics: string, plainLyrics: string, source?: string) => void;
+  saveTrackLyricsToVault: (
+    track: TrackItem,
+    syncedLyrics: string,
+    plainLyrics: string,
+    source?: string,
+    options?: { wordSyncedLyrics?: string; timingOffsetSec?: number }
+  ) => void;
   stampLyricLine: (text: string) => void;
   saveCustomLyrics: (rawLrc: string) => void;
 }
@@ -129,11 +168,115 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [visualizerMode, setVisualizerMode] = useState<'bars' | 'ring' | 'vinyl'>('bars');
 
   const [lyricsLines, setLyricsLines] = useState<LrcLine[]>([]);
+  const [rawSyncedLyrics, setRawSyncedLyrics] = useState('');
   const [plainLyrics, setPlainLyrics] = useState('');
   const [lyricsSource, setLyricsSource] = useState('');
   const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [lyricOffsetSec, setLyricOffsetSec] = useState(0);
+
+  const [localTracks, setLocalTracks] = useState<TrackItem[]>([]);
+  const [offlineTracksMeta, setOfflineTracksMeta] = useState<OfflineAudioListItem[]>([]);
+  const [offlineStorageMb, setOfflineStorageMb] = useState(0);
+  const [offlineLoading, setOfflineLoading] = useState(false);
+  const blobUrlsRef = useRef<Map<string, string>>(new Map());
 
   const currentTrack = useMemo(() => queue[currentIndex] || null, [queue, currentIndex]);
+  const currentTrackRef = useRef<TrackItem | null>(null);
+
+  useEffect(() => {
+    currentTrackRef.current = currentTrack;
+  }, [currentTrack]);
+
+  const timedLyrics = useMemo(() => {
+    const dur = duration || currentTrack?.duration || 180;
+    return buildTimedLyricsTimeline(rawSyncedLyrics, plainLyrics, dur);
+  }, [currentTrack?.duration, duration, plainLyrics, rawSyncedLyrics]);
+
+  const getRawAudioTime = useCallback(() => {
+    return audioRef.current?.currentTime || 0;
+  }, []);
+
+  const refreshOfflineLibrary = useCallback(async () => {
+    setOfflineLoading(true);
+    try {
+      const records = await getAllAudioRecordsFromIDB();
+      const totalBytes = records.reduce((s, r) => s + (Number(r.sizeBytes) || r.blob?.size || 0), 0);
+      setOfflineStorageMb(Math.round((totalBytes / (1024 * 1024)) * 100) / 100);
+
+      const activeIds = new Set(records.map((r) => r.id));
+      // Revoke stale URLs no longer in IDB
+      for (const [id, url] of blobUrlsRef.current.entries()) {
+        if (!activeIds.has(id)) {
+          URL.revokeObjectURL(url);
+          blobUrlsRef.current.delete(id);
+        }
+      }
+
+      const tracks: TrackItem[] = [];
+      const metas: OfflineAudioListItem[] = [];
+
+      for (const rec of records) {
+        let blobUrl = blobUrlsRef.current.get(rec.id);
+        if (!blobUrl && rec.blob) {
+          try {
+            blobUrl = URL.createObjectURL(rec.blob);
+            blobUrlsRef.current.set(rec.id, blobUrl);
+          } catch {
+            blobUrl = '';
+          }
+        }
+        if (!blobUrl) continue;
+
+        tracks.push({
+          id: rec.id,
+          title: rec.title,
+          artist: rec.artist,
+          duration: rec.duration || 0,
+          artwork: '',
+          streamUrl: blobUrl,
+          source: rec.folderName ? `Offline (${rec.folderName})` : 'Offline Vault Audio',
+          isLocal: true,
+          signature: rec.signature,
+        });
+        metas.push({
+          id: rec.id,
+          title: rec.title,
+          artist: rec.artist,
+          duration: rec.duration || 0,
+          signature: rec.signature,
+          folderName: rec.folderName || 'Local Folder',
+          dateAdded: rec.dateAdded,
+          sizeBytes: Number(rec.sizeBytes) || rec.blob?.size || 0,
+          mimeType: rec.mimeType || 'audio/mpeg',
+        });
+      }
+
+      setLocalTracks(tracks);
+      setOfflineTracksMeta(metas);
+    } catch {
+      // ignore IDB read failure
+    } finally {
+      setOfflineLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshOfflineLibrary();
+  }, [refreshOfflineLibrary]);
+
+  useEffect(() => {
+    const urlsMap = blobUrlsRef.current;
+    return () => {
+      for (const url of urlsMap.values()) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }
+      urlsMap.clear();
+    };
+  }, []);
 
   // Initialize single <audio> element + coordinate global audio focus
   useEffect(() => {
@@ -142,7 +285,15 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     audioRef.current = audio;
 
     const onTime = () => setCurrentTime(audio.currentTime || 0);
-    const onMeta = () => setDuration(Number.isFinite(audio.duration) ? audio.duration : 0);
+    const onMeta = () => {
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      setDuration(dur);
+      const tr = currentTrackRef.current;
+      if (tr?.isLocal && dur > 0 && (!tr.duration || Math.abs(tr.duration - dur) > 2)) {
+        updateAudioDurationInIDB(tr.id, dur).catch(() => {});
+        setLocalTracks((prev) => prev.map((x) => (x.id === tr.id ? { ...x, duration: Math.round(dur) } : x)));
+      }
+    };
     const onPlay = () => {
       requestAudioFocus('music');
       setIsPlaying(true);
@@ -224,19 +375,46 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [eqBands]);
 
   const saveTrackLyricsToVault = useCallback(
-    (track: TrackItem, syncedLyrics: string, plain: string, source = 'Saved Offline') => {
+    (
+      track: TrackItem,
+      syncedLyrics: string,
+      plain: string,
+      source = 'Saved Offline',
+      options?: { wordSyncedLyrics?: string; timingOffsetSec?: number }
+    ) => {
       const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
+      const existing =
+        vault?.entertainment?.savedLyricsVault?.[sig] || vault?.entertainment?.offlineLyricsMap?.[sig];
+      const nextOffset =
+        typeof options?.timingOffsetSec === 'number'
+          ? options.timingOffsetSec
+          : typeof existing?.timingOffsetSec === 'number'
+            ? existing.timingOffsetSec
+            : 0;
+      const nextWordSynced =
+        options?.wordSyncedLyrics !== undefined
+          ? options.wordSyncedLyrics
+          : existing?.wordSyncedLyrics;
+
       const entry: OfflineLyricCacheEntry = {
         signature: sig,
         title: track.title,
         artist: track.artist,
         syncedLyrics,
         plainLyrics: plain,
+        ...(nextWordSynced ? { wordSyncedLyrics: nextWordSynced } : {}),
+        timingOffsetSec: nextOffset,
         source,
         updatedAt: new Date().toISOString(),
       };
 
-      const cachePayload = JSON.stringify({ syncedLyrics, plainLyrics: plain, source });
+      const cachePayload = JSON.stringify({
+        syncedLyrics,
+        plainLyrics: plain,
+        wordSyncedLyrics: nextWordSynced,
+        timingOffsetSec: nextOffset,
+        source,
+      });
       safeStorageSet(`lyrics_sig_${sig}`, cachePayload);
       safeStorageSet(`lyrics_${track.id}`, cachePayload);
 
@@ -249,13 +427,24 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               ...(prev.entertainment?.offlineLyricsMap || {}),
               [sig]: entry,
             },
+            savedLyricsVault: {
+              ...(prev.entertainment?.savedLyricsVault || prev.entertainment?.offlineLyricsMap || {}),
+              [sig]: entry,
+            },
           },
         }));
       }
 
-      if (currentTrack && (currentTrack.id === track.id || (currentTrack.signature || getOfflineTrackSignature(currentTrack.artist, currentTrack.title)) === sig)) {
-        setLyricsLines(syncedLyrics ? parseLrc(syncedLyrics) : []);
+      if (
+        currentTrack &&
+        (currentTrack.id === track.id ||
+          (currentTrack.signature || getOfflineTrackSignature(currentTrack.artist, currentTrack.title)) === sig)
+      ) {
+        const effectiveSynced = nextWordSynced || syncedLyrics;
+        setRawSyncedLyrics(effectiveSynced);
+        setLyricsLines(effectiveSynced ? parseLrc(effectiveSynced) : []);
         setPlainLyrics(plain || '');
+        setLyricOffsetSec(nextOffset);
         setLyricsSource(`${source} (Encrypted Vault)`);
       }
     },
@@ -321,17 +510,23 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
 
       if (track.lrcLyrics) {
+        setRawSyncedLyrics(track.lrcLyrics);
         setLyricsLines(parseLrc(track.lrcLyrics));
         setPlainLyrics('');
+        setLyricOffsetSec(0);
         setLyricsSource('Track Embedded LRC');
         return;
       }
 
-      // 1. Check Encrypted Vault offlineLyricsMap FIRST (works 100% offline)
-      const vaultHit = vault?.entertainment?.offlineLyricsMap?.[sig];
-      if (vaultHit && (vaultHit.syncedLyrics || vaultHit.plainLyrics)) {
-        setLyricsLines(vaultHit.syncedLyrics ? parseLrc(vaultHit.syncedLyrics) : []);
+      // 1. Check Encrypted Vault savedLyricsVault / offlineLyricsMap FIRST (works 100% offline)
+      const vaultHit =
+        vault?.entertainment?.savedLyricsVault?.[sig] || vault?.entertainment?.offlineLyricsMap?.[sig];
+      if (vaultHit && (vaultHit.wordSyncedLyrics || vaultHit.syncedLyrics || vaultHit.plainLyrics)) {
+        const effectiveSynced = vaultHit.wordSyncedLyrics || vaultHit.syncedLyrics || '';
+        setRawSyncedLyrics(effectiveSynced);
+        setLyricsLines(effectiveSynced ? parseLrc(effectiveSynced) : []);
         setPlainLyrics(vaultHit.plainLyrics || '');
+        setLyricOffsetSec(typeof vaultHit.timingOffsetSec === 'number' ? vaultHit.timingOffsetSec : 0);
         setLyricsSource(`${vaultHit.source || 'Vault'} (Offline Ready)`);
         return;
       }
@@ -340,10 +535,19 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const cached = safeStorageGet(`lyrics_sig_${sig}`) || safeStorageGet(`lyrics_${track.id}`);
       if (cached) {
         try {
-          const c = JSON.parse(cached) as { syncedLyrics: string; plainLyrics: string; source: string };
-          if (c.syncedLyrics || c.plainLyrics) {
-            setLyricsLines(c.syncedLyrics ? parseLrc(c.syncedLyrics) : []);
+          const c = JSON.parse(cached) as {
+            syncedLyrics: string;
+            plainLyrics: string;
+            wordSyncedLyrics?: string;
+            timingOffsetSec?: number;
+            source: string;
+          };
+          const effectiveSynced = c.wordSyncedLyrics || c.syncedLyrics || '';
+          if (effectiveSynced || c.plainLyrics) {
+            setRawSyncedLyrics(effectiveSynced);
+            setLyricsLines(effectiveSynced ? parseLrc(effectiveSynced) : []);
             setPlainLyrics(c.plainLyrics || '');
+            setLyricOffsetSec(typeof c.timingOffsetSec === 'number' ? c.timingOffsetSec : 0);
             setLyricsSource(`${c.source || 'Cache'} (Offline Cache)`);
             return;
           }
@@ -354,19 +558,24 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       // 3. Respect Offline Status & Low-Data Field Mode
       if ((typeof navigator !== 'undefined' && navigator.onLine === false) || vault?.settings.performanceMode === 'low-data') {
+        setRawSyncedLyrics('');
         setLyricsLines([]);
         setPlainLyrics('');
+        setLyricOffsetSec(0);
         setLyricsSource('Offline / Low-Data Mode');
         return;
       }
 
       setLyricsLoading(true);
+      setRawSyncedLyrics('');
       setLyricsLines([]);
       setPlainLyrics('');
+      setLyricOffsetSec(0);
       setLyricsSource('Searching...');
       try {
         const result = await searchAndSaveLyricsForTrack(track);
         if (!result.found) {
+          setRawSyncedLyrics('');
           setLyricsLines([]);
           setPlainLyrics('');
           setLyricsSource('No lyrics matched yet');
@@ -375,7 +584,289 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setLyricsLoading(false);
       }
     },
-    [searchAndSaveLyricsForTrack, vault?.entertainment?.offlineLyricsMap, vault?.settings.performanceMode]
+    [
+      searchAndSaveLyricsForTrack,
+      vault?.entertainment?.offlineLyricsMap,
+      vault?.entertainment?.savedLyricsVault,
+      vault?.settings.performanceMode,
+    ]
+  );
+
+  const persistOffset = useCallback(
+    (nextOffset: number) => {
+      const clamped = Math.round(Math.max(-10, Math.min(10, nextOffset)) * 100) / 100;
+      setLyricOffsetSec(clamped);
+      const tr = currentTrackRef.current;
+      if (!tr || !vault) return;
+      const sig = tr.signature || getOfflineTrackSignature(tr.artist, tr.title);
+      const existing =
+        vault.entertainment?.savedLyricsVault?.[sig] || vault.entertainment?.offlineLyricsMap?.[sig];
+      if (existing) {
+        saveTrackLyricsToVault(tr, existing.syncedLyrics, existing.plainLyrics, existing.source, {
+          wordSyncedLyrics: existing.wordSyncedLyrics,
+          timingOffsetSec: clamped,
+        });
+      }
+    },
+    [saveTrackLyricsToVault, vault]
+  );
+
+  const adjustLyricOffset = useCallback(
+    (deltaSec: number) => {
+      SoundFX.click();
+      persistOffset(lyricOffsetSec + deltaSec);
+    },
+    [lyricOffsetSec, persistOffset]
+  );
+
+  const resetLyricOffset = useCallback(() => {
+    SoundFX.click();
+    persistOffset(0);
+  }, [persistOffset]);
+
+  const importOfflineFiles = useCallback(
+    async (files: FileList | File[]): Promise<number> => {
+      const arr = Array.from(files || []);
+      if (arr.length === 0) return 0;
+
+      const addedMetas: OfflineAudioTrackMeta[] = [];
+      let count = 0;
+
+      for (const file of arr) {
+        if (!file.type.startsWith('audio/') && !/\.(mp3|m4a|wav|ogg|flac|aac|opus|wma|webm)$/i.test(file.name)) {
+          continue;
+        }
+        const meta = parseOfflineTrackMeta(file.name);
+        const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+        const folderParts = relPath.split('/').filter(Boolean);
+        const folderName = folderParts.length > 1 ? folderParts[folderParts.length - 2] : 'Local Folder';
+        const id = `local_${meta.signature}_${file.size}`;
+        const dateAdded = new Date().toISOString();
+
+        const ok = await saveAudioRecordToIDB({
+          id,
+          title: meta.title,
+          artist: meta.artist,
+          duration: 0,
+          signature: meta.signature,
+          folderName,
+          dateAdded,
+          sizeBytes: file.size,
+          mimeType: file.type || 'audio/mpeg',
+          blob: file,
+        });
+        if (ok) {
+          count += 1;
+          addedMetas.push({
+            id,
+            title: meta.title,
+            artist: meta.artist,
+            duration: 0,
+            signature: meta.signature,
+            folderName,
+            dateAdded,
+            sizeBytes: file.size,
+            mimeType: file.type || 'audio/mpeg',
+          });
+        }
+      }
+
+      if (count > 0 && vault) {
+        updateVault((prev) => {
+          const prevMetas = prev.entertainment?.offlineAudioTracks || [];
+          const map = new Map<string, OfflineAudioTrackMeta>();
+          prevMetas.forEach((m) => map.set(m.id, m));
+          addedMetas.forEach((m) => map.set(m.id, m));
+          return {
+            ...prev,
+            entertainment: {
+              ...(prev.entertainment || { offlineLyricsMap: {} }),
+              offlineAudioTracks: Array.from(map.values()),
+            },
+          };
+        });
+      }
+
+      await refreshOfflineLibrary();
+      return count;
+    },
+    [refreshOfflineLibrary, updateVault, vault]
+  );
+
+  const importSingleOfflineTrack = useCallback(
+    async (
+      file: File,
+      opts?: {
+        title?: string;
+        artist?: string;
+        folderName?: string;
+        playlistId?: string;
+      }
+    ): Promise<TrackItem | null> => {
+      if (!file) return null;
+      const isSupported =
+        file.type.startsWith('audio/') ||
+        /\.(mp3|m4a|wav|ogg|flac|aac|opus|wma|webm|alac|aiff)$/i.test(file.name);
+      if (!isSupported) return null;
+
+      const parsed = parseOfflineTrackMeta(file.name);
+      const finalTitle = sanitizePlainText((opts?.title || parsed.title).trim(), 140) || parsed.title;
+      const finalArtist = sanitizePlainText((opts?.artist || parsed.artist).trim(), 100) || 'Local Library';
+      const sig = getOfflineTrackSignature(finalArtist, finalTitle);
+      const id = `local_${sig}_${file.size}`;
+      const folderName = opts?.folderName || 'Single Track Vault';
+      const dateAdded = new Date().toISOString();
+
+      const ok = await saveAudioRecordToIDB({
+        id,
+        title: finalTitle,
+        artist: finalArtist,
+        duration: 0,
+        signature: sig,
+        folderName,
+        dateAdded,
+        sizeBytes: file.size,
+        mimeType: file.type || 'audio/mpeg',
+        blob: file,
+      });
+      if (!ok) return null;
+
+      let blobUrl = blobUrlsRef.current.get(id);
+      if (!blobUrl) {
+        try {
+          blobUrl = URL.createObjectURL(file);
+          blobUrlsRef.current.set(id, blobUrl);
+        } catch {
+          blobUrl = '';
+        }
+      }
+      if (!blobUrl) return null;
+
+      const trackItem: TrackItem = {
+        id,
+        title: finalTitle,
+        artist: finalArtist,
+        duration: 0,
+        artwork: '',
+        streamUrl: blobUrl,
+        source: `Offline (${folderName})`,
+        isLocal: true,
+        signature: sig,
+      };
+
+      const trackMeta: OfflineAudioTrackMeta = {
+        id,
+        title: finalTitle,
+        artist: finalArtist,
+        duration: 0,
+        signature: sig,
+        folderName,
+        dateAdded,
+        sizeBytes: file.size,
+        mimeType: file.type || 'audio/mpeg',
+      };
+
+      if (vault) {
+        updateVault((prev) => {
+          const prevMetas = prev.entertainment?.offlineAudioTracks || [];
+          const map = new Map<string, OfflineAudioTrackMeta>();
+          prevMetas.forEach((m) => map.set(m.id, m));
+          map.set(trackMeta.id, trackMeta);
+
+          const nextPlaylists = opts?.playlistId
+            ? prev.playlists.map((pl) =>
+                pl.id === opts.playlistId && !pl.tracks.some((t) => t.id === trackItem.id)
+                  ? { ...pl, tracks: [trackItem, ...pl.tracks] }
+                  : pl
+              )
+            : prev.playlists;
+
+          return {
+            ...prev,
+            playlists: nextPlaylists,
+            entertainment: {
+              ...(prev.entertainment || { offlineLyricsMap: {} }),
+              offlineAudioTracks: Array.from(map.values()),
+            },
+          };
+        });
+      }
+
+      await refreshOfflineLibrary();
+      return trackItem;
+    },
+    [refreshOfflineLibrary, updateVault, vault]
+  );
+
+  const removeOfflineTrack = useCallback(
+    async (trackId: string) => {
+      SoundFX.click();
+      const current = currentTrackRef.current;
+      if (current && current.id === trackId && audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.removeAttribute('src');
+        setIsPlaying(false);
+      }
+
+      await deleteAudioRecordFromIDB(trackId);
+      const url = blobUrlsRef.current.get(trackId);
+      if (url) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+        blobUrlsRef.current.delete(trackId);
+      }
+
+      setQueue((prev) => prev.filter((t) => t.id !== trackId));
+      if (vault) {
+        updateVault((prev) => ({
+          ...prev,
+          entertainment: {
+            ...(prev.entertainment || { offlineLyricsMap: {} }),
+            offlineAudioTracks: (prev.entertainment?.offlineAudioTracks || []).filter((m) => m.id !== trackId),
+          },
+        }));
+      }
+      await refreshOfflineLibrary();
+    },
+    [refreshOfflineLibrary, updateVault, vault]
+  );
+
+  const bookmarkCurrentAudioMoment = useCallback(
+    (note = ''): boolean => {
+      const tr = currentTrackRef.current;
+      if (!tr || !vault) return false;
+      SoundFX.chime();
+      const tsSec = Math.max(0, Math.floor(audioRef.current?.currentTime || 0));
+      const sig = tr.signature || getOfflineTrackSignature(tr.artist, tr.title);
+      const cleanNote = sanitizePlainText(note.trim() || `Highlight at ${Math.floor(tsSec / 60)}:${String(tsSec % 60).padStart(2, '0')}`, 200);
+      updateVault((prev) => {
+        const f6 = prev.featuresV6 || createDefaultFeaturesV6();
+        return {
+          ...prev,
+          featuresV6: {
+            ...f6,
+            mediaBookmarks: [
+              {
+                id: `bmk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                mediaType: 'audio',
+                mediaId: tr.id,
+                signature: sig,
+                title: tr.title,
+                timestampSec: tsSec,
+                note: cleanNote,
+                createdAt: new Date().toISOString(),
+              },
+              ...(f6.mediaBookmarks || []),
+            ],
+          },
+        };
+      });
+      return true;
+    },
+    [updateVault, vault]
   );
 
   const loadAndPlay = useCallback(
@@ -638,7 +1129,13 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!currentTrack) return;
       const parsed = parseLrc(rawLrc);
       setLyricsLines(parsed);
-      if (parsed.length === 0) setPlainLyrics(rawLrc);
+      if (parsed.length > 0) {
+        setRawSyncedLyrics(rawLrc);
+        setPlainLyrics('');
+      } else {
+        setRawSyncedLyrics('');
+        setPlainLyrics(rawLrc);
+      }
       saveTrackLyricsToVault(
         currentTrack,
         parsed.length > 0 ? rawLrc : '',
@@ -673,9 +1170,24 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setVisualizerMode,
         analyserNode: analyserRef.current,
         lyricsLines,
+        timedLyrics,
+        rawSyncedLyrics,
         plainLyrics,
         lyricsSource,
         lyricsLoading,
+        lyricOffsetSec,
+        adjustLyricOffset,
+        resetLyricOffset,
+        getRawAudioTime,
+        localTracks,
+        offlineTracksMeta,
+        offlineStorageMb,
+        offlineLoading,
+        importOfflineFiles,
+        importSingleOfflineTrack,
+        removeOfflineTrack,
+        refreshOfflineLibrary,
+        bookmarkCurrentAudioMoment,
         playTrack,
         playNextInQueue,
         addToQueue,

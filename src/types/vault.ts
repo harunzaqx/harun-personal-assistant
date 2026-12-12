@@ -216,9 +216,23 @@ export interface OfflineLyricCacheEntry {
   artist: string;
   syncedLyrics: string;
   plainLyrics: string;
+  wordSyncedLyrics?: string;
+  timingOffsetSec?: number;
   source: string;
   lang?: 'en' | 'am' | 'om' | 'mixed';
   updatedAt: string;
+}
+
+export interface OfflineAudioTrackMeta {
+  id: string;
+  title: string;
+  artist: string;
+  duration: number;
+  signature: string;
+  folderName: string;
+  dateAdded: string;
+  sizeBytes: number;
+  mimeType: string;
 }
 
 export interface MusicPlaylist {
@@ -420,6 +434,27 @@ export interface LifeMirrorState {
   diaryEntries: Array<{ id: string; title: string; body: string; mood: string; date: string }>;
 }
 
+export type WallpaperId =
+  | 'obsidian-aurora'
+  | 'shashemene-night'
+  | 'cyber-grid'
+  | 'gold-nebula'
+  | 'emerald-matrix'
+  | 'minimal-void'
+  | 'rift-valley-sky'
+  | 'celestial-crescent'
+  | 'neural-constellation'
+  | 'matrix-data-rain'
+  | 'liquid-gold-silk'
+  | 'ocean-bioluminescence'
+  | 'solar-eclipse'
+  | 'midnight-fireflies'
+  | 'nebula-shooting-stars'
+  | 'zen-ripples'
+  | 'cyberpunk-bokeh'
+  | 'sacred-mandala'
+  | 'custom';
+
 export interface SettingsState {
   siteTitle: string;
   siteTagline: string;
@@ -433,8 +468,13 @@ export interface SettingsState {
   tabBlurEnabled: boolean;
   soundFxEnabled: boolean;
   performanceMode: '60fps' | 'balanced' | 'low-data';
-  wallpaperId: 'obsidian-aurora' | 'cyber-grid' | 'gold-nebula' | 'shashemene-night' | 'emerald-matrix' | 'minimal-void' | 'custom';
+  wallpaperId: WallpaperId;
   customWallpaperUrl: string;
+  wallpaperSpeed?: number; // 0.25 - 2.0
+  wallpaperIntensity?: number; // 10 - 100
+  wallpaperDim?: number; // 0 - 85
+  wallpaperBlurPx?: number; // 0 - 16
+  wallpaperAutoTimeSync?: boolean;
   showStatusIndicators: boolean;
   aiVibe: AIVibeMode;
   spruceVoiceName: string;
@@ -484,6 +524,162 @@ export interface HaveToBuyItem {
   createdAt: string;
 }
 
+export interface DailyNonNegotiableItem {
+  id: string;
+  slot: 'Study' | 'Ibada / Character' | 'Life / Skill';
+  text: string;
+  done: boolean;
+}
+
+export interface DailyNonNegotiablesState {
+  date: string;
+  lockedIn: boolean;
+  items: DailyNonNegotiableItem[];
+}
+
+export interface MediaBookmarkEntry {
+  id: string;
+  mediaType: 'audio' | 'video';
+  mediaId: string;
+  signature?: string;
+  title: string;
+  timestampSec: number;
+  note: string;
+  createdAt: string;
+}
+
+export interface FeaturesV6State {
+  dailyNonNegotiables: DailyNonNegotiablesState;
+  mediaBookmarks: MediaBookmarkEntry[];
+  reverseCalcTargetAvg: number;
+}
+
+export type DashboardWidgetId =
+  | 'clock_weather_eth'
+  | 'next_salah_barakah'
+  | 'top3_no_zero'
+  | 'school_rank_weakest'
+  | 'budget_have_to_buy'
+  | 'spruce_quick_ask'
+  | 'music_lyrics_peek'
+  | 'xp_self_trust_streak'
+  | 'daily_quote_question'
+  | 'hydration_focus_pad';
+
+export interface GoldenHourLogEntry {
+  date: string;
+  wokeForFajr: boolean;
+  usedBeforeSunrise: boolean;
+  activity: 'Quran' | 'Revision' | 'Deep Planning' | 'Dhikr';
+  minutes: number;
+}
+
+export interface PeerBenchmarkEntry {
+  id: string;
+  subjectId: string;
+  subjectName: string;
+  assessmentLabel: string;
+  myScorePct: number;
+  classTopPct: number;
+  studyGroupAvgPct: number;
+  date: string;
+}
+
+export interface WisdomRuleEntry {
+  id: string;
+  rule: string;
+  source: 'Shadow Vault' | 'What They Say' | 'Personal Rule';
+  pinned: boolean;
+  date: string;
+}
+
+export interface FeynmanSessionEntry {
+  id: string;
+  subject: string;
+  topic: string;
+  explanation: string;
+  clarityScore: number;
+  gapsFeedback: string;
+  date: string;
+}
+
+export interface DistractionLogEntry {
+  id: string;
+  date: string;
+  deepStudyMin: number;
+  distractionMin: number;
+  note: string;
+}
+
+export interface TrustedCircleContact {
+  id: string;
+  name: string;
+  roleOrTitle: string;
+  howWeMet: string;
+  keyAdvice: string;
+  howICanHelp: string;
+  nextFollowUp: string;
+  contact: string;
+}
+
+export interface UpcomingExamEntry {
+  id: string;
+  subjectName: string;
+  title: string;
+  examDate: string; // YYYY-MM-DD
+  readinessChecklist: Record<string, boolean>;
+}
+
+export interface SideHustleEntry {
+  id: string;
+  title: string;
+  clientOrPlatform: string;
+  category: 'Coding' | 'Tutoring' | 'Creative' | 'Other';
+  amount: number;
+  currency: 'ETB' | 'USD';
+  status: 'Completed' | 'In Progress';
+  date: string;
+}
+
+export interface WeeklyDigestEntry {
+  id: string;
+  weekLabel: string;
+  topWin: string;
+  biggestLesson: string;
+  nextWeekFocus: string;
+  scoreSummary: string;
+  createdAt: string;
+}
+
+export interface FeaturesV7State {
+  notificationState: {
+    readIds: string[];
+    snoozedUntil: Record<string, number>;
+    clearedBeforeTs: number;
+    nativePushEnabled: boolean;
+  };
+  dashboardWidgets: {
+    visibleIds: DashboardWidgetId[];
+    order: DashboardWidgetId[];
+    hydrationMl: number;
+    hydrationDate: string;
+    scratchpad: string;
+    minimumViableDayDate: string;
+    minimumViableChecks: Record<string, boolean>;
+  };
+  goldenHourLogs: Record<string, GoldenHourLogEntry>;
+  peerBenchmarks: PeerBenchmarkEntry[];
+  wisdomRules: WisdomRuleEntry[];
+  budgetWhatIfDailyCutEtb: number;
+  feynmanSessions: FeynmanSessionEntry[];
+  distractionLogs: DistractionLogEntry[];
+  dailyDistractionLimitMin: number;
+  trustedCircle: TrustedCircleContact[];
+  upcomingExams: UpcomingExamEntry[];
+  sideHustles: SideHustleEntry[];
+  weeklyDigests: WeeklyDigestEntry[];
+}
+
 export interface VaultData {
   schemaVersion: number;
   lastBackupAt: string;
@@ -504,6 +700,8 @@ export interface VaultData {
   videoBookmarks: VideoBookmark[];
   entertainment: {
     offlineLyricsMap: Record<string, OfflineLyricCacheEntry>;
+    savedLyricsVault?: Record<string, OfflineLyricCacheEntry>;
+    offlineAudioTracks?: OfflineAudioTrackMeta[];
   };
   watchlist: WatchlistItem[];
   dreamXI: FootballPlayer[];
@@ -518,6 +716,8 @@ export interface VaultData {
   mirror: LifeMirrorState;
   whatTheySay: WhatTheySayEntry[];
   haveToBuy: HaveToBuyItem[];
+  featuresV6?: FeaturesV6State;
+  featuresV7?: FeaturesV7State;
   settings: SettingsState;
   security?: SecurityVaultState;
 }

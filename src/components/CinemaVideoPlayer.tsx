@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bookmark,
   Camera,
   Maximize,
   Minimize,
@@ -16,6 +17,8 @@ import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { safeStorageGet, safeStorageSet } from '../utils/safeWeb';
+import { createDefaultFeaturesV6 } from '../data/seedData';
+import { sanitizePlainText } from '../utils/sanitize';
 
 interface CinemaVideoPlayerProps {
   src: string;
@@ -24,7 +27,7 @@ interface CinemaVideoPlayerProps {
 }
 
 export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title, poster }) => {
-  const { updateVault } = useVault();
+  const { vault, updateVault, registerBackHandler, unregisterBackHandler } = useVault();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -43,8 +46,25 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
   const [subOpacity, setSubOpacity] = useState(0.75);
   const [tapOverlay, setTapOverlay] = useState('');
   const [savedSnapMsg, setSavedSnapMsg] = useState('');
+  const [bookmarkNote, setBookmarkNote] = useState('');
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' }>({ time: 0, side: 'left' });
   const subInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (theater) {
+      registerBackHandler('cinema_theater', () => setTheater(false));
+    } else {
+      unregisterBackHandler('cinema_theater');
+    }
+    return () => unregisterBackHandler('cinema_theater');
+  }, [registerBackHandler, theater, unregisterBackHandler]);
+
+  const videoBookmarksForCurrent = useMemo(() => {
+    const list = vault?.featuresV6?.mediaBookmarks || [];
+    return list.filter(
+      (b) => b.mediaType === 'video' && (b.mediaId === src || (title && b.title === title))
+    );
+  }, [src, title, vault?.featuresV6?.mediaBookmarks]);
 
   // Restore saved timestamp
   useEffect(() => {
@@ -280,6 +300,42 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
 
             <button
               type="button"
+              onClick={() => {
+                const ts = Math.max(0, Math.floor(videoRef.current?.currentTime || currentTime));
+                SoundFX.chime();
+                const cleanNote = sanitizePlainText(bookmarkNote.trim() || `Highlight at ${fmt(ts)}`, 200);
+                updateVault((prev) => {
+                  const f6 = prev.featuresV6 || createDefaultFeaturesV6();
+                  return {
+                    ...prev,
+                    featuresV6: {
+                      ...f6,
+                      mediaBookmarks: [
+                        {
+                          id: `vbmk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                          mediaType: 'video',
+                          mediaId: src,
+                          title: title || 'Cinema Video',
+                          timestampSec: ts,
+                          note: cleanNote,
+                          createdAt: new Date().toISOString(),
+                        },
+                        ...(f6.mediaBookmarks || []),
+                      ],
+                    },
+                  };
+                });
+                setBookmarkNote('');
+                setSavedSnapMsg(`Bookmarked video moment @ ${fmt(ts)}!`);
+                setTimeout(() => setSavedSnapMsg(''), 3000);
+              }}
+              className="min-h-[40px] px-3 rounded-xl bg-[#F5B041]/15 border border-[#F5B041]/40 text-xs font-semibold text-[#F5B041] flex items-center gap-1.5 cursor-pointer"
+            >
+              <Bookmark className="w-3.5 h-3.5" /> Bookmark Moment (🔖)
+            </button>
+
+            <button
+              type="button"
               onClick={() => subInputRef.current?.click()}
               className="min-h-[40px] px-3 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
             >
@@ -381,6 +437,67 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
             </label>
           </div>
         )}
+
+        {/* Video Timestamped Highlights */}
+        <div className="pt-2 border-t border-white/10 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={bookmarkNote}
+              onChange={(e) => setBookmarkNote(e.target.value)}
+              placeholder={`Add highlight note for @ ${fmt(currentTime)}...`}
+              className="flex-1 min-w-[160px] min-h-[36px] px-3 rounded-xl bg-black/45 border border-white/15 text-xs text-white"
+            />
+            {videoBookmarksForCurrent.length > 0 && (
+              <span className="text-[11px] font-mono text-[#00F0FF]">
+                {videoBookmarksForCurrent.length} saved highlight(s)
+              </span>
+            )}
+          </div>
+          {videoBookmarksForCurrent.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {videoBookmarksForCurrent.map((b) => (
+                <div
+                  key={b.id}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[11px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      SoundFX.click();
+                      if (videoRef.current) {
+                        videoRef.current.currentTime = b.timestampSec;
+                        setCurrentTime(b.timestampSec);
+                      }
+                    }}
+                    className="text-[#00F0FF] hover:underline font-mono cursor-pointer"
+                  >
+                    🔖 {fmt(b.timestampSec)} · {b.note}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Remove video bookmark"
+                    onClick={() =>
+                      updateVault((prev) => {
+                        const f6 = prev.featuresV6 || createDefaultFeaturesV6();
+                        return {
+                          ...prev,
+                          featuresV6: {
+                            ...f6,
+                            mediaBookmarks: (f6.mediaBookmarks || []).filter((x) => x.id !== b.id),
+                          },
+                        };
+                      })
+                    }
+                    className="text-slate-400 hover:text-rose-400 cursor-pointer ml-1"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

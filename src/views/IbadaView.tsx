@@ -3,6 +3,7 @@ import { AlertTriangle, BookOpen, CheckCircle2, Clock, Compass, HeartHandshake, 
 import { useVault } from '../context/VaultContext';
 import { getNextPrayerCountdown, getShashemenePrayerTimes } from '../utils/ethiopianDate';
 import { SoundFX } from '../utils/soundfx';
+import { createDefaultFeaturesV7 } from '../data/seedData';
 
 const TASBIH_PRESETS = [
   'SubhanAllah (33x)',
@@ -101,6 +102,119 @@ export const IbadaView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Feature #1: Daily "Golden Hour" Fajr-to-Sunrise Productivity & Barakah Tracker */}
+      {(() => {
+        const f7 = vault.featuresV7 || createDefaultFeaturesV7(today);
+        const goldenLogs = f7.goldenHourLogs || {};
+        const todayGolden = goldenLogs[today] || {
+          date: today,
+          wokeForFajr: Boolean(todayLog.fajr.fard),
+          usedBeforeSunrise: false,
+          activity: 'Quran' as const,
+          minutes: 30,
+        };
+        const streakCount = Object.values(goldenLogs).filter((g) => g.wokeForFajr && g.usedBeforeSunrise).length;
+
+        const saveGolden = (patch: Partial<typeof todayGolden>, bonusXp = 0) => {
+          updateVault((prev) => {
+            const curF7 = prev.featuresV7 || createDefaultFeaturesV7(today);
+            const curEntry = curF7.goldenHourLogs?.[today] || todayGolden;
+            return {
+              ...prev,
+              mirror: bonusXp > 0 ? { ...prev.mirror, xp: prev.mirror.xp + bonusXp } : prev.mirror,
+              featuresV7: {
+                ...curF7,
+                goldenHourLogs: {
+                  ...(curF7.goldenHourLogs || {}),
+                  [today]: { ...curEntry, ...patch, date: today },
+                },
+              },
+            };
+          });
+        };
+
+        return (
+          <div id="v7_golden_hour_tracker" className="glass-panel rounded-2xl p-5 border border-[#F5B041]/30 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display font-bold text-white text-base flex items-center gap-2">
+                  <Sun className="w-4 h-4 text-[#F5B041]" />
+                  Daily “Golden Hour” (Fajr-to-Sunrise Barakah Tracker)
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Own the blessed first hour after Fajr before the world wakes up.
+                </p>
+              </div>
+              <div className="px-3 py-1.5 rounded-xl bg-[#F5B041]/15 border border-[#F5B041]/40 font-mono text-xs font-bold text-[#F5B041]">
+                {streakCount} Blessed Dawn{streakCount === 1 ? '' : 's'}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 items-center">
+              <button
+                type="button"
+                onClick={() => {
+                  SoundFX.chime();
+                  saveGolden({ wokeForFajr: !todayGolden.wokeForFajr }, todayGolden.wokeForFajr ? 0 : 10);
+                }}
+                className={`min-h-[44px] px-3.5 rounded-xl border text-xs font-bold cursor-pointer transition ${
+                  todayGolden.wokeForFajr
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                    : 'bg-black/40 border-white/15 text-slate-300'
+                }`}
+              >
+                {todayGolden.wokeForFajr ? '✓ Woke for Fajr On-Time' : 'Mark Woke for Fajr'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  SoundFX.chime();
+                  saveGolden(
+                    { usedBeforeSunrise: !todayGolden.usedBeforeSunrise },
+                    todayGolden.usedBeforeSunrise ? 0 : 15
+                  );
+                }}
+                className={`min-h-[44px] px-3.5 rounded-xl border text-xs font-bold cursor-pointer transition ${
+                  todayGolden.usedBeforeSunrise
+                    ? 'bg-[#00F0FF]/20 border-[#00F0FF]/50 text-[#00F0FF]'
+                    : 'bg-black/40 border-white/15 text-slate-300'
+                }`}
+              >
+                {todayGolden.usedBeforeSunrise ? '✓ Golden Hour Secured (+15 XP)' : 'Secured Pre-Sunrise Hour'}
+              </button>
+
+              <select
+                value={todayGolden.activity}
+                onChange={(e) => {
+                  SoundFX.click();
+                  saveGolden({ activity: e.target.value as typeof todayGolden.activity });
+                }}
+                className="min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+              >
+                <option value="Quran">Quran Hifz &amp; Tilawah</option>
+                <option value="Revision">School Problem Revision</option>
+                <option value="Deep Planning">Top 3 Deep Planning</option>
+                <option value="Dhikr">Morning Adhkar &amp; Dhikr</option>
+              </select>
+
+              <div className="flex items-center gap-2 bg-black/45 border border-white/15 rounded-xl px-3 min-h-[44px]">
+                <span className="text-[11px] text-slate-400">Minutes:</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={180}
+                  step={5}
+                  value={todayGolden.minutes}
+                  onChange={(e) => saveGolden({ minutes: Math.max(5, Number(e.target.value) || 15) })}
+                  className="w-full bg-transparent font-mono text-xs font-bold text-[#F5B041] focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Salah Conflict Detector + Pomodoro Study Break */}
       {metrics.salahConflicts.length > 0 && (

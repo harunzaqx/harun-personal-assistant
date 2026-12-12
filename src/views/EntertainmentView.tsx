@@ -35,7 +35,7 @@ const PIANO_NOTES = [
 ];
 
 export const EntertainmentView: React.FC = () => {
-  const { vault, updateVault } = useVault();
+  const { vault, updateVault, registerBackHandler, unregisterBackHandler } = useVault();
   const [section, setSection] = useState<'cinema' | 'arcade' | 'musiclab' | 'culture'>('cinema');
 
   // Cinema Video Search & Streamer
@@ -75,6 +75,24 @@ export const EntertainmentView: React.FC = () => {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (section !== 'cinema') {
+      registerBackHandler('ent_subtab', () => setSection('cinema'));
+    } else {
+      unregisterBackHandler('ent_subtab');
+    }
+    return () => unregisterBackHandler('ent_subtab');
+  }, [registerBackHandler, section, unregisterBackHandler]);
+
+  useEffect(() => {
+    if (activeVideo) {
+      registerBackHandler('ent_active_video', () => setActiveVideo(null));
+    } else {
+      unregisterBackHandler('ent_active_video');
+    }
+    return () => unregisterBackHandler('ent_active_video');
+  }, [activeVideo, registerBackHandler, unregisterBackHandler]);
 
   useEffect(() => {
     if (!beatPlaying) return;

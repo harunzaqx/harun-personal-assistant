@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -6,7 +6,9 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileText,
   Globe,
+  HardDrive,
   Image as ImageIcon,
   MonitorSmartphone,
   Palette,
@@ -17,12 +19,16 @@ import {
   Upload,
 } from 'lucide-react';
 import { SettingsTabId, useVault } from '../context/VaultContext';
+import { useMusic } from '../context/MusicContext';
 import { BrandLogo } from '../components/Logo';
 import { DevicesManager } from '../components/DevicesManager';
 import { SoundFX } from '../utils/soundfx';
 import { SettingsState, VaultData } from '../types/vault';
 import { migrateVaultSchema } from '../data/seedData';
 import { SecurityAuthEngine } from '../utils/SecurityAuthEngine';
+import { formatBytesCompact, getOfflineAudioStats, OfflineAudioStats } from '../utils/offlineAudioDB';
+import { escapeHTML } from '../utils/sanitize';
+import { resolveEffectiveWallpaperId, WALLPAPER_CATALOG } from '../utils/wallpapers';
 
 export const SettingsView: React.FC = () => {
   const {
@@ -36,11 +42,22 @@ export const SettingsView: React.FC = () => {
     runIntegrityCheck,
     saveStatus,
     lockSession,
+    registerBackHandler,
+    unregisterBackHandler,
   } = useVault();
+  const { removeOfflineTrack } = useMusic();
   const tab = settingsTab;
-  const setTab = (next: SettingsTabId) => setSettingsTab(next);
+  const setTab = useCallback((next: SettingsTabId) => setSettingsTab(next), [setSettingsTab]);
   const [healResult, setHealResult] = useState<{ ok: boolean; issues: string[] } | null>(null);
   const [mergeMsg, setMergeMsg] = useState('');
+
+  const [offlineStats, setOfflineStats] = useState<OfflineAudioStats>({
+    count: 0,
+    totalBytes: 0,
+    totalMb: 0,
+    tracks: [],
+  });
+  const [statsLoading, setStatsLoading] = useState(false);
 
   const [factoryResetOpen, setFactoryResetOpen] = useState(false);
   const [factoryPassword, setFactoryPassword] = useState('');
@@ -51,6 +68,31 @@ export const SettingsView: React.FC = () => {
   const logoUploadRef = useRef<HTMLInputElement | null>(null);
   const wallUploadRef = useRef<HTMLInputElement | null>(null);
   const importLifeOsRef = useRef<HTMLInputElement | null>(null);
+
+  const loadOfflineMediaStats = useCallback(async () => {
+    setStatsLoading(true);
+    try {
+      const stats = await getOfflineAudioStats();
+      setOfflineStats(stats);
+    } finally {
+      setStatsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === 'status') {
+      loadOfflineMediaStats();
+    }
+  }, [loadOfflineMediaStats, tab]);
+
+  useEffect(() => {
+    if (tab !== 'seo') {
+      registerBackHandler('settings_subtab', () => setTab('seo'));
+    } else {
+      unregisterBackHandler('settings_subtab');
+    }
+    return () => unregisterBackHandler('settings_subtab');
+  }, [registerBackHandler, setTab, tab, unregisterBackHandler]);
 
   if (!vault) return null;
 
@@ -425,42 +467,188 @@ export const SettingsView: React.FC = () => {
       {/* TAB 4: DEVICES MANAGER */}
       {tab === 'devices' && <DevicesManager />}
 
-      {/* TAB 5: STATUS & SYSTEM INDICATORS + SELF-HEAL */}
-      {tab === 'status' && (
-        <div className="glass-panel rounded-2xl p-6 space-y-4 max-w-2xl">
-          <label className="flex items-center justify-between p-3.5 rounded-xl bg-black/40 border border-white/10 cursor-pointer">
-            <span className="text-xs font-semibold text-white">Show Subtle Save & Offline Indicators</span>
-            <input
-              type="checkbox"
-              checked={vault.settings.showStatusIndicators}
-              onChange={(e) => updateSetting('showStatusIndicators', e.target.checked)}
-              className="w-4 h-4 accent-[#00F0FF]"
-            />
-          </label>
-          <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 text-xs flex justify-between">
-            <span className="text-slate-300">Vault Sync Status</span>
-            <span className="font-mono text-[#00F0FF]">{saveStatus}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              SoundFX.chime();
-              setHealResult(runIntegrityCheck());
-            }}
-            className="min-h-[44px] px-5 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
-          >
-            <RefreshCw className="w-4 h-4" /> Run Self-Heal & Integrity Check
-          </button>
-          {healResult && (
-            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-xs text-emerald-300 flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              {healResult.ok
-                ? 'All vault schemas, subject bounds, and numeric ledgers verified 100% healthy.'
-                : `Healed ${healResult.issues.length} issue(s): ${healResult.issues.join(' ')}`}
+      {/* TAB 5: STATUS, SYSTEM CHECKS & OFFLINE MEDIA REPORT */}
+      {tab === 'status' && (() => {
+        const mergedLyricsMap = {
+          ...(vault.entertainment?.offlineLyricsMap || {}),
+          ...(vault.entertainment?.savedLyricsVault || {}),
+        };
+        const cachedLyricsCount = Object.keys(mergedLyricsMap).length;
+        const vaultJsonBytes = new Blob([JSON.stringify(vault)]).size;
+        const vaultKb = Math.round((vaultJsonBytes / 1024) * 10) / 10;
+        const bookmarksCount = (vault.featuresV6?.mediaBookmarks || []).length;
+
+        const handleExportStatusReport = () => {
+          SoundFX.chime();
+          try {
+            const report = {
+              generatedAt: new Date().toISOString(),
+              owner: escapeHTML(user?.fullName || 'Harun'),
+              siteTitle: escapeHTML(vault.settings.siteTitle),
+              vaultSizeKb: vaultKb,
+              changesSinceLastBackup: vault.changesSinceBackup,
+              lastBackupAt: vault.lastBackupAt,
+              offlineMedia: {
+                indexedDbTrackCount: offlineStats.count,
+                indexedDbTotalMb: offlineStats.totalMb,
+                indexedDbTotalBytes: offlineStats.totalBytes,
+                cachedOfflineLyricsCount: cachedLyricsCount,
+                mediaBookmarksCount: bookmarksCount,
+                tracks: offlineStats.tracks.map((t) => ({
+                  id: t.id,
+                  title: escapeHTML(t.title),
+                  artist: escapeHTML(t.artist),
+                  folder: escapeHTML(t.folderName),
+                  sizeMb: Math.round((t.sizeBytes / (1024 * 1024)) * 100) / 100,
+                  dateAdded: t.dateAdded,
+                })),
+              },
+              academics: {
+                subjectsCount: vault.subjects.length,
+                pastYearsCount: vault.pastYears.length,
+              },
+            };
+            const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `harun-offline-media-status-${new Date().toISOString().slice(0, 10)}.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+            setMergeMsg('Exported Full Offline Media & Vault Status Report.');
+          } catch {
+            setMergeMsg('Unable to generate status report export.');
+          }
+        };
+
+        return (
+          <div className="space-y-5 max-w-2xl">
+            <div className="glass-panel rounded-2xl p-6 space-y-4">
+              <label className="flex items-center justify-between p-3.5 rounded-xl bg-black/40 border border-white/10 cursor-pointer">
+                <span className="text-xs font-semibold text-white">Show Subtle Save & Offline Indicators</span>
+                <input
+                  type="checkbox"
+                  checked={vault.settings.showStatusIndicators}
+                  onChange={(e) => updateSetting('showStatusIndicators', e.target.checked)}
+                  className="w-4 h-4 accent-[#00F0FF]"
+                />
+              </label>
+              <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 text-xs flex justify-between">
+                <span className="text-slate-300">Vault Sync Status</span>
+                <span className="font-mono text-[#00F0FF]">{saveStatus}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  SoundFX.chime();
+                  setHealResult(runIntegrityCheck());
+                }}
+                className="min-h-[44px] px-5 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" /> Run Self-Heal & Integrity Check
+              </button>
+              {healResult && (
+                <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-xs text-emerald-300 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  {healResult.ok
+                    ? 'All vault schemas, subject bounds, and numeric ledgers verified 100% healthy.'
+                    : `Healed ${healResult.issues.length} issue(s): ${healResult.issues.join(' ')}`}
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      )}
+
+            {/* 1-Click Offline Media & Vault Status Report */}
+            <div className="glass-panel rounded-2xl p-6 border border-[#00F0FF]/25 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                    <HardDrive className="w-4 h-4 text-[#00F0FF]" />
+                    Offline Media &amp; Vault Status Report
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Live IndexedDB (HarunOfflineAudioDB) audio usage, cached offline lyrics, and encrypted vault footprint.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportStatusReport}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileText className="w-4 h-4" /> Export Full Offline Media &amp; Vault Report
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[11px] text-slate-400">Offline Audio</div>
+                  <div className="font-mono text-lg font-bold text-[#00F0FF] mt-0.5">{offlineStats.count}</div>
+                  <div className="text-[10px] font-mono text-slate-400">{offlineStats.totalMb.toFixed(2)} MB</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[11px] text-slate-400">Cached Lyrics</div>
+                  <div className="font-mono text-lg font-bold text-[#F5B041] mt-0.5">{cachedLyricsCount}</div>
+                  <div className="text-[10px] text-slate-400">Offline Vault</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[11px] text-slate-400">Vault Size</div>
+                  <div className="font-mono text-lg font-bold text-emerald-300 mt-0.5">{vaultKb} KB</div>
+                  <div className="text-[10px] text-slate-400">AES-256-GCM</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[11px] text-slate-400">Bookmarks</div>
+                  <div className="font-mono text-lg font-bold text-white mt-0.5">{bookmarksCount}</div>
+                  <div className="text-[10px] text-slate-400">Audio &amp; Video</div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs text-slate-300">
+                  <span className="font-semibold">Stored IndexedDB Audio Files ({offlineStats.tracks.length})</span>
+                  <button
+                    type="button"
+                    onClick={loadOfflineMediaStats}
+                    className="text-[#00F0FF] hover:underline cursor-pointer text-[11px]"
+                  >
+                    {statsLoading ? 'Refreshing...' : 'Refresh Stats'}
+                  </button>
+                </div>
+                {offlineStats.tracks.length === 0 ? (
+                  <div className="p-3 rounded-xl bg-black/35 border border-white/10 text-xs text-slate-400">
+                    No local songs currently stored in HarunOfflineAudioDB.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                    {offlineStats.tracks.map((tr) => (
+                      <div
+                        key={tr.id}
+                        className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white truncate">{tr.title}</div>
+                          <div className="text-[11px] text-slate-400 truncate">
+                            {tr.artist} · {tr.folderName} · {formatBytesCompact(tr.sizeBytes)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          title="Remove from Offline Storage"
+                          onClick={async () => {
+                            await removeOfflineTrack(tr.id);
+                            await loadOfflineMediaStats();
+                          }}
+                          className="min-w-[36px] min-h-[36px] px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* TAB 5: PERFORMANCE, SOUND & LIVE WALLPAPERS */}
       {tab === 'performance' && (
@@ -497,52 +685,169 @@ export const SettingsView: React.FC = () => {
             />
           </label>
 
-          <div className="space-y-2">
-            <div className="text-xs font-semibold text-slate-300">Animated Live Wallpapers</div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {([
-                { id: 'obsidian-aurora', label: 'Obsidian Aurora' },
-                { id: 'cyber-grid', label: 'Cyber Cyan Grid' },
-                { id: 'gold-nebula', label: 'Royal Gold Nebula' },
-                { id: 'shashemene-night', label: 'Shashemene Night' },
-                { id: 'emerald-matrix', label: 'Emerald Matrix' },
-                { id: 'minimal-void', label: 'Minimal Obsidian' },
-              ] as const).map((w) => (
-                <button
-                  key={w.id}
-                  type="button"
-                  onClick={() => updateSetting('wallpaperId', w.id)}
-                  className={`min-h-[42px] px-3 rounded-xl text-xs font-semibold cursor-pointer ${
-                    vault.settings.wallpaperId === w.id ? 'bg-[#F5B041] text-slate-950' : 'bg-white/5 text-slate-300'
-                  }`}
-                >
-                  {w.label}
-                </button>
-              ))}
+          <div className="space-y-4 pt-2 border-t border-white/10">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-display font-bold text-white">
+                  Live Wallpaper Studio (18 Animated Scenes)
+                </div>
+                <div className="text-xs text-slate-400">
+                  {vault.settings.wallpaperAutoTimeSync
+                    ? `Auto-synced by Shashemene time → currently "${WALLPAPER_CATALOG.find((w) => w.id === resolveEffectiveWallpaperId(vault.settings))?.name || vault.settings.wallpaperId}"`
+                    : `Active theme: ${vault.settings.wallpaperId === 'custom' ? 'Custom Image' : WALLPAPER_CATALOG.find((w) => w.id === vault.settings.wallpaperId)?.name || vault.settings.wallpaperId}`}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => wallUploadRef.current?.click()}
+                className="min-h-[40px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+              >
+                <ImageIcon className="w-3.5 h-3.5 text-[#00F0FF]" /> Upload Custom Image
+              </button>
+              <input
+                ref={wallUploadRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (f) {
+                    handleImageFile(f, (url) => {
+                      updateSetting('customWallpaperUrl', url);
+                      updateSetting('wallpaperId', 'custom');
+                    });
+                  }
+                }}
+              />
             </div>
-            <button
-              type="button"
-              onClick={() => wallUploadRef.current?.click()}
-              className="min-h-[40px] px-4 rounded-xl bg-white/10 text-xs text-white cursor-pointer"
-            >
-              Upload Custom Wallpaper
-            </button>
-            <input
-              ref={wallUploadRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                e.target.value = '';
-                if (f) {
-                  handleImageFile(f, (url) => {
-                    updateSetting('customWallpaperUrl', url);
-                    updateSetting('wallpaperId', 'custom');
-                  });
-                }
-              }}
-            />
+
+            <label className="flex items-center justify-between p-3.5 rounded-xl bg-black/40 border border-[#F5B041]/30 cursor-pointer gap-3">
+              <div>
+                <div className="text-xs font-semibold text-white">
+                  Smart Sync Wallpaper with Time of Day &amp; Shashemene Salah
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Automatically shifts between Celestial Crescent (Fajr), Rift Valley Horizon (Morning), Aurora, Shashemene Starfield (Maghrib), and Midnight Fireflies.
+                </div>
+              </div>
+              <input
+                id="v7_wallpaper_autosync"
+                type="checkbox"
+                checked={Boolean(vault.settings.wallpaperAutoTimeSync)}
+                onChange={(e) => updateSetting('wallpaperAutoTimeSync', e.target.checked)}
+                className="w-4 h-4 accent-[#F5B041] shrink-0"
+              />
+            </label>
+
+            {/* 18 Animated Wallpaper Thumbnail Grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              {WALLPAPER_CATALOG.map((w) => {
+                const selected = vault.settings.wallpaperId === w.id;
+                return (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => {
+                      SoundFX.click();
+                      updateSetting('wallpaperId', w.id);
+                    }}
+                    className={`group rounded-2xl p-2 text-left border transition cursor-pointer ${
+                      selected
+                        ? 'border-[#00F0FF] bg-[#00F0FF]/12 shadow-lg shadow-[#00F0FF]/10'
+                        : 'border-white/10 bg-black/40 hover:border-white/25'
+                    }`}
+                  >
+                    <div
+                      className="h-14 w-full rounded-xl relative overflow-hidden border border-white/10 mb-2"
+                      style={{ background: w.bgGradient }}
+                    >
+                      <span
+                        className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full shadow"
+                        style={{ backgroundColor: w.accentHex }}
+                      />
+                      <span
+                        className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-black/55 text-[9px] font-semibold uppercase tracking-wider text-slate-200"
+                      >
+                        {w.category}
+                      </span>
+                    </div>
+                    <div className="text-xs font-semibold text-white truncate px-0.5">{w.name}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Wallpaper Engine Fine Controls */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-2xl bg-black/40 border border-white/10">
+              <div>
+                <div className="flex justify-between text-xs text-slate-300 mb-1">
+                  <span>Animation Speed</span>
+                  <span className="font-mono text-[#00F0FF]">{(vault.settings.wallpaperSpeed ?? 1).toFixed(2)}x</span>
+                </div>
+                <input
+                  id="v7_wall_speed"
+                  type="range"
+                  min={0.25}
+                  max={2}
+                  step={0.05}
+                  value={vault.settings.wallpaperSpeed ?? 1}
+                  onChange={(e) => updateSetting('wallpaperSpeed', Number(e.target.value))}
+                  className="w-full accent-[#00F0FF]"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-xs text-slate-300 mb-1">
+                  <span>Particle / Glow Intensity</span>
+                  <span className="font-mono text-[#F5B041]">{vault.settings.wallpaperIntensity ?? 70}%</span>
+                </div>
+                <input
+                  id="v7_wall_intensity"
+                  type="range"
+                  min={10}
+                  max={100}
+                  step={5}
+                  value={vault.settings.wallpaperIntensity ?? 70}
+                  onChange={(e) => updateSetting('wallpaperIntensity', Number(e.target.value))}
+                  className="w-full accent-[#F5B041]"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-xs text-slate-300 mb-1">
+                  <span>Glass Dimming Overlay</span>
+                  <span className="font-mono text-emerald-300">{vault.settings.wallpaperDim ?? 25}%</span>
+                </div>
+                <input
+                  id="v7_wall_dim"
+                  type="range"
+                  min={0}
+                  max={85}
+                  step={5}
+                  value={vault.settings.wallpaperDim ?? 25}
+                  onChange={(e) => updateSetting('wallpaperDim', Number(e.target.value))}
+                  className="w-full accent-[#10B981]"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-xs text-slate-300 mb-1">
+                  <span>Backdrop Soft Blur</span>
+                  <span className="font-mono text-white">{vault.settings.wallpaperBlurPx ?? 0} px</span>
+                </div>
+                <input
+                  id="v7_wall_blur"
+                  type="range"
+                  min={0}
+                  max={16}
+                  step={1}
+                  value={vault.settings.wallpaperBlurPx ?? 0}
+                  onChange={(e) => updateSetting('wallpaperBlurPx', Number(e.target.value))}
+                  className="w-full accent-[#00F0FF]"
+                />
+              </div>
+            </div>
           </div>
         </div>
       )}

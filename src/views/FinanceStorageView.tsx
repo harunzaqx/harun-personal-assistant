@@ -1,13 +1,24 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Cloud, CreditCard, DollarSign, HardDrive, Plus, ShieldCheck, ShoppingBag, Smartphone, TrendingUp, Wallet } from 'lucide-react';
+import { Briefcase, Cloud, CreditCard, DollarSign, HardDrive, Plus, ShieldCheck, ShoppingBag, Smartphone, Sparkles, Trash2, TrendingUp, Wallet } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
-import { PaymentMethodVaultItem } from '../types/vault';
+import { PaymentMethodVaultItem, SideHustleEntry } from '../types/vault';
 import { HaveToBuyView } from './HaveToBuyView';
 import { SoundFX } from '../utils/soundfx';
+import { createDefaultFeaturesV7 } from '../data/seedData';
+import { sanitizePlainText } from '../utils/sanitize';
 
 export const FinanceStorageView: React.FC = () => {
-  const { vault, user, updateVault, metrics } = useVault();
-  const [tab, setTab] = useState<'budget' | 'buy' | 'tools' | 'cloud'>('budget');
+  const { vault, user, updateVault, metrics, registerBackHandler, unregisterBackHandler } = useVault();
+  const [tab, setTab] = useState<'budget' | 'buy' | 'tools' | 'hustles' | 'cloud'>('budget');
+
+  // Side-Hustle form (Feature #11)
+  const [shTitle, setShTitle] = useState('');
+  const [shClient, setShClient] = useState('');
+  const [shCategory, setShCategory] = useState<SideHustleEntry['category']>('Coding');
+  const [shAmount, setShAmount] = useState(1200);
+  const [shCurrency, setShCurrency] = useState<'ETB' | 'USD'>('ETB');
+  const [shStatus, setShStatus] = useState<SideHustleEntry['status']>('Completed');
+  const [shCreditWallet, setShCreditWallet] = useState(true);
 
   // Transaction form
   const [txType, setTxType] = useState<'expense' | 'income'>('expense');
@@ -70,6 +81,15 @@ export const FinanceStorageView: React.FC = () => {
     });
   }, [tab, vault]);
 
+  useEffect(() => {
+    if (tab !== 'budget') {
+      registerBackHandler('finance_subtab', () => setTab('budget'));
+    } else {
+      unregisterBackHandler('finance_subtab');
+    }
+    return () => unregisterBackHandler('finance_subtab');
+  }, [registerBackHandler, tab, unregisterBackHandler]);
+
   if (!vault) return null;
 
   // Estimate vault size in MB
@@ -121,6 +141,7 @@ export const FinanceStorageView: React.FC = () => {
         {[
           { id: 'budget', label: 'Budget, Wallets & Chart', icon: Wallet },
           { id: 'buy', label: 'Have to Buy Roadmap', icon: ShoppingBag },
+          { id: 'hustles', label: 'Side-Hustles & What-If', icon: Briefcase },
           { id: 'tools', label: 'Savings, Debts & Splitter', icon: DollarSign },
           { id: 'cloud', label: 'Cloud Storage & Auto-Extend', icon: Cloud },
         ].map((t) => {
@@ -219,6 +240,340 @@ export const FinanceStorageView: React.FC = () => {
 
       {/* TAB: HAVE TO BUY ACQUISITION PLANNER */}
       {tab === 'buy' && <HaveToBuyView embedded />}
+
+      {/* TAB: SIDE-HUSTLES (FEATURE #11) & WHAT-IF BUDGET SLIDER (FEATURE #5) */}
+      {tab === 'hustles' && (() => {
+        const f7 = vault.featuresV7 || createDefaultFeaturesV7();
+        const hustles = f7.sideHustles || [];
+        const dailyCut = f7.budgetWhatIfDailyCutEtb ?? 50;
+        const extraMonthlyEtb = dailyCut * 30;
+        const simMonthlySave = monthlySave + extraMonthlyEtb;
+        const simFutureEtb = Math.round(
+          r > 0 ? simMonthlySave * ((Math.pow(1 + r, months) - 1) / r) : simMonthlySave * months
+        );
+
+        const completedSkillEtb = hustles
+          .filter((h) => h.status === 'Completed')
+          .reduce((sum, h) => sum + (h.currency === 'USD' ? h.amount * 125 : h.amount), 0);
+        const pipelineEtb = hustles
+          .filter((h) => h.status === 'In Progress')
+          .reduce((sum, h) => sum + (h.currency === 'USD' ? h.amount * 125 : h.amount), 0);
+
+        const allowanceEtb = vault.finance.transactions
+          .filter((tx) => tx.type === 'income' && tx.category.toLowerCase().includes('allowance'))
+          .reduce((sum, tx) => sum + (tx.currency === 'USD' ? tx.amount * 125 : tx.amount), 0);
+
+        const nextBuyItem = (vault.haveToBuy || []).find((i) => !i.purchased);
+        const remBuyEtb = nextBuyItem
+          ? Math.max(
+              0,
+              (nextBuyItem.currency === 'USD' ? nextBuyItem.estimatedCost * 125 : nextBuyItem.estimatedCost) -
+                (nextBuyItem.currency === 'USD' ? nextBuyItem.savedSoFar * 125 : nextBuyItem.savedSoFar)
+            )
+          : 0;
+        const origBuyDays = nextBuyItem?.targetDaysEstimate || 30;
+        const origBuyDaily = origBuyDays > 0 ? remBuyEtb / origBuyDays : 0;
+        const simBuyDays =
+          dailyCut + origBuyDaily > 0 ? Math.max(1, Math.ceil(remBuyEtb / (dailyCut + origBuyDaily))) : origBuyDays;
+
+        return (
+          <div id="v7_hustles_whatif_tab" className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Feature #11: Side-Hustle & Freelance Income Tracker */}
+            <div className="glass-panel rounded-2xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                    <Briefcase className="w-4 h-4 text-[#00F0FF]" />
+                    Side-Hustle &amp; Freelance Income Tracker
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Tracked separately from family allowance to measure true Earned Skill Income.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5 text-center">
+                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-400/30">
+                  <div className="text-[10px] text-slate-400">Earned Skill Income</div>
+                  <div className="font-mono text-sm sm:text-base font-bold text-emerald-300 mt-0.5 tabular-nums">
+                    {Math.round(completedSkillEtb).toLocaleString()} ETB
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-[#F5B041]/10 border border-[#F5B041]/30">
+                  <div className="text-[10px] text-slate-400">In-Progress Pipeline</div>
+                  <div className="font-mono text-sm sm:text-base font-bold text-[#F5B041] mt-0.5 tabular-nums">
+                    {Math.round(pipelineEtb).toLocaleString()} ETB
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/45 border border-white/10">
+                  <div className="text-[10px] text-slate-400">Allowance Baseline</div>
+                  <div className="font-mono text-sm sm:text-base font-bold text-slate-200 mt-0.5 tabular-nums">
+                    {Math.round(allowanceEtb).toLocaleString()} ETB
+                  </div>
+                </div>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!shTitle.trim() || shAmount <= 0) return;
+                  SoundFX.chime();
+                  const today = new Date().toISOString().slice(0, 10);
+                  const cleanTitle = sanitizePlainText(shTitle.trim(), 120);
+                  const cleanClient = sanitizePlainText(shClient.trim() || 'Direct Client', 100);
+                  const entry: SideHustleEntry = {
+                    id: `sh_${Date.now()}`,
+                    title: cleanTitle,
+                    clientOrPlatform: cleanClient,
+                    category: shCategory,
+                    amount: Number(shAmount),
+                    currency: shCurrency,
+                    status: shStatus,
+                    date: today,
+                  };
+
+                  updateVault((prev) => {
+                    const curF7 = prev.featuresV7 || createDefaultFeaturesV7(today);
+                    const shouldCredit = shStatus === 'Completed' && shCreditWallet;
+                    const targetWallet =
+                      prev.finance.wallets.find((w) => w.currency === shCurrency) || prev.finance.wallets[0];
+
+                    return {
+                      ...prev,
+                      mirror: { ...prev.mirror, xp: prev.mirror.xp + (shStatus === 'Completed' ? 20 : 5) },
+                      finance: shouldCredit
+                        ? {
+                            ...prev.finance,
+                            wallets: prev.finance.wallets.map((w) =>
+                              targetWallet && w.id === targetWallet.id
+                                ? { ...w, balance: Math.round((w.balance + Number(shAmount)) * 100) / 100 }
+                                : w
+                            ),
+                            transactions: [
+                              {
+                                id: `tx_gig_${Date.now()}`,
+                                type: 'income',
+                                amount: Number(shAmount),
+                                currency: shCurrency,
+                                category: `Skill Income (${shCategory})`,
+                                walletId: targetWallet?.id || 'w_cash',
+                                note: `${cleanTitle} — ${cleanClient}`,
+                                date: today,
+                              },
+                              ...prev.finance.transactions,
+                            ],
+                          }
+                        : prev.finance,
+                      featuresV7: {
+                        ...curF7,
+                        sideHustles: [entry, ...(curF7.sideHustles || [])],
+                      },
+                    };
+                  });
+                  setShTitle('');
+                  setShClient('');
+                }}
+                className="space-y-2.5 p-3.5 rounded-2xl bg-black/40 border border-white/10"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={shTitle}
+                    onChange={(e) => setShTitle(e.target.value)}
+                    placeholder="Gig / Project (e.g. Python Tutoring, Web UI)"
+                    className="min-h-[42px] px-3 rounded-xl bg-black/55 border border-white/15 text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    value={shClient}
+                    onChange={(e) => setShClient(e.target.value)}
+                    placeholder="Client / Platform"
+                    className="min-h-[42px] px-3 rounded-xl bg-black/55 border border-white/15 text-xs text-white"
+                  />
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <select
+                    value={shCategory}
+                    onChange={(e) => setShCategory(e.target.value as SideHustleEntry['category'])}
+                    className="min-h-[40px] px-2.5 rounded-xl bg-black/55 border border-white/15 text-xs text-white"
+                  >
+                    <option value="Coding">Coding</option>
+                    <option value="Tutoring">Tutoring</option>
+                    <option value="Creative">Creative</option>
+                    <option value="Other">Other</option>
+                  </select>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={shAmount}
+                    onChange={(e) => setShAmount(Number(e.target.value))}
+                    className="min-h-[40px] px-2.5 rounded-xl bg-black/55 border border-white/15 font-mono text-xs text-white"
+                  />
+                  <select
+                    value={shCurrency}
+                    onChange={(e) => setShCurrency(e.target.value as 'ETB' | 'USD')}
+                    className="min-h-[40px] px-2.5 rounded-xl bg-black/55 border border-white/15 font-mono text-xs text-white"
+                  >
+                    <option value="ETB">ETB</option>
+                    <option value="USD">USD</option>
+                  </select>
+                  <select
+                    value={shStatus}
+                    onChange={(e) => setShStatus(e.target.value as SideHustleEntry['status'])}
+                    className="min-h-[40px] px-2.5 rounded-xl bg-black/55 border border-white/15 text-xs text-white"
+                  >
+                    <option value="Completed">Completed</option>
+                    <option value="In Progress">In Progress</option>
+                  </select>
+                </div>
+                {shStatus === 'Completed' && (
+                  <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={shCreditWallet}
+                      onChange={(e) => setShCreditWallet(e.target.checked)}
+                      className="w-4 h-4 accent-[#10B981]"
+                    />
+                    Auto-deposit payout to matching Wallet &amp; Finance Ledger
+                  </label>
+                )}
+                <button
+                  type="submit"
+                  className="w-full min-h-[42px] rounded-xl bg-[#00F0FF] text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" /> Log Skill Project (+XP)
+                </button>
+              </form>
+
+              <div className="space-y-2 max-h-60 overflow-y-auto">
+                {hustles.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-black/35 border border-white/10 text-xs text-slate-400 text-center">
+                    No freelance/side-hustle projects logged yet. Record your first skill-earned income above!
+                  </div>
+                ) : (
+                  hustles.map((h) => (
+                    <div
+                      key={h.id}
+                      className="p-3 rounded-xl bg-black/45 border border-white/10 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-white truncate">
+                          {h.title} <span className="text-[10px] text-[#00F0FF]">({h.category})</span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate">
+                          {h.clientOrPlatform} · {h.date} · {h.status}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`font-mono font-bold ${
+                            h.status === 'Completed' ? 'text-emerald-300' : 'text-[#F5B041]'
+                          }`}
+                        >
+                          +{h.amount.toLocaleString()} {h.currency}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateVault((prev) => {
+                              const curF7 = prev.featuresV7 || createDefaultFeaturesV7();
+                              return {
+                                ...prev,
+                                featuresV7: {
+                                  ...curF7,
+                                  sideHustles: (curF7.sideHustles || []).filter((x) => x.id !== h.id),
+                                },
+                              };
+                            })
+                          }
+                          aria-label="Delete project"
+                          className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Feature #5: Interactive "What If" Monthly Budget & Savings Goal Slider */}
+            <div className="glass-panel rounded-2xl p-5 space-y-4">
+              <div>
+                <h3 className="font-display font-bold text-white text-base flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#F5B041]" />
+                  Interactive “What If” Budget &amp; Savings Slider
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Simulate how cutting small daily expenses accelerates both your compound net worth and Have-to-Buy targets.
+                </p>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-black/45 border border-[#00F0FF]/30 space-y-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-300">If I cut daily impulse spend by:</span>
+                  <span className="font-mono text-lg font-extrabold text-[#00F0FF]">{dailyCut} ETB / day</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={500}
+                  step={10}
+                  value={dailyCut}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    updateVault((prev) => {
+                      const curF7 = prev.featuresV7 || createDefaultFeaturesV7();
+                      return { ...prev, featuresV7: { ...curF7, budgetWhatIfDailyCutEtb: val } };
+                    });
+                  }}
+                  className="w-full accent-[#00F0FF]"
+                />
+                <div className="flex justify-between text-[10px] font-mono text-slate-400">
+                  <span>0 ETB/day</span>
+                  <span>250 ETB/day</span>
+                  <span>500 ETB/day</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-400/30">
+                  <div className="text-[11px] text-slate-300">Extra Monthly Saved</div>
+                  <div className="font-mono text-xl font-extrabold text-emerald-300 mt-1 tabular-nums">
+                    +{extraMonthlyEtb.toLocaleString()} ETB
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">+{(dailyCut * 365).toLocaleString()} ETB / year</div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#F5B041]/10 border border-[#F5B041]/30">
+                  <div className="text-[11px] text-slate-300">Projected {yearsHorizon}-Yr Wealth</div>
+                  <div className="font-mono text-xl font-extrabold text-[#F5B041] mt-1 tabular-nums">
+                    {simFutureEtb.toLocaleString()} ETB
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    Baseline: {futureValueEtb.toLocaleString()} ETB
+                  </div>
+                </div>
+              </div>
+
+              {nextBuyItem && (
+                <div className="p-4 rounded-xl bg-black/40 border border-white/10 space-y-1.5">
+                  <div className="text-xs font-bold text-white">
+                    Impact on Top Purchase Goal: <span className="text-[#00F0FF]">{nextBuyItem.itemName}</span>
+                  </div>
+                  <div className="text-xs text-slate-300">
+                    Baseline completion: <span className="font-mono">{origBuyDays} days</span> → With +{dailyCut} ETB/day:{' '}
+                    <strong className="text-emerald-300 font-mono">{simBuyDays} days</strong>
+                    {origBuyDays > simBuyDays ? ` (${origBuyDays - simBuyDays} days faster!)` : ''}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* TAB 2: COMPOUND FORECASTER, DEBTS, TELECOM & SPLITTER */}
       {tab === 'tools' && (
