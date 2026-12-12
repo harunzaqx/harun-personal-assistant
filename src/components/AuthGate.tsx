@@ -28,11 +28,13 @@ import { SoundFX } from '../utils/soundfx';
 import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageSet } from '../utils/safeWeb';
 import {
   BANNED_DEVICE_ERROR,
+  LocalUserCredentialRecord,
   OWNER_INIT_STORAGE_KEY,
   OwnerInitResult,
   SecurityAuthEngine,
   TRUSTED_DEVICE_STORAGE_KEY,
 } from '../utils/SecurityAuthEngine';
+import { getPublicSupabaseBridge, savePublicSupabaseBridge } from '../utils/cloudStorage';
 import {
   BrandProductCatalogItem,
   parseProductShareHash,
@@ -126,6 +128,18 @@ export const AuthGate: React.FC = () => {
     return saved === null ? true : saved === '1';
   });
 
+  // Gated Owner Initialization & Access Modal State (NEVER auto-opened to public visitors)
+  const [ownerWizardUnlocked, setOwnerWizardUnlocked] = useState(false);
+  const [ownerAccessModalOpen, setOwnerAccessModalOpen] = useState(false);
+  const [claimPasscodeInput, setClaimPasscodeInput] = useState('');
+  const [showClaimPasscode, setShowClaimPasscode] = useState(false);
+  const [claimError, setClaimError] = useState('');
+  const verifiedOwnerClaimRef = useRef<{ claimToken?: string; claimCode?: string } | null>(null);
+  const [supabaseRestoreOpen, setSupabaseRestoreOpen] = useState(false);
+  const [sbRestoreUrl, setSbRestoreUrl] = useState(() => getPublicSupabaseBridge()?.supabaseUrl || '');
+  const [sbRestoreKey, setSbRestoreKey] = useState(() => getPublicSupabaseBridge()?.supabaseAnonKey || '');
+  const [sbRestoreLoading, setSbRestoreLoading] = useState(false);
+
   // First-Time Owner Setup Wizard State (3 steps, zero pre-filled credentials)
   const [ownerStep, setOwnerStep] = useState<1 | 2 | 3>(1);
   const [ownerName, setOwnerName] = useState('');
@@ -156,13 +170,18 @@ export const AuthGate: React.FC = () => {
   const [regSecA2, setRegSecA2] = useState('');
   const [regNote, setRegNote] = useState('');
   const [issuedMemberRecovery, setIssuedMemberRecovery] = useState<{
+    id: string;
     fullName: string;
     username: string;
     email: string;
+    noteToHarun: string;
+    createdAt: string;
     words: string;
     pin: string;
     secQ1: string;
     secQ2: string;
+    supabaseSynced: boolean;
+    record: LocalUserCredentialRecord;
   } | null>(null);
 
   // Check Status Tab State
@@ -193,6 +212,7 @@ export const AuthGate: React.FC = () => {
   // Restore .lifeos Vault Modal State
   const [restoreModalOpen, setRestoreModalOpen] = useState(false);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
+  const [restoreRawJson, setRestoreRawJson] = useState<string | null>(null);
   const [restorePassword, setRestorePassword] = useState('');
   const [showRestorePass, setShowRestorePass] = useState(false);
   const [restoreError, setRestoreError] = useState('');
@@ -389,6 +409,14 @@ export const AuthGate: React.FC = () => {
       return;
     }
 
+    const verifiedClaim = verifiedOwnerClaimRef.current;
+    if (!verifiedClaim?.claimToken && !verifiedClaim?.claimCode) {
+      setOwnerWizardUnlocked(false);
+      setOwnerStep(1);
+      setErrorMsg('Owner Claim authorization expired or missing. Unlock via Owner Access first.');
+      return;
+    }
+
     setLoading(true);
     try {
       const result = await SecurityAuthEngine.initializeOwner({
@@ -400,8 +428,11 @@ export const AuthGate: React.FC = () => {
         secA1: ownerSecA1,
         secQ2: ownerSecQ2,
         secA2: ownerSecA2,
+        claimToken: verifiedClaim.claimToken,
+        claimCode: verifiedClaim.claimCode,
       });
 
+      verifiedOwnerClaimRef.current = null;
       SoundFX.chime();
       setSavedRecoveryConfirmed(false);
       setPendingOwnerSession(result);
@@ -488,6 +519,8 @@ export const AuthGate: React.FC = () => {
 
       SoundFX.chime();
       setHasOwner(true);
+      setOwnerWizardUnlocked(false);
+      setOwnerAccessModalOpen(false);
       setTab('login');
       setLoginMode(imported.user.email ? 'email' : 'username');
       setIdentifier(imported.user.email || imported.user.username);
@@ -500,6 +533,71 @@ export const AuthGate: React.FC = () => {
       setErrorMsg(err instanceof Error ? err.message : 'Invalid .lifeos / .json vault file.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  // ==================== OWNER ACCESS MODAL (PATH A: RESTORE / PATH B: CLAIM) ====================
+
+  const openOwnerAccessModal = () => {
+    SoundFX.click();
+    setClaimError('');
+    setClaimPasscodeInput('');
+    setShowClaimPasscode(false);
+    setSupabaseRestoreOpen(false);
+    setOwnerAccessModalOpen(true);
+  };
+
+  const handleVerifyOwnerClaimSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    SoundFX.click();
+    setClaimError('');
+    if (hasOwner) {
+      setClaimError('An Owner vault already exists on this deployment. Sign in or use Path A to restore your vault.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await SecurityAuthEngine.verifyOwnerClaimCode(claimPasscodeInput);
+      if (!res.ok) {
+        setClaimError(res.error || 'Invalid Owner Claim Passcode. Owner initialization blocked.');
+        return;
+      }
+      verifiedOwnerClaimRef.current = {
+        claimToken: res.claimToken,
+        claimCode: res.claimCode,
+      };
+      SoundFX.chime();
+      setClaimPasscodeInput('');
+      setOwnerAccessModalOpen(false);
+      setOwnerStep(1);
+      setErrorMsg('');
+      setOwnerWizardUnlocked(true);
+    } catch (err) {
+      setClaimError(err instanceof Error ? err.message : 'Owner Claim verification failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePullSupabaseOwnerBackup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    SoundFX.click();
+    setClaimError('');
+    setSbRestoreLoading(true);
+    try {
+      const rawJson = await SecurityAuthEngine.pullSupabaseOwnerBackup(sbRestoreUrl, sbRestoreKey);
+      savePublicSupabaseBridge(sbRestoreUrl, sbRestoreKey);
+      SoundFX.chime();
+      setRestoreRawJson(rawJson);
+      setRestoreFile(null);
+      setRestorePassword('');
+      setRestoreError('');
+      setOwnerAccessModalOpen(false);
+      setRestoreModalOpen(true);
+    } catch (err) {
+      setClaimError(err instanceof Error ? err.message : 'Could not fetch backup snapshot from Supabase.');
+    } finally {
+      setSbRestoreLoading(false);
     }
   };
 
@@ -692,6 +790,7 @@ export const AuthGate: React.FC = () => {
     SoundFX.click();
     setRestoreError('');
     setRestoreFile(null);
+    setRestoreRawJson(null);
     setRestorePassword('');
     setRestoreModalOpen(true);
   };
@@ -700,7 +799,7 @@ export const AuthGate: React.FC = () => {
     e.preventDefault();
     SoundFX.click();
     setRestoreError('');
-    if (!restoreFile) {
+    if (!restoreFile && !restoreRawJson) {
       setRestoreError('Please choose your .lifeos backup file.');
       return;
     }
@@ -711,9 +810,11 @@ export const AuthGate: React.FC = () => {
 
     setLoading(true);
     try {
-      const text = await restoreFile.text();
+      const text = restoreFile ? await restoreFile.text() : restoreRawJson || '';
       const restored = await SecurityAuthEngine.restoreOwnerVaultWithPassword(text, restorePassword);
       setHasOwner(true);
+      setOwnerWizardUnlocked(false);
+      setRestoreRawJson(null);
       setRestoreModalOpen(false);
       SoundFX.chime();
       await unlockSession(restored.user, restored.token, restored.vaultKey, restored.vault);
@@ -808,14 +909,30 @@ export const AuthGate: React.FC = () => {
               {loading ? 'Checking Device Status...' : 'Re-Check Device Access Status'}
             </button>
           </div>
-        ) : !hasOwner ? (
+        ) : ownerWizardUnlocked && !hasOwner ? (
           /* ================================================================
-             FIRST-TIME OWNER SETUP WIZARD (DEVICE #1 AUTO-REGISTERED)
+             FIRST-TIME OWNER SETUP WIZARD (GATED BEHIND VERIFIED OWNER CLAIM)
              ================================================================ */
           <div>
             <div className="mb-5 p-4 rounded-2xl bg-gradient-to-br from-[#00F0FF]/12 to-[#F5B041]/10 border border-[#00F0FF]/30">
-              <div className="text-xs font-mono uppercase tracking-wider text-[#00F0FF] mb-1">
-                First-Time Owner Setup
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-xs font-mono uppercase tracking-wider text-[#00F0FF]">
+                  Verified Owner Setup
+                </span>
+                {ownerStep !== 3 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      SoundFX.click();
+                      verifiedOwnerClaimRef.current = null;
+                      setOwnerWizardUnlocked(false);
+                      setErrorMsg('');
+                    }}
+                    className="text-xs text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" /> Login Gate
+                  </button>
+                )}
               </div>
               <h1 className="font-display text-lg font-extrabold text-white leading-snug">
                 Initialize Harun&apos;s Vault
@@ -1665,8 +1782,13 @@ export const AuthGate: React.FC = () => {
                     Account Request Queued for Approval
                   </div>
                   <p className="text-xs text-slate-300 leading-relaxed">
-                    Your request is now <strong>Pending Approval</strong>. Once Harun (Admin) approves your access, you can unlock your isolated vault. Save these recovery keys offline now:
+                    Your request is strictly <strong>Pending Approval</strong>. Once Harun (Admin) approves your access, you can unlock your isolated vault. Save these recovery keys offline now:
                   </p>
+                  {issuedMemberRecovery.supabaseSynced && (
+                    <p className="text-[11px] text-emerald-300 mt-2 font-medium">
+                      ✓ Synced to Harun&apos;s cloud approval queue automatically.
+                    </p>
+                  )}
                 </div>
 
                 <div className="p-4 rounded-2xl bg-black/60 border border-white/15 space-y-3">
@@ -1682,14 +1804,34 @@ export const AuthGate: React.FC = () => {
                       {issuedMemberRecovery.pin}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => downloadRecoveryFile({ ...issuedMemberRecovery, roleLabel: 'Approved Member' })}
-                    className="auth-btn w-full rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold px-4"
-                  >
-                    <Download className="w-4 h-4" />
-                    Download Recovery Key (.txt)
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => downloadRecoveryFile({ ...issuedMemberRecovery, roleLabel: 'Approved Member' })}
+                      className="auth-btn w-full rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold px-3 text-xs"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      Recovery Key (.txt)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        SoundFX.click();
+                        const payload = SecurityAuthEngine.buildAdminSyncPayload([issuedMemberRecovery.record]);
+                        const blob = new Blob([payload], { type: 'application/json' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `request-${issuedMemberRecovery.username.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'user'}.adminsync`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      }}
+                      className="auth-btn w-full rounded-xl bg-[#00F0FF]/12 hover:bg-[#00F0FF]/20 border border-[#00F0FF]/35 text-[#00F0FF] font-semibold px-3 text-xs"
+                    >
+                      <Upload className="w-4 h-4 shrink-0" />
+                      Request File (.adminsync)
+                    </button>
+                  </div>
                 </div>
 
                 <button
@@ -1770,6 +1912,18 @@ export const AuthGate: React.FC = () => {
                 )}
               </form>
             )}
+
+            {/* DISCREET OWNER ACCESS ENTRY AT BOTTOM OF LOGIN GATE */}
+            <div className="mt-5 pt-4 border-t border-white/10 flex flex-col items-center">
+              <button
+                type="button"
+                onClick={openOwnerAccessModal}
+                className="auth-btn w-full rounded-xl bg-black/35 hover:bg-[#F5B041]/12 border border-white/10 hover:border-[#F5B041]/40 text-xs text-slate-300 hover:text-[#F5B041] font-medium px-3 transition"
+              >
+                <KeyRound className="w-3.5 h-3.5 shrink-0 text-[#F5B041]" />
+                <span>Owner Access: Claim / Restore Sanctuary</span>
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -2151,14 +2305,20 @@ export const AuthGate: React.FC = () => {
                     setRestoreError('');
                   }}
                 />
-                <button
-                  type="button"
-                  onClick={() => restoreFileInputRef.current?.click()}
-                  className="auth-btn w-full rounded-xl bg-black/50 border border-dashed border-[#F5B041]/50 hover:border-[#F5B041] text-[#F5B041] px-4 font-semibold"
-                >
-                  <Upload className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{restoreFile ? restoreFile.name : 'Choose .lifeos Backup File'}</span>
-                </button>
+                <div className="auth-btn w-full rounded-xl bg-black/50 border border-dashed border-[#F5B041]/50 hover:border-[#F5B041] text-[#F5B041] px-4 font-semibold">
+                  {restoreRawJson && !restoreFile ? (
+                    <span className="truncate">Encrypted Cloud Backup Snapshot Ready</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => restoreFileInputRef.current?.click()}
+                      className="w-full flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Upload className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{restoreFile ? restoreFile.name : 'Choose .lifeos Backup File'}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="auth-field">
@@ -2196,6 +2356,190 @@ export const AuthGate: React.FC = () => {
                 {loading ? 'Decrypting & Binding...' : 'Restore & Unlock Owner Vault'}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+           OWNER ACCESS MODAL (PATH A: RESTORE .LIFEOS / SUPABASE | PATH B: CLAIM CODE)
+           ================================================================ */}
+      {ownerAccessModalOpen && (
+        <div
+          id="ownerAccessModal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="owner-access-title"
+          className="auth-modal-overlay"
+        >
+          <div className="auth-card glass-panel rounded-3xl p-5 sm:p-7 shadow-2xl border border-[#F5B041]/30 space-y-5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldCheck className="w-5 h-5 text-[#F5B041] shrink-0" />
+                <h2 id="owner-access-title" className="font-display text-base sm:text-lg font-bold text-white truncate">
+                  Owner Access: Claim / Restore Sanctuary
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOwnerAccessModalOpen(false)}
+                aria-label="Close owner access modal"
+                className="min-w-[44px] min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {claimError && (
+              <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/30 text-rose-200 text-xs sm:text-sm flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{claimError}</span>
+              </div>
+            )}
+
+            {/* Path A: Restore Existing Owner Vault */}
+            <div className="p-4 rounded-2xl bg-black/50 border border-[#F5B041]/30 space-y-3">
+              <div>
+                <div className="text-[11px] font-mono uppercase tracking-wider text-[#F5B041]">
+                  Path A · Existing Sanctuary
+                </div>
+                <h3 className="font-display text-sm font-bold text-white mt-0.5">
+                  Restore Owner Vault (.lifeos / Supabase)
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Already initialized? Import your encrypted backup file or pull your cloud vault snapshot to unlock immediately.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    SoundFX.click();
+                    setOwnerAccessModalOpen(false);
+                    openRestoreModal();
+                  }}
+                  className="auth-btn w-full rounded-xl bg-gradient-to-r from-[#F5B041] to-[#D97706] text-slate-950 font-bold text-xs px-3"
+                >
+                  <FileKey2 className="w-4 h-4 shrink-0" />
+                  Restore .lifeos File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    SoundFX.click();
+                    setClaimError('');
+                    setSupabaseRestoreOpen((prev) => !prev);
+                  }}
+                  className="auth-btn w-full rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-xs px-3"
+                >
+                  <Upload className="w-4 h-4 shrink-0 text-[#00F0FF]" />
+                  Supabase Cloud Restore
+                </button>
+              </div>
+
+              {supabaseRestoreOpen && (
+                <form onSubmit={handlePullSupabaseOwnerBackup} className="pt-2 border-t border-white/10 space-y-2.5" autoComplete="off">
+                  <div className="auth-field">
+                    <label htmlFor="sb-restore-url" className="auth-label">
+                      Supabase Project URL
+                    </label>
+                    <div className="auth-input-row">
+                      <input
+                        id="sb-restore-url"
+                        type="url"
+                        required
+                        autoComplete="off"
+                        value={sbRestoreUrl}
+                        onChange={(e) => setSbRestoreUrl(e.target.value)}
+                        placeholder="https://xxxxx.supabase.co"
+                        className="auth-input text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="auth-field">
+                    <label htmlFor="sb-restore-key" className="auth-label">
+                      Supabase Anon Public Key
+                    </label>
+                    <div className="auth-input-row">
+                      <input
+                        id="sb-restore-key"
+                        type="password"
+                        required
+                        autoComplete="off"
+                        value={sbRestoreKey}
+                        onChange={(e) => setSbRestoreKey(e.target.value)}
+                        placeholder="eyJhbGci..."
+                        className="auth-input text-xs"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={sbRestoreLoading}
+                    className="auth-btn w-full rounded-xl bg-[#00F0FF]/15 hover:bg-[#00F0FF]/25 border border-[#00F0FF]/40 text-[#00F0FF] font-semibold text-xs"
+                  >
+                    {sbRestoreLoading ? 'Fetching Cloud Snapshot...' : 'Pull Encrypted Snapshot from Supabase'}
+                  </button>
+                </form>
+              )}
+            </div>
+
+            {/* Path B: Initialize New Owner Vault (Passcode Gated) */}
+            <div className="p-4 rounded-2xl bg-black/50 border border-[#00F0FF]/25 space-y-3">
+              <div>
+                <div className="text-[11px] font-mono uppercase tracking-wider text-[#00F0FF]">
+                  Path B · Fresh Deployment Setup
+                </div>
+                <h3 className="font-display text-sm font-bold text-white mt-0.5">
+                  Initialize New Owner Vault
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Enter your private Owner Claim Passcode to unlock first-time Supreme Owner setup.
+                </p>
+              </div>
+
+              {hasOwner ? (
+                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-400/25 text-xs text-emerald-300">
+                  An Owner Vault is already initialized on this environment. Sign in on the Login tab or restore a backup via Path A.
+                </div>
+              ) : (
+                <form onSubmit={handleVerifyOwnerClaimSubmit} autoComplete="off" className="space-y-3">
+                  <div className="auth-field mb-0">
+                    <label htmlFor="owner-claim-code" className="auth-label">
+                      Owner Claim Passcode
+                    </label>
+                    <div className="auth-input-row">
+                      <input
+                        id="owner-claim-code"
+                        type={showClaimPasscode ? 'text' : 'password'}
+                        required
+                        autoComplete="off"
+                        value={claimPasscodeInput}
+                        onChange={(e) => setClaimPasscodeInput(e.target.value)}
+                        placeholder="Enter private owner claim passcode"
+                        className="auth-input"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowClaimPasscode((s) => !s)}
+                        aria-label={showClaimPasscode ? 'Hide claim passcode' : 'Show claim passcode'}
+                        className="auth-eye-btn"
+                      >
+                        {showClaimPasscode ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="auth-btn w-full rounded-xl bg-gradient-to-r from-[#00F0FF] to-[#0EA5E9] text-slate-950 font-bold text-xs"
+                  >
+                    <KeyRound className="w-4 h-4 shrink-0" />
+                    {loading ? 'Verifying Passcode...' : 'Verify & Unlock Owner Setup'}
+                  </button>
+                </form>
+              )}
+            </div>
           </div>
         </div>
       )}

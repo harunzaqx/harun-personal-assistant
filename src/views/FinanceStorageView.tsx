@@ -31,6 +31,7 @@ import {
   dataUrlToBlob,
   DEFAULT_CLOUDINARY_FOLDER,
   resolveCloudConnectorConfig,
+  savePublicSupabaseBridge,
   testCloudConnectors,
   uploadToCloudinary,
 } from '../utils/cloudStorage';
@@ -249,6 +250,8 @@ export const FinanceStorageView: React.FC = () => {
       cleaned.cloudName === 'v42alfbj' && !(vault.finance.cloudConnectors.cloudinaryUploadPreset || '').trim()
         ? 'harun_vault'
         : (vault.finance.cloudConnectors.cloudinaryUploadPreset || '').trim();
+
+    savePublicSupabaseBridge(cleaned.supabaseUrl, cleaned.supabaseAnonKey);
 
     updateVault((p) => ({
       ...p,

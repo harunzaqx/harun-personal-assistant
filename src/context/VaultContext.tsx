@@ -102,15 +102,18 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [activeView]);
 
   const refreshPendingCount = useCallback(async () => {
+    const localPending = SecurityAuthEngine.getLocalUsers().filter((u) => u.status === 'pending').length;
     try {
       const res = await fetchWithTimeout('/api/auth/bootstrap', { timeoutMs: 8000 });
       if (res.ok && isJsonResponse(res)) {
         const data = (await res.json()) as { pendingCount?: number };
-        setPendingApprovalCount(data.pendingCount || 0);
+        setPendingApprovalCount(Math.max(data.pendingCount || 0, localPending));
+        return;
       }
     } catch {
       // ignore offline or static host
     }
+    setPendingApprovalCount(localPending);
   }, []);
 
   const refreshDevicesCount = useCallback(async () => {

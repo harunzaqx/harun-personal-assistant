@@ -98,6 +98,48 @@ export function resolveCloudConnectorConfig(
   };
 }
 
+export const PUBLIC_SUPABASE_BRIDGE_KEY = 'harun_supabase_public_bridge';
+
+export function savePublicSupabaseBridge(supabaseUrl: string, supabaseAnonKey: string): void {
+  const cleanUrl = (supabaseUrl || '').trim().replace(/\/+$/, '');
+  const cleanKey = (supabaseAnonKey || '').trim();
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (isValidSupabaseUrl(cleanUrl) && cleanKey.length >= 16) {
+      window.localStorage.setItem(
+        PUBLIC_SUPABASE_BRIDGE_KEY,
+        JSON.stringify({ supabaseUrl: cleanUrl, supabaseAnonKey: cleanKey })
+      );
+    } else if (!cleanUrl && !cleanKey) {
+      window.localStorage.removeItem(PUBLIC_SUPABASE_BRIDGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getPublicSupabaseBridge(): { supabaseUrl: string; supabaseAnonKey: string } | null {
+  const envUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const envKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  if (isValidSupabaseUrl(envUrl) && envKey.length >= 16) {
+    return { supabaseUrl: envUrl, supabaseAnonKey: envKey };
+  }
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PUBLIC_SUPABASE_BRIDGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { supabaseUrl?: string; supabaseAnonKey?: string };
+    const cleanUrl = String(parsed.supabaseUrl || '').trim().replace(/\/+$/, '');
+    const cleanKey = String(parsed.supabaseAnonKey || '').trim();
+    if (isValidSupabaseUrl(cleanUrl) && cleanKey.length >= 16) {
+      return { supabaseUrl: cleanUrl, supabaseAnonKey: cleanKey };
+    }
+  } catch {
+    // ignore invalid JSON
+  }
+  return null;
+}
+
 export function canAutoCloudUpload(vault: VaultData | null | undefined): boolean {
   if (!vault) return false;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;

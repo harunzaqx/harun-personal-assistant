@@ -455,6 +455,177 @@ app.get('/api/auth/bootstrap', (req: Request, res: Response) => {
   });
 });
 
+// Owner claim single-use verification tokens (server-only, short-lived)
+const ownerClaimTokens = new Map<string, { expiresAt: number }>();
+
+function verifyServerOwnerClaimCode(rawCode: string): { configured: boolean; valid: boolean } {
+  const candidate = (rawCode || '').trim();
+  const envPlain = (process.env.OWNER_CLAIM_CODE || '').trim();
+  const envHash = (process.env.OWNER_CLAIM_HASH || '').trim().toLowerCase();
+
+  if (!envPlain && !envHash) {
+    return { configured: false, valid: false };
+  }
+  if (!candidate) {
+    return { configured: true, valid: false };
+  }
+  if (envPlain && safeTimingEqual(candidate, envPlain)) {
+    return { configured: true, valid: true };
+  }
+  if (envHash) {
+    if (envHash.includes(':')) {
+      const [salt, expectedHex] = envHash.split(':', 2);
+      const digest = crypto.createHash('sha256').update(`${salt}:${candidate}`, 'utf8').digest('hex');
+      return { configured: true, valid: safeTimingEqual(digest, expectedHex) };
+    }
+    const digest = crypto.createHash('sha256').update(candidate, 'utf8').digest('hex');
+    return { configured: true, valid: safeTimingEqual(digest, envHash) };
+  }
+  return { configured: true, valid: false };
+}
+
+function consumeOwnerClaimToken(token: string | undefined): boolean {
+  if (!token) return false;
+  const entry = ownerClaimTokens.get(token);
+  if (!entry) return false;
+  ownerClaimTokens.delete(token);
+  return Date.now() <= entry.expiresAt;
+}
+
+app.post('/api/auth/verify-owner-claim', rateLimitAuth(10, 60_000), (req: Request, res: Response) => {
+  const { claimCode, deviceId } = req.body as { claimCode?: string; deviceId?: string };
+  const reg = readRegistry();
+  if (deviceId && isDeviceBannedInRegistry(reg, deviceId)) {
+    res.status(403).json({ banned: true, error: BANNED_DEVICE_MESSAGE });
+    return;
+  }
+  if (reg.users.some((u) => u.role === 'owner')) {
+    res.status(409).json({
+      error: 'An Owner vault already exists on this deployment. Sign in or restore your .lifeos vault instead.',
+    });
+    return;
+  }
+
+  const check = verifyServerOwnerClaimCode(claimCode || '');
+  if (!check.configured) {
+    res.status(403).json({
+      notConfigured: true,
+      error:
+        'Owner Claim Passcode is not configured on this server. Restore an existing .lifeos vault or configure OWNER_CLAIM_CODE in environment secrets.',
+    });
+    return;
+  }
+  if (!check.valid) {
+    res.status(401).json({ ok: false, error: 'Invalid Owner Claim Passcode. Owner setup blocked.' });
+    return;
+  }
+
+  const now = Date.now();
+  for (const [k, v] of ownerClaimTokens.entries()) {
+    if (v.expiresAt < now) ownerClaimTokens.delete(k);
+  }
+  const claimToken = crypto.randomBytes(24).toString('hex');
+  ownerClaimTokens.set(claimToken, { expiresAt: now + 10 * 60_000 });
+  res.json({ ok: true, claimToken });
+});
+
+app.post('/api/auth/init-owner', rateLimitAuth(8, 60_000), (req: Request, res: Response) => {
+  const body = req.body as Partial<UserRecord> & {
+    claimToken?: string;
+    claimCode?: string;
+    device?: Partial<DeviceRecord> & { sessionId?: string | null };
+  };
+
+  if (!body.fullName || !body.username || !body.email || !body.salt || !body.authVerifier) {
+    res.status(400).json({ error: 'Missing required owner initialization fields.' });
+    return;
+  }
+
+  const trimmedUsername = body.username.trim();
+  const emailLower = body.email.trim().toLowerCase();
+  if (!SAFE_USERNAME_RE.test(trimmedUsername)) {
+    res.status(400).json({ error: 'Invalid username format.' });
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLower) || emailLower.length > 120) {
+    res.status(400).json({ error: 'Invalid email address.' });
+    return;
+  }
+
+  const reg = readRegistry();
+  if (body.device?.deviceId && isDeviceBannedInRegistry(reg, body.device.deviceId)) {
+    res.status(403).json({ banned: true, error: BANNED_DEVICE_MESSAGE });
+    return;
+  }
+  if (reg.users.some((u) => u.role === 'owner')) {
+    res.status(409).json({ error: 'An Owner vault already exists on this deployment. Log in or restore backup.' });
+    return;
+  }
+
+  const tokenOk = consumeOwnerClaimToken(body.claimToken);
+  const directCheck = verifyServerOwnerClaimCode(body.claimCode || '');
+  if (!tokenOk && !directCheck.valid) {
+    res.status(403).json({
+      error: !directCheck.configured && !body.claimToken
+        ? 'Owner Claim Passcode is not configured. Use Path A (.lifeos restore) or configure OWNER_CLAIM_CODE.'
+        : 'Valid Owner Claim authorization is required to initialize an Owner vault.',
+    });
+    return;
+  }
+
+  const usernameLower = trimmedUsername.toLowerCase();
+  if (reg.users.some((u) => u.username.toLowerCase() === usernameLower || u.email.toLowerCase() === emailLower)) {
+    res.status(409).json({ error: 'An account with this username or email already exists.' });
+    return;
+  }
+
+  const newOwner: UserRecord = {
+    id: crypto.randomUUID(),
+    fullName: body.fullName.trim().slice(0, 100),
+    username: trimmedUsername,
+    email: emailLower,
+    role: 'owner',
+    status: 'approved',
+    salt: body.salt,
+    authVerifier: body.authVerifier,
+    recoveryKeyHash: body.recoveryKeyHash || '',
+    pinHash: body.pinHash || '',
+    secQ1: (body.secQ1 || 'Favorite place?').slice(0, 200),
+    secA1Hash: body.secA1Hash || '',
+    secQ2: (body.secQ2 || 'Childhood dream?').slice(0, 200),
+    secA2Hash: body.secA2Hash || '',
+    noteToHarun: 'Supreme Owner Vault Initialization',
+    storageQuotaMb: 1024,
+    failedAttempts: 0,
+    lockedUntil: 0,
+    createdAt: new Date().toISOString(),
+    approvedAt: new Date().toISOString(),
+  };
+
+  reg.users.push(newOwner);
+  if (body.device?.deviceId) {
+    recordRegistryDevice(
+      reg,
+      newOwner,
+      { ...body.device, isPrimary: true },
+      'active',
+      true
+    );
+  }
+  writeRegistry(reg);
+
+  res.json({
+    id: newOwner.id,
+    role: newOwner.role,
+    status: newOwner.status,
+    username: newOwner.username,
+    email: newOwner.email,
+    fullName: newOwner.fullName,
+    storageQuotaMb: newOwner.storageQuotaMb,
+    token: issueToken(newOwner.id, 'owner', body.device?.deviceId, body.device?.sessionId || undefined),
+  });
+});
+
 app.post('/api/auth/register', rateLimitAuth(15, 60_000), (req: Request, res: Response) => {
   const body = req.body as Partial<UserRecord> & {
     device?: Partial<DeviceRecord> & { sessionId?: string | null };
@@ -488,16 +659,15 @@ app.post('/api/auth/register', rateLimitAuth(15, 60_000), (req: Request, res: Re
     return;
   }
 
-  const hasOwner = reg.users.some((u) => u.role === 'owner');
-  const isOwner = !hasOwner;
-
+  // SECURITY: Public registration ALWAYS creates a pending member request.
+  // Owner initialization is strictly separated in /api/auth/init-owner.
   const newUser: UserRecord = {
     id: crypto.randomUUID(),
     fullName: body.fullName.trim().slice(0, 100),
     username: trimmedUsername,
     email: emailLower,
-    role: isOwner ? 'owner' : 'member',
-    status: isOwner ? 'approved' : 'pending',
+    role: 'member',
+    status: 'pending',
     salt: body.salt,
     authVerifier: body.authVerifier,
     recoveryKeyHash: body.recoveryKeyHash || '',
@@ -507,11 +677,10 @@ app.post('/api/auth/register', rateLimitAuth(15, 60_000), (req: Request, res: Re
     secQ2: (body.secQ2 || 'Childhood dream?').slice(0, 200),
     secA2Hash: body.secA2Hash || '',
     noteToHarun: (body.noteToHarun || '').trim().slice(0, 500),
-    storageQuotaMb: isOwner ? 1024 : 250,
+    storageQuotaMb: 250,
     failedAttempts: 0,
     lockedUntil: 0,
     createdAt: new Date().toISOString(),
-    approvedAt: isOwner ? new Date().toISOString() : undefined,
   };
 
   reg.users.push(newUser);
@@ -519,22 +688,22 @@ app.post('/api/auth/register', rateLimitAuth(15, 60_000), (req: Request, res: Re
     recordRegistryDevice(
       reg,
       newUser,
-      { ...body.device, isPrimary: isOwner },
-      isOwner ? 'active' : 'logged_out',
-      isOwner
+      { ...body.device, isPrimary: false },
+      'logged_out',
+      false
     );
   }
   writeRegistry(reg);
 
   res.json({
     id: newUser.id,
-    role: newUser.role,
-    status: newUser.status,
+    role: 'member',
+    status: 'pending',
     username: newUser.username,
     email: newUser.email,
     fullName: newUser.fullName,
     storageQuotaMb: newUser.storageQuotaMb,
-    token: isOwner ? issueToken(newUser.id, newUser.role, body.device?.deviceId, body.device?.sessionId || undefined) : null,
+    token: null,
   });
 });
 
@@ -865,6 +1034,17 @@ app.post('/api/auth/restore-owner', rateLimitAuth(10, 60_000), (req: Request, re
     return;
   }
 
+  if (
+    !encryptedVault ||
+    typeof encryptedVault.iv !== 'string' ||
+    encryptedVault.iv.length < 12 ||
+    typeof encryptedVault.ciphertext !== 'string' ||
+    encryptedVault.ciphertext.length < 32
+  ) {
+    res.status(400).json({ error: 'A valid encrypted .lifeos vault payload is required to restore Owner access.' });
+    return;
+  }
+
   const cleanUsername = username.trim();
   const cleanEmail = email.trim().toLowerCase();
   if (!SAFE_USERNAME_RE.test(cleanUsername) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
@@ -873,6 +1053,11 @@ app.post('/api/auth/restore-owner', rateLimitAuth(10, 60_000), (req: Request, re
   }
 
   const reg = readRegistry();
+  const reqDeviceId = String((req.body as { deviceId?: string } | undefined)?.deviceId || '').trim();
+  if (reqDeviceId && isDeviceBannedInRegistry(reg, reqDeviceId)) {
+    res.status(403).json({ banned: true, error: BANNED_DEVICE_MESSAGE });
+    return;
+  }
   const existingOwner = reg.users.find((u) => u.role === 'owner');
   if (existingOwner) {
     res.status(409).json({ error: 'An Owner vault already exists on this deployment. Log in normally.' });
@@ -1037,6 +1222,84 @@ app.post('/api/admin/decision', (req: Request, res: Response) => {
   }
   writeRegistry(reg);
   res.json({ ok: true });
+});
+
+app.post('/api/admin/import-sync', (req: Request, res: Response) => {
+  const session = verifyToken(req);
+  if (!session || session.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
+
+  const incoming = Array.isArray((req.body as { users?: unknown[] } | undefined)?.users)
+    ? ((req.body as { users: Array<Record<string, unknown>> }).users)
+    : [];
+  if (incoming.length === 0) {
+    res.status(400).json({ error: 'No user records provided in sync payload.' });
+    return;
+  }
+
+  const reg = readRegistry();
+  let mergedCount = 0;
+
+  for (const raw of incoming.slice(0, 150)) {
+    const username = String(raw.username || '').trim();
+    const email = String(raw.email || '').trim().toLowerCase();
+    const fullName = String(raw.fullName || raw.full_name || 'Member').trim().slice(0, 100);
+    if (!SAFE_USERNAME_RE.test(username) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      continue;
+    }
+
+    const existing = reg.users.find(
+      (u) => u.email.toLowerCase() === email || u.username.toLowerCase() === username.toLowerCase()
+    );
+    if (existing) {
+      if (existing.role === 'owner') continue;
+      if (!existing.noteToHarun && (raw.noteToHarun || raw.note_to_harun)) {
+        existing.noteToHarun = String(raw.noteToHarun || raw.note_to_harun || '').slice(0, 500);
+      }
+      if (!existing.authVerifier && raw.authVerifier && raw.salt) {
+        existing.salt = String(raw.salt);
+        existing.authVerifier = String(raw.authVerifier);
+      }
+      continue;
+    }
+
+    const rawId = String(raw.id || '').trim();
+    const safeId = SAFE_ID_RE.test(rawId) && !reg.users.some((u) => u.id === rawId) ? rawId : crypto.randomUUID();
+    const incomingStatus = String(raw.status || 'pending');
+    const safeStatus: UserRecord['status'] =
+      incomingStatus === 'approved' || incomingStatus === 'rejected' || incomingStatus === 'suspended'
+        ? incomingStatus
+        : 'pending';
+
+    reg.users.push({
+      id: safeId,
+      fullName: fullName || username,
+      username,
+      email,
+      // Security: never allow imported sync rows to elevate to Owner
+      role: 'member',
+      status: safeStatus,
+      salt: String(raw.salt || ''),
+      authVerifier: String(raw.authVerifier || raw.auth_verifier || ''),
+      recoveryKeyHash: String(raw.recoveryKeyHash || raw.recovery_key_hash || ''),
+      pinHash: String(raw.pinHash || raw.pin_hash || ''),
+      secQ1: String(raw.secQ1 || raw.sec_q1 || 'Favorite place?').slice(0, 200),
+      secA1Hash: String(raw.secA1Hash || raw.sec_a1_hash || ''),
+      secQ2: String(raw.secQ2 || raw.sec_q2 || 'Childhood dream?').slice(0, 200),
+      secA2Hash: String(raw.secA2Hash || raw.sec_a2_hash || ''),
+      noteToHarun: String(raw.noteToHarun || raw.note_to_harun || '').trim().slice(0, 500),
+      storageQuotaMb: Math.max(50, Number(raw.storageQuotaMb || raw.storage_quota_mb) || 250),
+      failedAttempts: 0,
+      lockedUntil: 0,
+      createdAt: String(raw.createdAt || raw.created_at || new Date().toISOString()),
+    });
+    mergedCount++;
+  }
+
+  writeRegistry(reg);
+  res.json({ ok: true, mergedCount });
 });
 
 // Devices Manager endpoints

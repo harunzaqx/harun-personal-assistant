@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Download, HardDrive, ShieldAlert, Unlock, UserCheck, UserX } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CheckCircle2, CloudDownload, Download, HardDrive, ShieldAlert, Unlock, Upload, UserCheck, UserX } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
 import { SecurityAuthEngine } from '../utils/SecurityAuthEngine';
+import { getPublicSupabaseBridge, resolveCloudConnectorConfig } from '../utils/cloudStorage';
 
 interface AdminUserRow {
   id: string;
@@ -20,11 +21,24 @@ interface AdminUserRow {
 }
 
 export const AdminPanel: React.FC = () => {
-  const { user, token, refreshPendingCount } = useVault();
+  const { user, vault, token, refreshPendingCount } = useVault();
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [syncingQueue, setSyncingQueue] = useState(false);
   const [adminError, setAdminError] = useState('');
+  const [adminInfo, setAdminInfo] = useState('');
   const [quotaMap, setQuotaMap] = useState<Record<string, number>>({});
+  const importSyncInputRef = useRef<HTMLInputElement | null>(null);
+
+  const resolvedCloud = resolveCloudConnectorConfig(vault?.finance?.cloudConnectors);
+  const fallbackBridge = getPublicSupabaseBridge();
+  const activeSupabaseUrl = resolvedCloud.supabaseConfigured
+    ? resolvedCloud.supabaseUrl
+    : fallbackBridge?.supabaseUrl || '';
+  const activeSupabaseKey = resolvedCloud.supabaseConfigured
+    ? resolvedCloud.supabaseAnonKey
+    : fallbackBridge?.supabaseAnonKey || '';
+  const hasSupabaseSync = Boolean(activeSupabaseUrl && activeSupabaseKey);
 
   const loadUsers = useCallback(async () => {
     if (!token) return;
@@ -51,10 +65,10 @@ export const AdminPanel: React.FC = () => {
           email: u.email,
           role: u.role,
           status: u.status,
-          noteToHarun: '',
+          noteToHarun: u.noteToHarun || '',
           storageQuotaMb: u.storageQuotaMb,
-          failedAttempts: 0,
-          lockedUntil: 0,
+          failedAttempts: u.failedAttempts || 0,
+          lockedUntil: u.lockedUntil || 0,
           createdAt: u.createdAt,
         }));
         setUsers(localRows);
@@ -86,6 +100,17 @@ export const AdminPanel: React.FC = () => {
     if (!token) return;
     SoundFX.click();
     setAdminError('');
+    setAdminInfo('');
+    const nextQuota = Math.max(50, quotaMap[targetUserId] || 250);
+    const nextStatus =
+      action === 'approve'
+        ? 'approved'
+        : action === 'reject'
+        ? 'rejected'
+        : action === 'suspend'
+        ? 'suspended'
+        : null;
+
     try {
       const res = await fetchWithTimeout('/api/admin/decision', {
         method: 'POST',
@@ -96,7 +121,7 @@ export const AdminPanel: React.FC = () => {
         body: JSON.stringify({
           targetUserId,
           action,
-          storageQuotaMb: quotaMap[targetUserId] || 250,
+          storageQuotaMb: nextQuota,
         }),
         timeoutMs: 8000,
       });
@@ -106,19 +131,18 @@ export const AdminPanel: React.FC = () => {
           if (target && target.role !== 'owner') {
             SecurityAuthEngine.upsertLocalUser({
               ...target,
-              status:
-                action === 'approve'
-                  ? 'approved'
-                  : action === 'reject'
-                  ? 'rejected'
-                  : action === 'suspend'
-                  ? 'suspended'
-                  : target.status,
-              storageQuotaMb:
-                action === 'approve' || action === 'quota'
-                  ? Math.max(50, quotaMap[targetUserId] || target.storageQuotaMb || 250)
-                  : target.storageQuotaMb,
+              status: nextStatus || target.status,
+              storageQuotaMb: action === 'approve' || action === 'quota' ? nextQuota : target.storageQuotaMb,
             });
+            if (hasSupabaseSync && nextStatus) {
+              await SecurityAuthEngine.pushSupabaseRequestDecision(
+                targetUserId,
+                nextStatus,
+                nextQuota,
+                activeSupabaseUrl,
+                activeSupabaseKey
+              );
+            }
             SoundFX.chime();
             await loadUsers();
             await refreshPendingCount();
@@ -127,6 +151,15 @@ export const AdminPanel: React.FC = () => {
         }
         setAdminError('Remote admin server is unavailable in local/static mode.');
         return;
+      }
+      if (hasSupabaseSync && nextStatus) {
+        await SecurityAuthEngine.pushSupabaseRequestDecision(
+          targetUserId,
+          nextStatus,
+          nextQuota,
+          activeSupabaseUrl,
+          activeSupabaseKey
+        );
       }
       SoundFX.chime();
       await loadUsers();
@@ -138,18 +171,74 @@ export const AdminPanel: React.FC = () => {
 
   const exportAdminSync = () => {
     SoundFX.click();
-    const payload = {
-      format: 'harun-adminsync-v1',
-      exportedAt: new Date().toISOString(),
-      users,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const localMap = new Map(SecurityAuthEngine.getLocalUsers().map((u) => [u.email.toLowerCase(), u]));
+    const mergedRecords = users.map((u) => {
+      const local = localMap.get(u.email.toLowerCase());
+      return {
+        ...local,
+        id: u.id,
+        fullName: u.fullName,
+        username: u.username,
+        email: u.email,
+        role: u.role,
+        status: u.status,
+        noteToHarun: u.noteToHarun || local?.noteToHarun || '',
+        storageQuotaMb: u.storageQuotaMb,
+        createdAt: u.createdAt,
+      };
+    });
+    const payload = SecurityAuthEngine.buildAdminSyncPayload(mergedRecords);
+    const blob = new Blob([payload], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `harun-users-${new Date().toISOString().slice(0, 10)}.adminsync`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleImportAdminSync = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    SoundFX.click();
+    setAdminError('');
+    setAdminInfo('');
+    setSyncingQueue(true);
+    try {
+      const raw = await file.text();
+      const result = await SecurityAuthEngine.importAdminSyncText(raw, token);
+      SoundFX.chime();
+      setAdminInfo(result.message);
+      await loadUsers();
+      await refreshPendingCount();
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : 'Invalid .adminsync file.');
+    } finally {
+      setSyncingQueue(false);
+    }
+  };
+
+  const handleSupabaseSyncQueue = async () => {
+    SoundFX.click();
+    setAdminError('');
+    setAdminInfo('');
+    setSyncingQueue(true);
+    try {
+      const res = await SecurityAuthEngine.syncSupabaseAccessRequests(
+        activeSupabaseUrl,
+        activeSupabaseKey,
+        token
+      );
+      SoundFX.chime();
+      setAdminInfo(res.message);
+      await loadUsers();
+      await refreshPendingCount();
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : 'Failed to pull pending requests from Supabase.');
+    } finally {
+      setSyncingQueue(false);
+    }
   };
 
   const pendingUsers = users.filter((u) => u.status === 'pending');
@@ -159,22 +248,60 @@ export const AdminPanel: React.FC = () => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-white">Owner Admin & User Approval Console</h1>
+          <h1 className="font-display text-2xl font-bold text-white">Owner Admin &amp; User Approval Console</h1>
           <p className="text-sm text-slate-400">Approve public access requests, manage storage quotas, and enforce vault security.</p>
         </div>
-        <button
-          type="button"
-          onClick={exportAdminSync}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer"
-        >
-          <Download className="w-4 h-4 text-[#00F0FF]" />
-          Export .adminsync
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {hasSupabaseSync && (
+            <button
+              type="button"
+              disabled={syncingQueue}
+              onClick={handleSupabaseSyncQueue}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-[#00F0FF]/15 hover:bg-[#00F0FF]/25 border border-[#00F0FF]/40 text-xs font-semibold text-[#00F0FF] flex items-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <CloudDownload className="w-4 h-4" />
+              {syncingQueue ? 'Syncing...' : 'Sync Supabase Queue'}
+            </button>
+          )}
+          <input
+            ref={importSyncInputRef}
+            type="file"
+            accept=".adminsync,.json"
+            className="hidden"
+            onChange={handleImportAdminSync}
+          />
+          <button
+            type="button"
+            disabled={syncingQueue}
+            onClick={() => {
+              SoundFX.click();
+              importSyncInputRef.current?.click();
+            }}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F5B041]/15 hover:bg-[#F5B041]/25 border border-[#F5B041]/40 text-xs font-semibold text-[#F5B041] flex items-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <Upload className="w-4 h-4" />
+            Import .adminsync
+          </button>
+          <button
+            type="button"
+            onClick={exportAdminSync}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer"
+          >
+            <Download className="w-4 h-4 text-[#00F0FF]" />
+            Export .adminsync
+          </button>
+        </div>
       </div>
 
       {adminError && (
         <div className="rounded-xl bg-rose-500/15 border border-rose-400/30 px-4 py-2.5 text-xs text-rose-200">
           {adminError}
+        </div>
+      )}
+
+      {adminInfo && (
+        <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/30 px-4 py-2.5 text-xs text-emerald-200">
+          {adminInfo}
         </div>
       )}
 

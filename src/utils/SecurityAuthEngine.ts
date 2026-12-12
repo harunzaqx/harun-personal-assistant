@@ -13,6 +13,7 @@ import { createInitialVault, migrateVaultSchema } from '../data/seedData';
 import { BannedDeviceEntry, DeviceRecord, UserProfile, VaultData } from '../types/vault';
 import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageRemove, safeStorageSet } from './safeWeb';
 import { safeJsonParse } from './sanitize';
+import { getPublicSupabaseBridge, isValidSupabaseUrl } from './cloudStorage';
 
 export const OWNER_INIT_STORAGE_KEY = 'harun_owner_initialized';
 export const OWNER_PROFILE_STORAGE_KEY = 'harun_owner_profile';
@@ -44,6 +45,7 @@ export interface LocalUserCredentialRecord {
   secQ2: string;
   secA2Hash: string;
   storageQuotaMb: number;
+  noteToHarun?: string;
   createdAt: string;
   failedAttempts?: number;
   lockedUntil?: number;
@@ -85,6 +87,8 @@ export interface OwnerInitParams {
   secA1: string;
   secQ2: string;
   secA2: string;
+  claimToken?: string;
+  claimCode?: string;
 }
 
 export interface OwnerInitResult {
@@ -577,7 +581,96 @@ export const SecurityAuthEngine = {
     };
   },
 
+  async verifyOwnerClaimCode(claimCode: string): Promise<{
+    ok: boolean;
+    claimToken?: string;
+    claimCode?: string;
+    notConfigured?: boolean;
+    error?: string;
+  }> {
+    const candidate = (claimCode || '').trim();
+    if (!candidate) {
+      return { ok: false, error: 'Enter your private Owner Claim Passcode.' };
+    }
+
+    const deviceId = getCurrentDeviceId();
+    try {
+      const res = await fetchWithTimeout('/api/auth/verify-owner-claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ claimCode: candidate, deviceId }),
+        timeoutMs: 6000,
+      });
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as {
+          ok?: boolean;
+          claimToken?: string;
+          notConfigured?: boolean;
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          return { ok: true, claimToken: data.claimToken, claimCode: candidate };
+        }
+        if (res.status !== 404) {
+          return {
+            ok: false,
+            notConfigured: data.notConfigured,
+            error: data.error || 'Invalid Owner Claim Passcode. Owner setup blocked.',
+          };
+        }
+      }
+    } catch {
+      // Static domain fallback continues below
+    }
+
+    const envHash = String(import.meta.env.VITE_OWNER_CLAIM_HASH || '').trim().toLowerCase();
+    const envSalt = String(import.meta.env.VITE_OWNER_CLAIM_SALT || '').trim();
+    const envPlain = String(import.meta.env.VITE_OWNER_CLAIM_CODE || '').trim();
+
+    if (envHash) {
+      let valid = false;
+      if (envHash.includes(':')) {
+        const [inlineSalt, expectedHex] = envHash.split(':', 2);
+        const digest = await sha256Hex(`${inlineSalt}:${candidate}`);
+        valid = constantTimeEqual(digest.toLowerCase(), expectedHex);
+      } else if (envSalt) {
+        const digest = await sha256Hex(`${envSalt}:${candidate}`);
+        valid = constantTimeEqual(digest.toLowerCase(), envHash);
+      } else {
+        const digest = await sha256Hex(candidate);
+        valid = constantTimeEqual(digest.toLowerCase(), envHash);
+      }
+      return valid
+        ? { ok: true, claimCode: candidate }
+        : { ok: false, error: 'Invalid Owner Claim Passcode. Owner setup blocked.' };
+    }
+
+    if (envPlain) {
+      const [hCandidate, hExpected] = await Promise.all([sha256Hex(candidate), sha256Hex(envPlain)]);
+      return constantTimeEqual(hCandidate, hExpected)
+        ? { ok: true, claimCode: candidate }
+        : { ok: false, error: 'Invalid Owner Claim Passcode. Owner setup blocked.' };
+    }
+
+    return {
+      ok: false,
+      notConfigured: true,
+      error:
+        'Owner Claim Passcode is not configured on this deployment. Restore an existing .lifeos vault file (Path A), or configure OWNER_CLAIM_CODE / VITE_OWNER_CLAIM_HASH in your deployment environment variables.',
+    };
+  },
+
   async initializeOwner(params: OwnerInitParams): Promise<OwnerInitResult> {
+    if (!params.claimToken && !params.claimCode) {
+      throw new Error('Owner Claim authorization is required before initializing an Owner Vault.');
+    }
+    if (!params.claimToken && params.claimCode) {
+      const check = await this.verifyOwnerClaimCode(params.claimCode);
+      if (!check.ok) {
+        throw new Error(check.error || 'Invalid Owner Claim Passcode.');
+      }
+    }
+
     const banStatus = await this.checkCurrentDeviceBan();
     if (banStatus.isBanned) {
       throw new Error(BANNED_DEVICE_ERROR);
@@ -604,12 +697,14 @@ export const SecurityAuthEngine = {
     let storageQuotaMb = 1024;
     let registeredViaBackend = false;
 
-    // Step 2: Sync with Express API if available, otherwise proceed seamlessly on static host
+    // Step 2: Initialize strictly via dedicated /api/auth/init-owner endpoint
     try {
-      const res = await fetchWithTimeout('/api/auth/register', {
+      const res = await fetchWithTimeout('/api/auth/init-owner', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          claimToken: params.claimToken,
+          claimCode: params.claimCode,
           fullName: finalFullName,
           username: finalUsername,
           email: finalEmail,
@@ -621,7 +716,6 @@ export const SecurityAuthEngine = {
           secA1Hash,
           secQ2: params.secQ2.trim(),
           secA2Hash,
-          noteToHarun: 'Initial Owner Vault Setup',
           device: {
             ...deviceMeta,
             sessionId,
@@ -656,7 +750,13 @@ export const SecurityAuthEngine = {
         storageQuotaMb = data.storageQuotaMb || 1024;
       }
     } catch (err) {
-      if (err instanceof Error && (err.message.includes('already exists') || err.message.includes('banned'))) {
+      if (
+        err instanceof Error &&
+        (err.message.includes('already exists') ||
+          err.message.includes('banned') ||
+          err.message.includes('Claim') ||
+          err.message.includes('configured'))
+      ) {
         throw err;
       }
       // Static domain fallback continues locally
@@ -909,10 +1009,11 @@ export const SecurityAuthEngine = {
       });
 
       const rawVault = safeStorageGet(`vault_${localUser.id}`);
+      let parsedBlobForBind: EncryptedBlob | null = null;
       if (rawVault) {
         try {
-          const parsedBlob = safeJsonParse<EncryptedBlob>(rawVault);
-          const dec = await decryptVaultJson<Partial<VaultData>>(parsedBlob, vaultKey);
+          parsedBlobForBind = safeJsonParse<EncryptedBlob>(rawVault);
+          const dec = await decryptVaultJson<Partial<VaultData>>(parsedBlobForBind, vaultKey);
           preloadedVault = migrateVaultSchema(dec);
         } catch {
           preloadedVault = createInitialVault(localUser.fullName);
@@ -920,6 +1021,9 @@ export const SecurityAuthEngine = {
       } else {
         preloadedVault = createInitialVault(localUser.fullName);
       }
+
+      const encryptedForBind =
+        parsedBlobForBind || (await encryptVaultJson(preloadedVault, vaultKey, preloadedVault.schemaVersion));
 
       try {
         const restoreRes = await fetchWithTimeout('/api/auth/restore-owner', {
@@ -938,6 +1042,7 @@ export const SecurityAuthEngine = {
             secA1Hash: localUser.secA1Hash,
             secQ2: localUser.secQ2,
             secA2Hash: localUser.secA2Hash,
+            encryptedVault: encryptedForBind,
           }),
           timeoutMs: 6000,
         });
@@ -981,13 +1086,18 @@ export const SecurityAuthEngine = {
   },
 
   async requestAccount(params: PublicRegisterParams): Promise<{
+    id: string;
     fullName: string;
     username: string;
     email: string;
+    noteToHarun: string;
+    createdAt: string;
     words: string;
     pin: string;
     secQ1: string;
     secQ2: string;
+    supabaseSynced: boolean;
+    record: LocalUserCredentialRecord;
   }> {
     const banStatus = await this.checkCurrentDeviceBan();
     if (banStatus.isBanned) {
@@ -1053,11 +1163,16 @@ export const SecurityAuthEngine = {
     }
 
     const createdAt = new Date().toISOString();
-    upsertLocalUser({
+    const cleanFullName = params.fullName.trim();
+    const cleanUsername = params.username.trim();
+    const cleanEmail = params.email.trim().toLowerCase();
+    const cleanNote = params.noteToHarun.trim();
+
+    const record: LocalUserCredentialRecord = {
       id: userId,
-      fullName: params.fullName.trim(),
-      username: params.username.trim(),
-      email: params.email.trim().toLowerCase(),
+      fullName: cleanFullName,
+      username: cleanUsername,
+      email: cleanEmail,
       role: 'member',
       status: 'pending',
       salt,
@@ -1069,16 +1184,18 @@ export const SecurityAuthEngine = {
       secQ2: params.secQ2.trim(),
       secA2Hash,
       storageQuotaMb: 250,
+      noteToHarun: cleanNote,
       createdAt,
-    });
+    };
+    upsertLocalUser(record);
 
-    const initial = createInitialVault(params.fullName.trim());
+    const initial = createInitialVault(cleanFullName);
     initial.security = {
       bannedDevices: initial.security?.bannedDevices || [],
       vaultRoleBinding: {
         accountId: userId,
         role: 'member',
-        emailHash: await sha256Hex(params.email.trim().toLowerCase()),
+        emailHash: await sha256Hex(cleanEmail),
         boundAt: createdAt,
       },
     };
@@ -1088,8 +1205,8 @@ export const SecurityAuthEngine = {
     upsertLocalDeviceSession({
       user: {
         id: userId,
-        fullName: params.fullName.trim(),
-        username: params.username.trim(),
+        fullName: cleanFullName,
+        username: cleanUsername,
         role: 'member',
       },
       sessionId: null,
@@ -1099,20 +1216,68 @@ export const SecurityAuthEngine = {
       incrementLoginCount: false,
     });
 
+    // Optional cross-device sync to Harun's configured Supabase intake table
+    let supabaseSynced = false;
+    const bridge = getPublicSupabaseBridge();
+    if (bridge) {
+      try {
+        const sbRes = await fetchWithTimeout(`${bridge.supabaseUrl}/rest/v1/harun_access_requests`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: bridge.supabaseAnonKey,
+            Authorization: `Bearer ${bridge.supabaseAnonKey}`,
+            Prefer: 'resolution=merge-duplicates,return=minimal',
+          },
+          body: JSON.stringify({
+            id: userId,
+            full_name: cleanFullName,
+            username: cleanUsername,
+            email: cleanEmail,
+            role: 'member',
+            status: 'pending',
+            salt,
+            auth_verifier: authVerifier,
+            recovery_key_hash: recoveryKeyHash,
+            pin_hash: pinHash,
+            sec_q1: params.secQ1.trim(),
+            sec_a1_hash: secA1Hash,
+            sec_q2: params.secQ2.trim(),
+            sec_a2_hash: secA2Hash,
+            note_to_harun: cleanNote,
+            storage_quota_mb: 250,
+            created_at: createdAt,
+          }),
+          timeoutMs: 6000,
+        });
+        if (sbRes.ok) {
+          supabaseSynced = true;
+        }
+      } catch {
+        // Offline or Supabase table not provisioned yet; localStorage + .adminsync still preserve request
+      }
+    }
+
     return {
-      fullName: params.fullName.trim(),
-      username: params.username.trim(),
+      id: userId,
+      fullName: cleanFullName,
+      username: cleanUsername,
       email: params.email.trim(),
+      noteToHarun: cleanNote,
+      createdAt,
       words,
       pin,
       secQ1: params.secQ1.trim(),
       secQ2: params.secQ2.trim(),
+      supabaseSynced,
+      record,
     };
   },
 
   async checkApprovalStatus(
     identifier: string
   ): Promise<{ found: boolean; status?: string; username?: string; createdAt?: string }> {
+    const q = identifier.trim().toLowerCase();
     try {
       const res = await fetchWithTimeout('/api/auth/check-status', {
         method: 'POST',
@@ -1126,6 +1291,49 @@ export const SecurityAuthEngine = {
     } catch {
       // static fallback
     }
+
+    const bridge = getPublicSupabaseBridge();
+    if (bridge && q) {
+      try {
+        const filterField = q.includes('@') ? 'email' : 'username';
+        const endpoint = `${bridge.supabaseUrl}/rest/v1/harun_access_requests?${filterField}=eq.${encodeURIComponent(q)}&select=id,username,status,created_at,storage_quota_mb&limit=1`;
+        const sbRes = await fetchWithTimeout(endpoint, {
+          headers: {
+            apikey: bridge.supabaseAnonKey,
+            Authorization: `Bearer ${bridge.supabaseAnonKey}`,
+          },
+          timeoutMs: 6000,
+        });
+        if (sbRes.ok && isJsonResponse(sbRes)) {
+          const rows = (await sbRes.json()) as Array<{
+            id?: string;
+            username?: string;
+            status?: 'approved' | 'pending' | 'rejected' | 'suspended';
+            created_at?: string;
+            storage_quota_mb?: number;
+          }>;
+          if (Array.isArray(rows) && rows.length > 0 && rows[0].status) {
+            const localMatch = findLocalUser(identifier);
+            if (localMatch && localMatch.role !== 'owner') {
+              upsertLocalUser({
+                ...localMatch,
+                status: rows[0].status,
+                storageQuotaMb: rows[0].storage_quota_mb || localMatch.storageQuotaMb,
+              });
+            }
+            return {
+              found: true,
+              status: rows[0].status,
+              username: rows[0].username || localMatch?.username,
+              createdAt: rows[0].created_at || localMatch?.createdAt,
+            };
+          }
+        }
+      } catch {
+        // fall through to local status
+      }
+    }
+
     const localUser = findLocalUser(identifier);
     return localUser
       ? { found: true, status: localUser.status, username: localUser.username, createdAt: localUser.createdAt }
@@ -1745,5 +1953,225 @@ export const SecurityAuthEngine = {
     }
 
     return { valid: true };
+  },
+
+  // ==================== CROSS-DEVICE REQUEST SYNC (.adminsync & SUPABASE) ====================
+
+  buildAdminSyncPayload(records: Array<Partial<LocalUserCredentialRecord> & { noteToHarun?: string }>): string {
+    const safeUsers = records
+      .filter((u) => u.role !== 'owner' && u.username && u.email)
+      .map((u) => ({
+        id: u.id || createUniqueId('usr'),
+        fullName: u.fullName || u.username || 'Member',
+        username: u.username,
+        email: String(u.email).toLowerCase(),
+        role: 'member' as const,
+        status: (u.status || 'pending') as 'approved' | 'pending' | 'rejected' | 'suspended',
+        salt: u.salt || '',
+        authVerifier: u.authVerifier || '',
+        recoveryKeyHash: u.recoveryKeyHash || '',
+        pinHash: u.pinHash || '',
+        secQ1: u.secQ1 || 'What city were you born in?',
+        secA1Hash: u.secA1Hash || '',
+        secQ2: u.secQ2 || 'What is your childhood nickname?',
+        secA2Hash: u.secA2Hash || '',
+        noteToHarun: u.noteToHarun || '',
+        storageQuotaMb: u.storageQuotaMb || 250,
+        createdAt: u.createdAt || new Date().toISOString(),
+      }));
+
+    return JSON.stringify(
+      {
+        format: 'harun-adminsync-v1',
+        exportedAt: new Date().toISOString(),
+        users: safeUsers,
+      },
+      null,
+      2
+    );
+  },
+
+  async importAdminSyncText(
+    rawText: string,
+    token: string | null
+  ): Promise<{ mergedCount: number; message: string }> {
+    const parsed = safeJsonParse<{
+      users?: Array<Record<string, unknown>>;
+      request?: Record<string, unknown>;
+    }>(rawText);
+    const list = Array.isArray(parsed.users)
+      ? parsed.users
+      : parsed.request
+      ? [parsed.request]
+      : [];
+
+    if (list.length === 0) {
+      throw new Error('No member account requests found inside this .adminsync file.');
+    }
+
+    const normalized: LocalUserCredentialRecord[] = [];
+    for (const raw of list) {
+      const username = String(raw.username || '').trim();
+      const email = String(raw.email || '').trim().toLowerCase();
+      if (!username || !email) continue;
+      if (String(raw.role || '') === 'owner') continue;
+
+      const existing = findLocalUser(email) || findLocalUser(username);
+      const statusRaw = String(raw.status || 'pending');
+      const safeStatus: LocalUserCredentialRecord['status'] =
+        statusRaw === 'approved' || statusRaw === 'rejected' || statusRaw === 'suspended'
+          ? statusRaw
+          : 'pending';
+
+      const record: LocalUserCredentialRecord = {
+        id: existing?.id || (SAFE_USER_ID_RE.test(String(raw.id || '')) ? String(raw.id) : createUniqueId('usr')),
+        fullName: String(raw.fullName || raw.full_name || existing?.fullName || username).trim(),
+        username,
+        email,
+        role: 'member',
+        status: existing ? existing.status : safeStatus,
+        salt: String(raw.salt || existing?.salt || ''),
+        authVerifier: String(raw.authVerifier || raw.auth_verifier || existing?.authVerifier || ''),
+        recoveryKeyHash: String(raw.recoveryKeyHash || raw.recovery_key_hash || existing?.recoveryKeyHash || ''),
+        pinHash: String(raw.pinHash || raw.pin_hash || existing?.pinHash || ''),
+        secQ1: String(raw.secQ1 || raw.sec_q1 || existing?.secQ1 || 'What city were you born in?'),
+        secA1Hash: String(raw.secA1Hash || raw.sec_a1_hash || existing?.secA1Hash || ''),
+        secQ2: String(raw.secQ2 || raw.sec_q2 || existing?.secQ2 || 'What is your childhood nickname?'),
+        secA2Hash: String(raw.secA2Hash || raw.sec_a2_hash || existing?.secA2Hash || ''),
+        noteToHarun: String(raw.noteToHarun || raw.note_to_harun || existing?.noteToHarun || ''),
+        storageQuotaMb: Number(raw.storageQuotaMb || raw.storage_quota_mb || existing?.storageQuotaMb || 250),
+        createdAt: String(raw.createdAt || raw.created_at || existing?.createdAt || new Date().toISOString()),
+      };
+      upsertLocalUser(record);
+      normalized.push(record);
+    }
+
+    let backendMerged = 0;
+    if (token && !token.startsWith('local_') && normalized.length > 0) {
+      try {
+        const res = await fetchWithTimeout('/api/admin/import-sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ users: normalized }),
+          timeoutMs: 7000,
+        });
+        if (res.ok && isJsonResponse(res)) {
+          const data = (await res.json()) as { mergedCount?: number };
+          backendMerged = data.mergedCount || 0;
+        }
+      } catch {
+        // Static / offline mode still retains normalized records locally
+      }
+    }
+
+    const total = Math.max(normalized.length, backendMerged);
+    return {
+      mergedCount: total,
+      message: `Synced ${total} member request(s) into Admin Queue.`,
+    };
+  },
+
+  async syncSupabaseAccessRequests(
+    supabaseUrl: string,
+    supabaseAnonKey: string,
+    token: string | null
+  ): Promise<{ syncedCount: number; message: string }> {
+    const cleanUrl = (supabaseUrl || '').trim().replace(/\/+$/, '');
+    const cleanKey = (supabaseAnonKey || '').trim();
+    if (!isValidSupabaseUrl(cleanUrl) || !cleanKey) {
+      throw new Error('Configure a valid HTTPS Supabase URL and Anon Key first.');
+    }
+
+    const res = await fetchWithTimeout(
+      `${cleanUrl}/rest/v1/harun_access_requests?select=*&order=created_at.desc&limit=100`,
+      {
+        headers: {
+          apikey: cleanKey,
+          Authorization: `Bearer ${cleanKey}`,
+        },
+        timeoutMs: 8000,
+      }
+    );
+
+    if (!res.ok) {
+      throw new Error(
+        res.status === 404
+          ? 'Supabase table "harun_access_requests" not created yet. Create it to enable cloud pending-request sync, or use .adminsync export/import.'
+          : `Supabase returned HTTP ${res.status} while checking access requests.`
+      );
+    }
+
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { syncedCount: 0, message: 'Supabase connected — 0 remote requests found.' };
+    }
+
+    const normalizedPayload = JSON.stringify({ users: rows });
+    const merged = await this.importAdminSyncText(normalizedPayload, token);
+    return {
+      syncedCount: merged.mergedCount,
+      message: `Synced ${merged.mergedCount} request(s) from Supabase.`,
+    };
+  },
+
+  async pushSupabaseRequestDecision(
+    targetUserId: string,
+    status: 'approved' | 'pending' | 'rejected' | 'suspended',
+    storageQuotaMb: number,
+    supabaseUrl: string,
+    supabaseAnonKey: string
+  ): Promise<void> {
+    const cleanUrl = (supabaseUrl || '').trim().replace(/\/+$/, '');
+    const cleanKey = (supabaseAnonKey || '').trim();
+    if (!isValidSupabaseUrl(cleanUrl) || !cleanKey || !targetUserId) return;
+
+    await fetchWithTimeout(
+      `${cleanUrl}/rest/v1/harun_access_requests?id=eq.${encodeURIComponent(targetUserId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: cleanKey,
+          Authorization: `Bearer ${cleanKey}`,
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({ status, storage_quota_mb: storageQuotaMb }),
+        timeoutMs: 6000,
+      }
+    ).catch(() => {});
+  },
+
+  async pullSupabaseOwnerBackup(supabaseUrl: string, supabaseAnonKey: string): Promise<string> {
+    const cleanUrl = (supabaseUrl || '').trim().replace(/\/+$/, '');
+    const cleanKey = (supabaseAnonKey || '').trim();
+    if (!isValidSupabaseUrl(cleanUrl) || !cleanKey) {
+      throw new Error('Enter a valid HTTPS Supabase Project URL and Anon Key.');
+    }
+
+    const res = await fetchWithTimeout(
+      `${cleanUrl}/rest/v1/harun_vault_backups?select=payload,updated_at&order=updated_at.desc&limit=1`,
+      {
+        headers: {
+          apikey: cleanKey,
+          Authorization: `Bearer ${cleanKey}`,
+        },
+        timeoutMs: 9000,
+      }
+    );
+    if (!res.ok) {
+      throw new Error(
+        res.status === 404
+          ? 'No "harun_vault_backups" snapshot found in this Supabase project yet. Upload your .lifeos backup file instead.'
+          : `Supabase backup fetch returned HTTP ${res.status}.`
+      );
+    }
+    const rows = (await res.json()) as Array<{ payload?: unknown }>;
+    if (!Array.isArray(rows) || rows.length === 0 || !rows[0].payload) {
+      throw new Error('No encrypted vault backup snapshot stored in Supabase yet.');
+    }
+    return typeof rows[0].payload === 'string' ? rows[0].payload : JSON.stringify(rows[0].payload);
   },
 };
