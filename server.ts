@@ -980,6 +980,40 @@ app.put('/api/vault/:userId', (req: Request, res: Response) => {
 
 // ================== GEMINI AI PROXY ROUTES ==================
 
+async function callGeminiTextWithFallback(
+  ai: GoogleGenAI,
+  params: {
+    contents: string;
+    systemInstruction?: string;
+    maxOutputTokens?: number;
+  }
+): Promise<string> {
+  try {
+    const primaryResp = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: params.contents,
+      config: {
+        ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+        ...(params.maxOutputTokens ? { maxOutputTokens: params.maxOutputTokens } : {}),
+      },
+    });
+    if (primaryResp.text) return primaryResp.text;
+  } catch {
+    // Fallback to Gemini 4 runtime alias if needed
+  }
+
+  const fallbackResp = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: params.contents,
+    config: {
+      ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+      ...(params.maxOutputTokens ? { maxOutputTokens: params.maxOutputTokens } : {}),
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    },
+  });
+  return fallbackResp.text || '';
+}
+
 app.post('/api/ai/chat', async (req: Request, res: Response) => {
   const ai = getGeminiClient();
   if (!ai) {
@@ -1003,26 +1037,23 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   try {
     const contextTranscript = Array.isArray(history)
       ? history
-          .slice(-8)
+          .slice(-16)
           .map((m) => `${m.role === 'user' ? 'Harun' : 'Spruce'}: ${m.text}`)
           .join('\n')
       : '';
 
     const fullPrompt = contextTranscript
-      ? `Recent conversation:\n${contextTranscript}\n\nHarun: ${message}`
+      ? `Conversation History:\n${contextTranscript}\n\nLatest Message from Harun:\n${message}`
       : message;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const text = await callGeminiTextWithFallback(ai, {
       contents: fullPrompt,
-      config: {
-        systemInstruction:
-          systemInstruction ||
-          'You are Harun AI ("Spruce"), Harun’s loyal, high-IQ voice companion, friend, and executive manager in Shashemene, Ethiopia. Keep answers clear, warm, practical, and concise.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
+      systemInstruction:
+        systemInstruction ||
+        'You are "Spruce", Harun’s Mini-Gemini AI assistant and deep-reasoning companion in Shashemene, Ethiopia. Answer ANY topic deeply, clearly, and helpfully — science, coding, philosophy, psychology, Ethiopian & world history, business, creative writing, study strategies, or everyday life — while adapting to Harun’s personal vault context when relevant.',
+      maxOutputTokens: 1600,
     });
-    res.json({ text: response.text || '' });
+    res.json({ text });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gemini request failed';
     res.status(502).json({ error: msg });
@@ -1041,16 +1072,69 @@ app.post('/api/ai/fix-query', async (req: Request, res: Response) => {
     return;
   }
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const raw = await callGeminiTextWithFallback(ai, {
       contents: `Correct any spelling errors or expand partial lyrics into the exact song title and artist name for this music search query (supports English, Amharic, Afaan Oromo). Reply ONLY with the clean corrected search string, nothing else: "${query}"`,
-      config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+      maxOutputTokens: 120,
     });
-    const corrected = (response.text || query).trim().replace(/^["']|["']$/g, '');
+    const corrected = (raw || query).trim().replace(/^["']|["']$/g, '');
     res.json({ corrected, changed: corrected.toLowerCase() !== query.trim().toLowerCase() });
   } catch {
     res.json({ corrected: query.trim(), changed: false });
   }
+});
+
+app.post('/api/ai/sync-lyrics', async (req: Request, res: Response) => {
+  const { title, artist, durationSec, syncedLyrics, plainLyrics } = req.body as {
+    title?: string;
+    artist?: string;
+    durationSec?: number;
+    syncedLyrics?: string;
+    plainLyrics?: string;
+  };
+  const safeDuration = Number.isFinite(Number(durationSec)) && Number(durationSec) > 12 ? Number(durationSec) : 200;
+  const fallback = {
+    introLeadSec: Math.min(8, Math.max(2.2, Math.round(safeDuration * 0.045 * 10) / 10)),
+    breathPauseRatio: 0.07,
+    globalOffsetSec: 0,
+    pacingMultiplier: 1,
+    summary: 'Calibrated with local syllable & breathing-cadence timing model.',
+  };
+
+  const ai = getGeminiClient();
+  if (!ai || (!syncedLyrics && !plainLyrics)) {
+    res.json(fallback);
+    return;
+  }
+
+  try {
+    const sample = (syncedLyrics || plainLyrics || '').slice(0, 2200);
+    const raw = await callGeminiTextWithFallback(ai, {
+      contents: `Analyze vocal pacing for song "${title || 'Unknown'}" by "${artist || 'Unknown'}" (duration ${Math.round(
+        safeDuration
+      )} seconds).
+Lyrics excerpt:
+${sample}
+
+Return ONLY a valid JSON object with numeric pacing estimates:
+{"introLeadSec": number (1.5 to 18), "breathPauseRatio": number (0.03 to 0.14), "globalOffsetSec": number (-2.0 to 2.0), "pacingMultiplier": number (0.92 to 1.08), "summary": "brief 1 sentence summary"}`,
+      maxOutputTokens: 220,
+    });
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (match) {
+      const parsed = JSON.parse(match[0]) as Partial<typeof fallback>;
+      res.json({
+        introLeadSec: Math.max(1.5, Math.min(20, Number(parsed.introLeadSec) || fallback.introLeadSec)),
+        breathPauseRatio: Math.max(0.03, Math.min(0.15, Number(parsed.breathPauseRatio) || fallback.breathPauseRatio)),
+        globalOffsetSec: Math.max(-2.5, Math.min(2.5, Number(parsed.globalOffsetSec) || 0)),
+        pacingMultiplier: Math.max(0.9, Math.min(1.1, Number(parsed.pacingMultiplier) || 1)),
+        summary: typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : fallback.summary,
+      });
+      return;
+    }
+  } catch {
+    // graceful fallback below
+  }
+  res.json(fallback);
 });
 
 // ================== MEDIA SEARCH & STREAMING PROXIES ==================
@@ -1596,6 +1680,162 @@ app.get('/api/media/lyrics', async (req: Request, res: Response) => {
   }
 
   res.json({ syncedLyrics: '', plainLyrics: '', source: 'none' });
+});
+
+async function queryCoverArtProviders(title: string, artist: string): Promise<{ artworkUrl: string; source: string } | null> {
+  const cleanArtist =
+    artist &&
+    artist.toLowerCase() !== 'local library' &&
+    artist.toLowerCase() !== 'unknown artist' &&
+    artist.toLowerCase() !== 'local folder'
+      ? artist
+      : '';
+  const term = cleanArtist ? `${cleanArtist} ${title}` : title;
+
+  // 1. iTunes Search API (reliable 600x600 album art across global + Ethiopian catalogs)
+  try {
+    const itRes = await fetchWithTimeout(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=6`,
+      {},
+      4500
+    );
+    if (itRes.ok) {
+      const itJson = (await itRes.json()) as {
+        results?: Array<{ artworkUrl100?: string; artworkUrl60?: string }>;
+      };
+      const hit = itJson.results?.find((r) => r.artworkUrl100 || r.artworkUrl60);
+      const rawArt = hit?.artworkUrl100 || hit?.artworkUrl60 || '';
+      if (rawArt) {
+        return {
+          artworkUrl: rawArt.replace(/\/\d+x\d+bb\./i, '/600x600bb.'),
+          source: 'iTunes',
+        };
+      }
+    }
+  } catch {
+    // try Deezer
+  }
+
+  // 2. Deezer Public Search API
+  try {
+    const dzRes = await fetchWithTimeout(
+      `https://api.deezer.com/search?q=${encodeURIComponent(term)}&limit=5`,
+      {},
+      4500
+    );
+    if (dzRes.ok) {
+      const dzJson = (await dzRes.json()) as {
+        data?: Array<{ album?: { cover_big?: string; cover_medium?: string }; artist?: { picture_big?: string } }>;
+      };
+      const hit = dzJson.data?.find((d) => d.album?.cover_big || d.album?.cover_medium || d.artist?.picture_big);
+      const art = hit?.album?.cover_big || hit?.album?.cover_medium || hit?.artist?.picture_big || '';
+      if (art) {
+        return { artworkUrl: art, source: 'Deezer' };
+      }
+    }
+  } catch {
+    // try Audius
+  }
+
+  // 3. Audius Discovery Track Artwork
+  try {
+    const nodes = await getAudiusNodes();
+    for (const node of nodes.slice(0, 2)) {
+      const audRes = await fetchWithTimeout(
+        `${node}/v1/tracks/search?query=${encodeURIComponent(term)}&app_name=HarunPersonalAssistant`,
+        {},
+        4000
+      );
+      if (audRes.ok) {
+        const audJson = (await audRes.json()) as {
+          data?: Array<{ artwork?: { '480x480'?: string; '150x150'?: string } }>;
+        };
+        const hit = audJson.data?.find((d) => d.artwork?.['480x480'] || d.artwork?.['150x150']);
+        const art = hit?.artwork?.['480x480'] || hit?.artwork?.['150x150'] || '';
+        if (art) {
+          return { artworkUrl: art, source: 'Audius' };
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return null;
+}
+
+app.get('/api/media/artwork', async (req: Request, res: Response) => {
+  const title = String(req.query.title || '').trim();
+  const artist = String(req.query.artist || '').trim();
+  const lang = String(req.query.lang || 'auto').trim();
+  if (!title) {
+    res.json({ artworkUrl: '', source: 'none' });
+    return;
+  }
+
+  const direct = await queryCoverArtProviders(title, artist);
+  if (direct) {
+    res.json(direct);
+    return;
+  }
+
+  // AI canonical query normalization fallback for noisy filenames / Amharic / Afaan Oromo tracks
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      const raw = await callGeminiTextWithFallback(ai, {
+        contents: `Given this song metadata (title="${title}", artist="${artist}", languageHint="${lang}"), return ONLY a JSON object {"title":"...","artist":"..."} with the official canonical song title and artist name so an album art search can match it.`,
+        maxOutputTokens: 120,
+      });
+      const jsonMatch = raw.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]) as { title?: string; artist?: string };
+        const aiTitle = (parsed.title || '').trim();
+        const aiArtist = (parsed.artist || '').trim();
+        if (aiTitle && (aiTitle.toLowerCase() !== title.toLowerCase() || aiArtist.toLowerCase() !== artist.toLowerCase())) {
+          const retried = await queryCoverArtProviders(aiTitle, aiArtist || artist);
+          if (retried) {
+            res.json({ ...retried, source: `${retried.source} (AI Normalized)` });
+            return;
+          }
+        }
+      }
+    } catch {
+      // ignore AI fallback failure
+    }
+  }
+
+  res.json({ artworkUrl: '', source: 'none' });
+});
+
+app.get('/api/media/artwork-proxy', async (req: Request, res: Response) => {
+  const rawUrl = String(req.query.url || '').trim();
+  if (!isSafeExternalUrl(rawUrl)) {
+    res.status(400).json({ error: 'Invalid artwork URL.' });
+    return;
+  }
+  try {
+    const upstream = await fetchWithTimeout(rawUrl, { redirect: 'follow' }, 7000);
+    if (!upstream.ok) {
+      res.status(502).json({ error: 'Artwork fetch failed.' });
+      return;
+    }
+    const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      res.status(415).json({ error: 'Upstream response is not an image.' });
+      return;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length > 5 * 1024 * 1024) {
+      res.status(413).json({ error: 'Artwork image too large.' });
+      return;
+    }
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(buf);
+  } catch {
+    res.status(502).json({ error: 'Artwork proxy error.' });
+  }
 });
 
 // ================== FOR YOU & LIVE QUOTES ==================

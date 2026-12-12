@@ -32,6 +32,7 @@ import { SoundFX } from '../utils/soundfx';
 import { getWordFillProgress, serializeWordStampedLyrics } from '../utils/lyricsEngine';
 import { getOfflineTrackSignature } from '../utils/offlineLyrics';
 import { createDefaultFeaturesV6 } from '../data/seedData';
+import { safeStorageGet } from '../utils/safeWeb';
 import { sanitizePlainText } from '../utils/sanitize';
 
 function formatTime(sec: number): string {
@@ -93,6 +94,8 @@ export const MiniPlayer: React.FC = () => {
     searchAndSaveLyricsForTrack,
     saveTrackLyricsToVault,
     stampLyricLine,
+    aiAutoSyncLyrics,
+    aiSyncingLyrics,
   } = useMusic();
 
   const { vault, updateVault, registerBackHandler, unregisterBackHandler } = useVault();
@@ -100,6 +103,7 @@ export const MiniPlayer: React.FC = () => {
   const [deckTab, setDeckTab] = useState<'lyrics' | 'eq' | 'queue'>('lyrics');
   const [stampInput, setStampInput] = useState('');
   const [rafTime, setRafTime] = useState(0);
+  const [aiSyncMsg, setAiSyncMsg] = useState('');
 
   // Tap Word-by-Word Sync Studio state
   const [tapStudioOpen, setTapStudioOpen] = useState(false);
@@ -114,6 +118,7 @@ export const MiniPlayer: React.FC = () => {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeLyricRef = useRef<HTMLDivElement | null>(null);
+  const vinylArtImgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     if (deckExpanded) {
@@ -215,6 +220,35 @@ export const MiniPlayer: React.FC = () => {
     setTimeout(() => setStudioSavedMsg(''), 4000);
   };
 
+  // Resolve artwork across track object, encrypted vault cache, or localStorage mirror
+  const resolvedArtwork = useMemo(() => {
+    if (!currentTrack) return '';
+    const sig = currentTrack.signature || getOfflineTrackSignature(currentTrack.artist, currentTrack.title);
+    return (
+      currentTrack.artwork ||
+      vault?.entertainment?.trackArtworks?.[sig] ||
+      safeStorageGet(`art_sig_${sig}`) ||
+      ''
+    );
+  }, [currentTrack, vault?.entertainment?.trackArtworks]);
+
+  useEffect(() => {
+    setAiSyncMsg('');
+    if (!resolvedArtwork) {
+      vinylArtImgRef.current = null;
+      return;
+    }
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      vinylArtImgRef.current = img;
+    };
+    img.onerror = () => {
+      vinylArtImgRef.current = null;
+    };
+    img.src = resolvedArtwork;
+  }, [resolvedArtwork]);
+
   // Bookmarks for the currently playing track
   const currentTrackBookmarks = useMemo(() => {
     if (!currentTrack || !vault?.featuresV6?.mediaBookmarks) return [];
@@ -309,10 +343,20 @@ export const MiniPlayer: React.FC = () => {
           ctx.lineWidth = 1;
           ctx.stroke();
         }
+        const labelR = r * 0.34;
         ctx.beginPath();
-        ctx.arc(0, 0, r * 0.28, 0, Math.PI * 2);
+        ctx.arc(0, 0, labelR, 0, Math.PI * 2);
         ctx.fillStyle = '#F5B041';
         ctx.fill();
+        const coverImg = vinylArtImgRef.current;
+        if (coverImg && coverImg.complete && coverImg.naturalWidth > 0) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(0, 0, labelR - 2, 0, Math.PI * 2);
+          ctx.clip();
+          ctx.drawImage(coverImg, -labelR, -labelR, labelR * 2, labelR * 2);
+          ctx.restore();
+        }
         ctx.beginPath();
         ctx.arc(0, 0, 5, 0, Math.PI * 2);
         ctx.fillStyle = '#06080F';
@@ -341,9 +385,9 @@ export const MiniPlayer: React.FC = () => {
             onClick={() => setDeckExpanded(true)}
             className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer group"
           >
-            <div className={`w-11 h-11 rounded-xl overflow-hidden bg-slate-900 border border-white/15 shrink-0 ${isPlaying ? 'ring-2 ring-[#00F0FF]/50' : ''}`}>
-              {currentTrack.artwork ? (
-                <img src={currentTrack.artwork} alt={currentTrack.title} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+            <div className={`w-11 h-11 rounded-xl overflow-hidden bg-slate-900 border border-[#00F0FF]/30 shrink-0 ${isPlaying ? 'ring-2 ring-[#00F0FF]/50' : ''}`}>
+              {resolvedArtwork ? (
+                <img src={resolvedArtwork} alt={currentTrack.title} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
               ) : (
                 <div className="w-full h-full flex items-center justify-center text-[#00F0FF] font-display font-bold">♪</div>
               )}
@@ -449,10 +493,10 @@ export const MiniPlayer: React.FC = () => {
               {/* Left Column: Art + Visualizer + Audiophile Transport */}
               <div className="lg:col-span-6 glass-panel rounded-3xl p-6 space-y-5">
                 <div className="flex flex-col sm:flex-row items-center gap-5">
-                  <div className="w-36 h-36 sm:w-44 sm:h-44 rounded-2xl overflow-hidden border border-white/15 bg-slate-900 shrink-0 shadow-2xl">
-                    {currentTrack.artwork ? (
+                  <div className="w-36 h-36 sm:w-44 sm:h-44 rounded-2xl overflow-hidden border border-[#00F0FF]/35 bg-slate-900 shrink-0 shadow-2xl">
+                    {resolvedArtwork ? (
                       <img
-                        src={currentTrack.artwork}
+                        src={resolvedArtwork}
                         alt={currentTrack.title}
                         className={`w-full h-full object-cover ${visualizerMode === 'vinyl' && isPlaying ? 'animate-spin-slow rounded-full' : ''}`}
                         referrerPolicy="no-referrer"
@@ -744,35 +788,69 @@ export const MiniPlayer: React.FC = () => {
                 {/* TAB: 60FPS WORD-BY-WORD SYNCED LYRICS & TAP STUDIO */}
                 {deckTab === 'lyrics' && (
                   <div className="flex-1 flex flex-col min-h-0">
-                    {/* Sync Bar: Source + 60fps Offset Controls + Tap Word Sync Studio */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 pb-2 border-b border-white/10">
-                      <div className="text-[11px] text-slate-400 truncate max-w-[200px]">
-                        {lyricsLoading ? 'Searching lyrics...' : lyricsSource || '60fps Word Sync Ready'}
+                    {/* Sync Bar: Source + AI Auto-Sync + Fine-Tune Offset Controls + Word Sync Studio */}
+                    <div className="space-y-2 mb-2.5 pb-2.5 border-b border-white/10">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[11px] text-slate-400 truncate max-w-[210px]">
+                          {lyricsLoading ? 'Searching lyrics...' : lyricsSource || '60fps Cinema Vocal Sync'}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => adjustLyricOffset(-0.2)}
+                            title="Delay lyrics -0.2s"
+                            className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-200 cursor-pointer"
+                          >
+                            -0.2s
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => adjustLyricOffset(-0.05)}
+                            title="Delay lyrics -0.05s"
+                            className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-300 cursor-pointer"
+                          >
+                            -0.05
+                          </button>
+                          <button
+                            type="button"
+                            onClick={resetLyricOffset}
+                            title="Reset timing offset to 0.00s"
+                            className="px-2 py-1 rounded-lg bg-black/50 border border-[#00F0FF]/35 text-[11px] font-mono text-[#00F0FF] cursor-pointer"
+                          >
+                            {lyricOffsetSec >= 0 ? `+${lyricOffsetSec.toFixed(2)}s` : `${lyricOffsetSec.toFixed(2)}s`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => adjustLyricOffset(0.05)}
+                            title="Advance lyrics +0.05s"
+                            className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-300 cursor-pointer"
+                          >
+                            +0.05
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => adjustLyricOffset(0.2)}
+                            title="Advance lyrics +0.2s"
+                            className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-200 cursor-pointer"
+                          >
+                            +0.2s
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <button
                           type="button"
-                          onClick={() => adjustLyricOffset(-0.1)}
-                          title="Delay lyrics -0.1s"
-                          className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-200 cursor-pointer"
+                          disabled={aiSyncingLyrics || timedLyrics.length === 0}
+                          onClick={async () => {
+                            const res = await aiAutoSyncLyrics(currentTrack);
+                            setAiSyncMsg(res.message);
+                            setTimeout(() => setAiSyncMsg(''), 5000);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-[#F5B041]/25 to-[#00F0FF]/20 border border-[#F5B041]/45 text-[11px] font-bold text-[#F5B041] flex items-center gap-1.5 cursor-pointer hover:brightness-110 disabled:opacity-40"
                         >
-                          -0.1s
-                        </button>
-                        <button
-                          type="button"
-                          onClick={resetLyricOffset}
-                          title="Reset timing offset"
-                          className="px-2 py-1 rounded-lg bg-black/50 border border-white/10 text-[11px] font-mono text-[#00F0FF] cursor-pointer"
-                        >
-                          {lyricOffsetSec >= 0 ? `+${lyricOffsetSec.toFixed(1)}s` : `${lyricOffsetSec.toFixed(1)}s`}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => adjustLyricOffset(0.1)}
-                          title="Advance lyrics +0.1s"
-                          className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-200 cursor-pointer"
-                        >
-                          +0.1s
+                          <Sparkles className={`w-3.5 h-3.5 ${aiSyncingLyrics ? 'animate-spin' : ''}`} />
+                          {aiSyncingLyrics ? 'AI Calibrating Vocal Timing...' : 'AI Auto-Sync & Adjust Timing'}
                         </button>
                         <button
                           type="button"
@@ -780,7 +858,7 @@ export const MiniPlayer: React.FC = () => {
                             SoundFX.click();
                             setTapStudioOpen((v) => !v);
                           }}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
                             tapStudioOpen
                               ? 'bg-[#F5B041] text-slate-950'
                               : 'bg-[#00F0FF]/15 border border-[#00F0FF]/35 text-[#00F0FF]'
@@ -789,6 +867,12 @@ export const MiniPlayer: React.FC = () => {
                           <Sparkles className="w-3 h-3" /> {tapStudioOpen ? 'Back to Lyrics' : 'Word Sync Studio'}
                         </button>
                       </div>
+
+                      {aiSyncMsg && (
+                        <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-400/30 rounded-lg px-2.5 py-1.5">
+                          {aiSyncMsg}
+                        </div>
+                      )}
                     </div>
 
                     {tapStudioOpen ? (
@@ -891,14 +975,34 @@ export const MiniPlayer: React.FC = () => {
                         ) : timedLyrics.length > 0 ? (
                           timedLyrics.map((line, idx) => {
                             const isActive = idx === activeLyricIdx;
+                            const isPast = activeLyricIdx >= 0 && idx < activeLyricIdx;
                             return (
                               <div
                                 key={`${line.timeSec}_${idx}`}
                                 ref={isActive ? activeLyricRef : null}
-                                className={`px-3 py-2 rounded-xl transition-all duration-150 ${
+                                style={
                                   isActive
-                                    ? 'bg-[#00F0FF]/12 border border-[#00F0FF]/35 scale-[1.01]'
-                                    : 'hover:bg-white/5 opacity-80 hover:opacity-100'
+                                    ? {
+                                        border: '1.5px solid transparent',
+                                        backgroundImage:
+                                          'linear-gradient(135deg, rgba(6, 30, 30, 0.92), rgba(24, 20, 10, 0.88)), linear-gradient(95deg, #00F0FF, #10B981, #F5B041)',
+                                        backgroundOrigin: 'border-box',
+                                        backgroundClip: 'padding-box, border-box',
+                                        boxShadow:
+                                          '0 8px 26px rgba(0, 240, 255, 0.16), 0 0 18px rgba(245, 176, 65, 0.12)',
+                                        transform: 'scale(1.03)',
+                                        transition: 'all 0.28s cubic-bezier(0.22, 1, 0.36, 1)',
+                                      }
+                                    : {
+                                        transition: 'all 0.28s cubic-bezier(0.22, 1, 0.36, 1)',
+                                      }
+                                }
+                                className={`px-3.5 py-2.5 rounded-2xl mx-1 ${
+                                  isActive
+                                    ? 'backdrop-blur-md'
+                                    : isPast
+                                      ? 'hover:bg-white/5 opacity-60 hover:opacity-90'
+                                      : 'hover:bg-white/5 opacity-85 hover:opacity-100'
                                 }`}
                               >
                                 {line.partTag && (
@@ -909,38 +1013,52 @@ export const MiniPlayer: React.FC = () => {
                                   </div>
                                 )}
                                 {!line.isSectionHeader && (
-                                  <div className="flex flex-wrap gap-x-1.5 gap-y-1 leading-snug">
+                                  <div className="flex flex-wrap gap-x-1.5 gap-y-1.5 leading-relaxed">
                                     {line.words.map((word, wIdx) => {
                                       const fill = getWordFillProgress(word, effectiveTime);
                                       const pct = Math.round(fill * 100);
                                       const isCurrentWord = fill > 0 && fill < 1;
+                                      const isSungWord = fill >= 1;
+
+                                      let wordStyle: React.CSSProperties | undefined;
+                                      if (isActive && pct > 0 && pct < 100) {
+                                        wordStyle = {
+                                          backgroundImage: `linear-gradient(90deg, #F5B041 0%, #00F0FF ${pct}%, rgba(226, 232, 240, 0.55) ${pct}%)`,
+                                          WebkitBackgroundClip: 'text',
+                                          backgroundClip: 'text',
+                                          color: 'transparent',
+                                          filter: 'drop-shadow(0 0 10px rgba(245, 176, 65, 0.5))',
+                                          transform: 'translateY(-1px) scale(1.03)',
+                                          transition: 'transform 120ms ease-out',
+                                        };
+                                      } else if (isActive && isSungWord) {
+                                        wordStyle = {
+                                          backgroundImage: 'linear-gradient(90deg, #F5B041, #00F0FF)',
+                                          WebkitBackgroundClip: 'text',
+                                          backgroundClip: 'text',
+                                          color: 'transparent',
+                                          filter: 'drop-shadow(0 0 6px rgba(0, 240, 255, 0.35))',
+                                        };
+                                      } else if (!isActive) {
+                                        wordStyle = {
+                                          color: isPast
+                                            ? 'rgba(148, 163, 184, 0.38)'
+                                            : 'rgba(226, 232, 240, 0.55)',
+                                        };
+                                      }
+
                                       return (
                                         <button
                                           key={`${idx}_${wIdx}`}
                                           type="button"
                                           onClick={() => seekTo(Math.max(0, word.startSec - lyricOffsetSec))}
                                           title={`Jump to ${formatTime(Math.max(0, word.startSec - lyricOffsetSec))}`}
-                                          style={
-                                            pct > 0 && pct < 100
-                                              ? {
-                                                  backgroundImage: `linear-gradient(90deg, #00F0FF ${pct}%, #CBD5E1 ${pct}%)`,
-                                                  WebkitBackgroundClip: 'text',
-                                                  backgroundClip: 'text',
-                                                  color: 'transparent',
-                                                }
-                                              : undefined
-                                          }
-                                          className={`text-left font-display cursor-pointer transition-transform ${
-                                            isActive ? 'text-base sm:text-lg font-bold' : 'text-sm font-medium'
-                                          } ${
-                                            pct >= 100
-                                              ? 'text-[#00F0FF]'
-                                              : pct === 0
-                                                ? isActive
-                                                  ? 'text-slate-200'
-                                                  : 'text-slate-400 hover:text-white'
-                                                : ''
-                                          } ${isCurrentWord ? 'scale-[1.04] drop-shadow-[0_0_8px_rgba(0,240,255,0.45)]' : ''}`}
+                                          style={wordStyle}
+                                          className={`text-left font-display cursor-pointer transition-all ${
+                                            isActive
+                                              ? 'text-base sm:text-lg font-extrabold tracking-wide'
+                                              : 'text-sm font-medium hover:text-white'
+                                          } ${isCurrentWord ? 'underline decoration-[#F5B041]/50 decoration-2 underline-offset-4' : ''}`}
                                         >
                                           {word.text}
                                         </button>

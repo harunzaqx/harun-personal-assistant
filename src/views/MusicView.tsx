@@ -6,6 +6,7 @@ import {
   Edit3,
   FolderOpen,
   HardDrive,
+  Image as ImageIcon,
   ListPlus,
   Mic,
   MicOff,
@@ -13,11 +14,13 @@ import {
   Play,
   Plus,
   Quote,
+  RefreshCw,
   Search,
   Shuffle,
   Sparkles,
   Subtitles,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { useMusic } from '../context/MusicContext';
@@ -25,9 +28,10 @@ import { useVault } from '../context/VaultContext';
 import { TrackItem } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
 import { getOfflineTrackSignature, parseOfflineTrackMeta } from '../utils/offlineLyrics';
-import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
+import { fetchWithTimeout, isJsonResponse, safeStorageGet } from '../utils/safeWeb';
 import { formatBytesCompact } from '../utils/offlineAudioDB';
 import { tokenizeLyricsForSongbook } from '../utils/lyricsEngine';
+import { compressArtworkFileToDataUrl } from '../utils/musicArtwork';
 import { sanitizePlainText } from '../utils/sanitize';
 
 export const MusicView: React.FC = () => {
@@ -55,6 +59,8 @@ export const MusicView: React.FC = () => {
     importOfflineFiles,
     importSingleOfflineTrack,
     removeOfflineTrack,
+    refreshTrackArtwork,
+    saveTrackArtwork,
   } = useMusic();
 
   const [query, setQuery] = useState('');
@@ -91,6 +97,9 @@ export const MusicView: React.FC = () => {
   const [editArtist, setEditArtist] = useState('');
   const [editLang, setEditLang] = useState<'auto' | 'en' | 'am' | 'om'>('auto');
   const [editLyricsText, setEditLyricsText] = useState('');
+  const [editArtworkPreview, setEditArtworkPreview] = useState('');
+  const [artRefreshing, setArtRefreshing] = useState(false);
+  const [failedArtIds, setFailedArtIds] = useState<Record<string, boolean>>({});
   const [modalSearching, setModalSearching] = useState(false);
   const [modalNotice, setModalNotice] = useState('');
 
@@ -104,6 +113,7 @@ export const MusicView: React.FC = () => {
   const micRafRef = useRef<number>(0);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const singleInputRef = useRef<HTMLInputElement | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
 
   // Single Music File Quick-Edit Import Modal State (v7)
   const [pendingSingleFile, setPendingSingleFile] = useState<File | null>(null);
@@ -392,6 +402,11 @@ export const MusicView: React.FC = () => {
 
         const res = await searchAndSaveLyricsForTrack(tr);
         if (res.found) foundCount += 1;
+        const sig = tr.signature || getOfflineTrackSignature(tr.artist, tr.title);
+        const hasArt = tr.artwork || vault.entertainment?.trackArtworks?.[sig] || safeStorageGet(`art_sig_${sig}`);
+        if (!hasArt) {
+          await refreshTrackArtwork(tr).catch(() => {});
+        }
       }
 
       SoundFX.chime();
@@ -411,12 +426,50 @@ export const MusicView: React.FC = () => {
     SoundFX.click();
     const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
     const cached = vault?.entertainment?.offlineLyricsMap?.[sig];
+    const cachedArt =
+      track.artwork || vault?.entertainment?.trackArtworks?.[sig] || safeStorageGet(`art_sig_${sig}`) || '';
     setEditingTrack(track);
     setEditTitle(track.title);
     setEditArtist(track.artist === 'Local Library' ? '' : track.artist);
     setEditLang('auto');
+    setEditArtworkPreview(cachedArt);
     setEditLyricsText(cached?.syncedLyrics || cached?.plainLyrics || track.lrcLyrics || '');
     setModalNotice(cached ? `Loaded from Vault (${cached.source || 'Cached'})` : '');
+  };
+
+  const handleRefreshModalArtwork = async () => {
+    if (!editingTrack || artRefreshing) return;
+    SoundFX.click();
+    setArtRefreshing(true);
+    setModalNotice('');
+    try {
+      const fetched = await refreshTrackArtwork(editingTrack, editTitle, editArtist, editLang);
+      if (fetched) {
+        setEditArtworkPreview(fetched);
+        setFailedArtIds((prev) => ({ ...prev, [editingTrack.id]: false }));
+        setModalNotice('Fetched & cached high-res album cover artwork for offline playback!');
+        SoundFX.chime();
+      } else {
+        setModalNotice('No matching online cover art found — try editing the title/artist or upload a custom photo.');
+      }
+    } finally {
+      setArtRefreshing(false);
+    }
+  };
+
+  const handleUploadCustomArtwork = async (file: File | null) => {
+    if (!file || !editingTrack) return;
+    SoundFX.click();
+    const dataUrl = await compressArtworkFileToDataUrl(file);
+    if (!dataUrl) {
+      setModalNotice('Could not process that image file. Choose a valid JPG/PNG/WebP image.');
+      return;
+    }
+    saveTrackArtwork(editingTrack, dataUrl);
+    setEditArtworkPreview(dataUrl);
+    setFailedArtIds((prev) => ({ ...prev, [editingTrack.id]: false }));
+    SoundFX.chime();
+    setModalNotice('Custom cover artwork saved offline to IndexedDB & Encrypted Vault!');
   };
 
   const handleModalOnlineSearch = async (e: React.FormEvent) => {
@@ -427,6 +480,13 @@ export const MusicView: React.FC = () => {
     setModalNotice('');
     try {
       const res = await searchAndSaveLyricsForTrack(editingTrack, editTitle, editArtist, editLang);
+      if (!editArtworkPreview) {
+        refreshTrackArtwork(editingTrack, editTitle, editArtist, editLang)
+          .then((art) => {
+            if (art) setEditArtworkPreview(art);
+          })
+          .catch(() => {});
+      }
       if (res.found) {
         setEditLyricsText(res.syncedLyrics || res.plainLyrics);
         setModalNotice(`Found via ${res.source} and cached to encrypted vault!`);
@@ -905,7 +965,7 @@ export const MusicView: React.FC = () => {
         </div>
       )}
 
-      {/* TRACK LISTINGS */}
+      {/* TRACK LISTINGS — TWO-ROW FLEX CARD LAYOUT (ZERO VERTICAL LETTER-STACKING) */}
       {(tab === 'discover' || tab === 'local' || tab === 'favorites') && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {visibleTracks.map((track, _, list) => {
@@ -914,60 +974,78 @@ export const MusicView: React.FC = () => {
             const hasSynced = Boolean(cachedLyric?.wordSyncedLyrics || cachedLyric?.syncedLyrics);
             const hasPlain = Boolean(cachedLyric?.plainLyrics);
             const idbMeta = track.isLocal ? offlineTracksMeta.find((m) => m.id === track.id) : undefined;
+            const resolvedArt =
+              track.artwork ||
+              vault.entertainment?.trackArtworks?.[sig] ||
+              safeStorageGet(`art_sig_${sig}`) ||
+              '';
+            const showCover = Boolean(resolvedArt) && !failedArtIds[track.id];
 
             return (
               <div
                 key={track.id}
-                className="glass-panel rounded-2xl p-3.5 flex flex-wrap sm:flex-nowrap items-center gap-3 tactile-card min-w-0"
+                className="glass-panel rounded-2xl p-3.5 flex flex-col gap-2.5 tactile-card min-w-0 cursor-pointer"
                 onClick={() => playTrack(track, list)}
               >
-                <div className="w-14 h-14 rounded-xl overflow-hidden bg-slate-900 border border-white/10 shrink-0 flex items-center justify-center">
-                  {track.artwork ? (
-                    <img
-                      src={track.artwork}
-                      alt={track.title}
-                      className="w-full h-full object-cover"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : (
-                    <Music2 className="w-6 h-6 text-[#00F0FF]" />
-                  )}
-                </div>
-
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-semibold text-white truncate">{track.title}</div>
-                  <div className="text-xs text-slate-400 truncate">
-                    {track.artist} · {track.source}
-                    {idbMeta ? ` · ${formatBytesCompact(idbMeta.sizeBytes)}` : ''}
+                {/* TOP ROW: 52x52 Cover Thumbnail + Title/Artist + Horizontal LRC Pill Badge */}
+                <div className="flex items-center gap-3 w-full min-w-0">
+                  <div className="w-[52px] h-[52px] rounded-xl overflow-hidden bg-slate-900 border border-[#00F0FF]/35 shadow-[0_0_12px_rgba(0,240,255,0.18)] shrink-0 flex items-center justify-center">
+                    {showCover ? (
+                      <img
+                        src={resolvedArt}
+                        alt={track.title}
+                        className="w-full h-full object-cover"
+                        referrerPolicy="no-referrer"
+                        onError={() => setFailedArtIds((prev) => ({ ...prev, [track.id]: true }))}
+                      />
+                    ) : (
+                      <Music2 className="w-6 h-6 text-[#00F0FF]" />
+                    )}
                   </div>
+
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm font-semibold text-white whitespace-nowrap overflow-hidden text-ellipsis">
+                      {track.title}
+                    </div>
+                    <div className="text-xs text-slate-400 whitespace-nowrap overflow-hidden text-ellipsis mt-0.5">
+                      {track.artist} · {track.source}
+                      {idbMeta ? ` · ${formatBytesCompact(idbMeta.sizeBytes)}` : ''}
+                    </div>
+                  </div>
+
                   {(hasSynced || hasPlain) && (
-                    <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
                       <span>
                         {cachedLyric?.wordSyncedLyrics
-                          ? 'Word-Synced LRC Saved'
+                          ? 'Word-Synced LRC'
                           : hasSynced
                             ? 'Synced LRC Saved'
                             : 'Lyrics Cached'}
                       </span>
-                    </div>
+                    </span>
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                {/* BOTTOM ROW: Dedicated Action Controls Bar */}
+                <div
+                  className="flex items-center justify-end gap-2 w-full pt-2 border-t border-white/5"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <button
                     type="button"
                     title="Play Now"
                     onClick={() => playTrack(track, list)}
-                    className="min-w-[44px] min-h-[44px] rounded-xl bg-[#00F0FF]/15 text-[#00F0FF] hover:bg-[#00F0FF] hover:text-slate-950 flex items-center justify-center cursor-pointer"
+                    className="min-w-[40px] min-h-[40px] px-3 rounded-xl bg-[#00F0FF]/15 text-[#00F0FF] hover:bg-[#00F0FF] hover:text-slate-950 flex items-center justify-center gap-1.5 text-xs font-bold cursor-pointer transition"
                   >
-                    <Play className="w-4 h-4" />
+                    <Play className="w-4 h-4 shrink-0" />
+                    <span className="hidden sm:inline">Play</span>
                   </button>
                   <button
                     type="button"
                     title="Play Next"
                     onClick={() => playNextInQueue(track)}
-                    className="min-w-[44px] min-h-[44px] rounded-xl bg-white/5 hover:bg-white/15 text-slate-300 flex items-center justify-center cursor-pointer"
+                    className="min-w-[40px] min-h-[40px] rounded-xl bg-white/5 hover:bg-white/15 text-slate-300 flex items-center justify-center cursor-pointer transition"
                   >
                     <ListPlus className="w-4 h-4" />
                   </button>
@@ -979,15 +1057,15 @@ export const MusicView: React.FC = () => {
                       fetchLyricsForTrack(track);
                       setDeckExpanded(true);
                     }}
-                    className="min-w-[44px] min-h-[44px] rounded-xl bg-white/5 hover:bg-white/15 text-[#F5B041] flex items-center justify-center cursor-pointer"
+                    className="min-w-[40px] min-h-[40px] rounded-xl bg-white/5 hover:bg-white/15 text-[#F5B041] flex items-center justify-center cursor-pointer transition"
                   >
                     <Subtitles className="w-4 h-4" />
                   </button>
                   <button
                     type="button"
-                    title="Search / Edit Lyrics"
+                    title="Edit Lyrics & Cover Art"
                     onClick={() => openLyricsModal(track)}
-                    className="min-w-[44px] min-h-[44px] rounded-xl bg-white/5 hover:bg-white/15 text-slate-200 flex items-center justify-center cursor-pointer"
+                    className="min-w-[40px] min-h-[40px] rounded-xl bg-white/5 hover:bg-white/15 text-slate-200 flex items-center justify-center cursor-pointer transition"
                   >
                     <Edit3 className="w-4 h-4" />
                   </button>
@@ -997,7 +1075,7 @@ export const MusicView: React.FC = () => {
                       title="Remove from Offline Storage"
                       aria-label="Remove from Offline Storage"
                       onClick={() => removeOfflineTrack(track.id)}
-                      className="min-w-[44px] min-h-[44px] rounded-xl bg-rose-500/12 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer"
+                      className="min-w-[40px] min-h-[40px] rounded-xl bg-rose-500/12 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer transition"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -1006,7 +1084,7 @@ export const MusicView: React.FC = () => {
                       type="button"
                       title="Download Audio"
                       onClick={() => handleDownloadTrack(track)}
-                      className="min-w-[44px] min-h-[44px] rounded-xl bg-white/5 hover:bg-white/15 text-emerald-400 flex items-center justify-center cursor-pointer"
+                      className="min-w-[40px] min-h-[40px] rounded-xl bg-white/5 hover:bg-white/15 text-emerald-400 flex items-center justify-center cursor-pointer transition"
                     >
                       <Download className="w-4 h-4" />
                     </button>
@@ -1284,7 +1362,7 @@ export const MusicView: React.FC = () => {
             <div className="flex items-center justify-between gap-3 mb-4">
               <div className="min-w-0">
                 <h2 id="lyrics-modal-title" className="font-display text-lg font-bold text-white truncate">
-                  Search &amp; Edit Offline Lyrics
+                  Edit Lyrics &amp; Cover Art
                 </h2>
                 <p className="text-xs text-slate-400 truncate">
                   {editingTrack.title} · {editingTrack.artist}
@@ -1298,6 +1376,55 @@ export const MusicView: React.FC = () => {
               >
                 <X className="w-5 h-5" />
               </button>
+            </div>
+
+            {/* Cover Art Preview + Refresh / Custom Upload Controls */}
+            <div className="mb-4 p-3 rounded-2xl bg-black/45 border border-white/10 flex items-center gap-3">
+              <div className="w-16 h-16 rounded-xl overflow-hidden bg-slate-900 border border-[#00F0FF]/35 shrink-0 flex items-center justify-center">
+                {editArtworkPreview ? (
+                  <img
+                    src={editArtworkPreview}
+                    alt={editTitle || editingTrack.title}
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <ImageIcon className="w-6 h-6 text-[#00F0FF]" />
+                )}
+              </div>
+              <div className="flex-1 min-w-0 space-y-1.5">
+                <div className="text-xs font-semibold text-white">Song Cover Thumbnail</div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    disabled={artRefreshing}
+                    onClick={handleRefreshModalArtwork}
+                    className="min-h-[34px] px-3 rounded-xl bg-[#00F0FF]/15 border border-[#00F0FF]/35 text-[11px] font-bold text-[#00F0FF] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${artRefreshing ? 'animate-spin' : ''}`} />
+                    {artRefreshing ? 'Searching Art...' : 'Refresh Cover Art'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => coverInputRef.current?.click()}
+                    className="min-h-[34px] px-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-[11px] font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#F5B041]" />
+                    Upload Custom Cover
+                  </button>
+                  <input
+                    ref={coverInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      e.target.value = '';
+                      handleUploadCustomArtwork(f);
+                    }}
+                  />
+                </div>
+              </div>
             </div>
 
             {modalNotice && (

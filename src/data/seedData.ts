@@ -502,6 +502,7 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
       offlineLyricsMap: {},
       savedLyricsVault: {},
       offlineAudioTracks: [],
+      trackArtworks: {},
     },
     watchlist: [
       { id: 'w1', title: 'Clean Code & Systems Architecture', type: 'Book', status: 'Watching', rating: 5, notes: 'Essential software craft.' },
@@ -732,6 +733,10 @@ export function migrateVaultSchema(raw: Partial<VaultData>): VaultData {
       offlineAudioTracks: Array.isArray(raw.entertainment?.offlineAudioTracks)
         ? raw.entertainment!.offlineAudioTracks
         : [],
+      trackArtworks:
+        raw.entertainment?.trackArtworks && typeof raw.entertainment.trackArtworks === 'object'
+          ? raw.entertainment.trackArtworks
+          : {},
     },
     mirror: { ...base.mirror, ...(raw.mirror || {}) },
     whatTheySay: Array.isArray(raw.whatTheySay) ? raw.whatTheySay : [],

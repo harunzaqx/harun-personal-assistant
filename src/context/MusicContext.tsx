@@ -10,9 +10,16 @@ import {
   getAllAudioRecordsFromIDB,
   OfflineAudioListItem,
   saveAudioRecordToIDB,
+  updateAudioArtworkInIDB,
   updateAudioDurationInIDB,
 } from '../utils/offlineAudioDB';
-import { buildTimedLyricsTimeline, TimedLyricLine } from '../utils/lyricsEngine';
+import {
+  AILyricTimingGuidance,
+  analyzeAndRealignLyricsTiming,
+  buildTimedLyricsTimeline,
+  TimedLyricLine,
+} from '../utils/lyricsEngine';
+import { autoFetchTrackThumbnail } from '../utils/musicArtwork';
 import { createDefaultFeaturesV6 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
 
@@ -138,6 +145,15 @@ interface MusicContextValue {
   ) => void;
   stampLyricLine: (text: string) => void;
   saveCustomLyrics: (rawLrc: string) => void;
+  saveTrackArtwork: (track: TrackItem, artworkUrlOrDataUrl: string) => void;
+  refreshTrackArtwork: (
+    track: TrackItem,
+    customTitle?: string,
+    customArtist?: string,
+    langHint?: 'auto' | 'en' | 'am' | 'om'
+  ) => Promise<string>;
+  aiAutoSyncLyrics: (track?: TrackItem) => Promise<{ ok: boolean; message: string }>;
+  aiSyncingLyrics: boolean;
 }
 
 const MusicContext = createContext<MusicContextValue | null>(null);
@@ -172,6 +188,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [plainLyrics, setPlainLyrics] = useState('');
   const [lyricsSource, setLyricsSource] = useState('');
   const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [aiSyncingLyrics, setAiSyncingLyrics] = useState(false);
   const [lyricOffsetSec, setLyricOffsetSec] = useState(0);
 
   const [localTracks, setLocalTracks] = useState<TrackItem[]>([]);
@@ -179,6 +196,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [offlineStorageMb, setOfflineStorageMb] = useState(0);
   const [offlineLoading, setOfflineLoading] = useState(false);
   const blobUrlsRef = useRef<Map<string, string>>(new Map());
+  const artworkInFlightRef = useRef<Set<string>>(new Set());
 
   const currentTrack = useMemo(() => queue[currentIndex] || null, [queue, currentIndex]);
   const currentTrackRef = useRef<TrackItem | null>(null);
@@ -227,12 +245,18 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
         if (!blobUrl) continue;
 
+        const cachedArt =
+          rec.artwork ||
+          vault?.entertainment?.trackArtworks?.[rec.signature] ||
+          safeStorageGet(`art_sig_${rec.signature}`) ||
+          '';
+
         tracks.push({
           id: rec.id,
           title: rec.title,
           artist: rec.artist,
           duration: rec.duration || 0,
-          artwork: '',
+          artwork: cachedArt,
           streamUrl: blobUrl,
           source: rec.folderName ? `Offline (${rec.folderName})` : 'Offline Vault Audio',
           isLocal: true,
@@ -248,6 +272,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           dateAdded: rec.dateAdded,
           sizeBytes: Number(rec.sizeBytes) || rec.blob?.size || 0,
           mimeType: rec.mimeType || 'audio/mpeg',
+          artwork: cachedArt,
         });
       }
 
@@ -258,7 +283,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } finally {
       setOfflineLoading(false);
     }
-  }, []);
+  }, [vault?.entertainment?.trackArtworks]);
 
   useEffect(() => {
     refreshOfflineLibrary();
@@ -592,6 +617,102 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     ]
   );
 
+  const saveTrackArtwork = useCallback(
+    (track: TrackItem, artworkUrlOrDataUrl: string) => {
+      const cleanArt = (artworkUrlOrDataUrl || '').trim();
+      if (!cleanArt) return;
+      const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
+
+      safeStorageSet(`art_sig_${sig}`, cleanArt);
+      if (track.isLocal) {
+        updateAudioArtworkInIDB(track.id, cleanArt).catch(() => {});
+      }
+
+      setLocalTracks((prev) =>
+        prev.map((x) =>
+          x.id === track.id || (x.signature || getOfflineTrackSignature(x.artist, x.title)) === sig
+            ? { ...x, artwork: cleanArt }
+            : x
+        )
+      );
+      setOfflineTracksMeta((prev) =>
+        prev.map((x) => (x.id === track.id || x.signature === sig ? { ...x, artwork: cleanArt } : x))
+      );
+      setQueue((prev) =>
+        prev.map((x) =>
+          x.id === track.id || (x.signature || getOfflineTrackSignature(x.artist, x.title)) === sig
+            ? { ...x, artwork: cleanArt }
+            : x
+        )
+      );
+
+      if (vault) {
+        updateVault((prev) => ({
+          ...prev,
+          entertainment: {
+            ...(prev.entertainment || { offlineLyricsMap: {} }),
+            trackArtworks: {
+              ...(prev.entertainment?.trackArtworks || {}),
+              [sig]: cleanArt,
+            },
+            offlineAudioTracks: (prev.entertainment?.offlineAudioTracks || []).map((m) =>
+              m.id === track.id || m.signature === sig ? { ...m, artwork: cleanArt } : m
+            ),
+          },
+        }));
+      }
+
+      const active = currentTrackRef.current;
+      if (
+        active &&
+        (active.id === track.id ||
+          (active.signature || getOfflineTrackSignature(active.artist, active.title)) === sig)
+      ) {
+        if ('mediaSession' in navigator && typeof MediaMetadata !== 'undefined') {
+          try {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: active.title,
+              artist: active.artist,
+              album: active.source || 'Harun Music Studio',
+              artwork: [{ src: cleanArt, sizes: '480x480', type: 'image/jpeg' }],
+            });
+          } catch {
+            // ignore MediaSession error
+          }
+        }
+      }
+    },
+    [updateVault, vault]
+  );
+
+  const refreshTrackArtwork = useCallback(
+    async (
+      track: TrackItem,
+      customTitle?: string,
+      customArtist?: string,
+      langHint: 'auto' | 'en' | 'am' | 'om' = 'auto'
+    ): Promise<string> => {
+      if ((typeof navigator !== 'undefined' && navigator.onLine === false) || vault?.settings.performanceMode === 'low-data') {
+        return '';
+      }
+      const title = (customTitle ?? track.title).trim();
+      const artist = (customArtist ?? track.artist).trim();
+      const sig = track.signature || getOfflineTrackSignature(artist, title);
+      if (!title || artworkInFlightRef.current.has(sig)) return '';
+      artworkInFlightRef.current.add(sig);
+      try {
+        const fetched = await autoFetchTrackThumbnail(title, artist, langHint);
+        if (fetched) {
+          saveTrackArtwork(track, fetched);
+        }
+        return fetched;
+      } finally {
+        artworkInFlightRef.current.delete(sig);
+      }
+    },
+    [saveTrackArtwork, vault?.settings.performanceMode]
+  );
+
   const persistOffset = useCallback(
     (nextOffset: number) => {
       const clamped = Math.round(Math.max(-10, Math.min(10, nextOffset)) * 100) / 100;
@@ -606,9 +727,17 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           wordSyncedLyrics: existing.wordSyncedLyrics,
           timingOffsetSec: clamped,
         });
+      } else if (rawSyncedLyrics || plainLyrics || tr.lrcLyrics) {
+        saveTrackLyricsToVault(
+          tr,
+          rawSyncedLyrics || tr.lrcLyrics || '',
+          plainLyrics || '',
+          lyricsSource || 'Synced Offset',
+          { timingOffsetSec: clamped }
+        );
       }
     },
-    [saveTrackLyricsToVault, vault]
+    [lyricsSource, plainLyrics, rawSyncedLyrics, saveTrackLyricsToVault, vault]
   );
 
   const adjustLyricOffset = useCallback(
@@ -623,6 +752,80 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     SoundFX.click();
     persistOffset(0);
   }, [persistOffset]);
+
+  const aiAutoSyncLyrics = useCallback(
+    async (track?: TrackItem): Promise<{ ok: boolean; message: string }> => {
+      const tr = track || currentTrackRef.current;
+      if (!tr) return { ok: false, message: 'No active track selected.' };
+      const sig = tr.signature || getOfflineTrackSignature(tr.artist, tr.title);
+      const stored = vault?.entertainment?.savedLyricsVault?.[sig] || vault?.entertainment?.offlineLyricsMap?.[sig];
+      const baseSynced = stored?.syncedLyrics || rawSyncedLyrics || tr.lrcLyrics || '';
+      const basePlain = stored?.plainLyrics || plainLyrics || '';
+      const trackDur = duration || tr.duration || audioRef.current?.duration || 200;
+
+      if (!baseSynced.trim() && !basePlain.trim()) {
+        return { ok: false, message: 'Load or paste lyrics first before running AI timing calibration.' };
+      }
+
+      SoundFX.click();
+      setAiSyncingLyrics(true);
+      try {
+        let aiGuidance: AILyricTimingGuidance | null = null;
+        const canCallOnline =
+          (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+          vault?.settings.performanceMode !== 'low-data';
+
+        if (canCallOnline) {
+          try {
+            const res = await fetchWithTimeout('/api/ai/sync-lyrics', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                title: tr.title,
+                artist: tr.artist,
+                durationSec: trackDur,
+                syncedLyrics: baseSynced,
+                plainLyrics: basePlain,
+              }),
+              timeoutMs: 9000,
+            });
+            if (res.ok && isJsonResponse(res)) {
+              aiGuidance = (await res.json()) as AILyricTimingGuidance;
+            }
+          } catch {
+            // Fall back smoothly to local syllable & vocal cadence analyzer
+          }
+        }
+
+        const calibrated = analyzeAndRealignLyricsTiming({
+          syncedLyrics: baseSynced,
+          plainLyrics: basePlain,
+          durationSec: trackDur,
+          aiGuidance,
+        });
+
+        if (!calibrated.wordSyncedLyrics) {
+          return { ok: false, message: 'Could not calibrate timing for empty lyrics.' };
+        }
+
+        saveTrackLyricsToVault(
+          tr,
+          baseSynced || calibrated.wordSyncedLyrics,
+          basePlain,
+          'AI Vocal-Timing Sync',
+          {
+            wordSyncedLyrics: calibrated.wordSyncedLyrics,
+            timingOffsetSec: calibrated.timingOffsetSec,
+          }
+        );
+        SoundFX.chime();
+        return { ok: true, message: calibrated.summary };
+      } finally {
+        setAiSyncingLyrics(false);
+      }
+    },
+    [duration, plainLyrics, rawSyncedLyrics, saveTrackLyricsToVault, vault?.entertainment?.offlineLyricsMap, vault?.entertainment?.savedLyricsVault, vault?.settings.performanceMode]
+  );
 
   const importOfflineFiles = useCallback(
     async (files: FileList | File[]): Promise<number> => {
@@ -688,9 +891,34 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       await refreshOfflineLibrary();
+      // Background auto-fetch cover thumbnails for newly imported songs
+      if (
+        addedMetas.length > 0 &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+        vault?.settings.performanceMode !== 'low-data'
+      ) {
+        (async () => {
+          for (const meta of addedMetas.slice(0, 10)) {
+            const existingArt =
+              vault?.entertainment?.trackArtworks?.[meta.signature] || safeStorageGet(`art_sig_${meta.signature}`);
+            if (existingArt) continue;
+            await refreshTrackArtwork({
+              id: meta.id,
+              title: meta.title,
+              artist: meta.artist,
+              duration: meta.duration,
+              artwork: '',
+              streamUrl: '',
+              source: 'Offline Vault',
+              isLocal: true,
+              signature: meta.signature,
+            });
+          }
+        })().catch(() => {});
+      }
       return count;
     },
-    [refreshOfflineLibrary, updateVault, vault]
+    [refreshOfflineLibrary, refreshTrackArtwork, updateVault, vault]
   );
 
   const importSingleOfflineTrack = useCallback(
@@ -793,9 +1021,15 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       await refreshOfflineLibrary();
+      if (
+        (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+        vault?.settings.performanceMode !== 'low-data'
+      ) {
+        refreshTrackArtwork(trackItem).catch(() => {});
+      }
       return trackItem;
     },
-    [refreshOfflineLibrary, updateVault, vault]
+    [refreshOfflineLibrary, refreshTrackArtwork, updateVault, vault]
   );
 
   const removeOfflineTrack = useCallback(
@@ -881,20 +1115,27 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       audio.play().catch(() => {});
       fetchLyricsForTrack(track);
 
+      const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
+      const cachedArt =
+        track.artwork || vault?.entertainment?.trackArtworks?.[sig] || safeStorageGet(`art_sig_${sig}`) || '';
+      if (!cachedArt && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        refreshTrackArtwork(track).catch(() => {});
+      }
+
       if ('mediaSession' in navigator && typeof MediaMetadata !== 'undefined') {
         try {
           navigator.mediaSession.metadata = new MediaMetadata({
             title: track.title,
             artist: track.artist,
             album: track.source || 'Harun Music Studio',
-            artwork: track.artwork ? [{ src: track.artwork, sizes: '480x480', type: 'image/jpeg' }] : [],
+            artwork: cachedArt ? [{ src: cachedArt, sizes: '480x480', type: 'image/jpeg' }] : [],
           });
         } catch {
           // ignore MediaSession errors on unsupported platforms
         }
       }
     },
-    [ensureAudioGraph, fetchLyricsForTrack, muted, playbackRate, volume]
+    [ensureAudioGraph, fetchLyricsForTrack, muted, playbackRate, refreshTrackArtwork, vault?.entertainment?.trackArtworks, volume]
   );
 
   const nextTrack = useCallback(() => {
@@ -1212,6 +1453,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         saveTrackLyricsToVault,
         stampLyricLine,
         saveCustomLyrics,
+        saveTrackArtwork,
+        refreshTrackArtwork,
+        aiAutoSyncLyrics,
+        aiSyncingLyrics,
       }}
     >
       {children}

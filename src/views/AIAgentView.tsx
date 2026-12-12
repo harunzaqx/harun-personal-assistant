@@ -1,9 +1,106 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Brain, Mic, MicOff, PhoneCall, Plus, Send, Trash2, Volume2, VolumeX } from 'lucide-react';
+import { Brain, Mic, MicOff, PhoneCall, Plus, Send, Sparkles, Trash2, Volume2, VolumeX } from 'lucide-react';
 import { useAI } from '../context/AIContext';
 import { useVault } from '../context/VaultContext';
 import { AIVibeMode } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
+
+function renderInlineSpans(text: string): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let keyCounter = 0;
+
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parts.push(text.slice(lastIdx, match.index));
+    }
+    const tok = match[0];
+    if (tok.startsWith('**') && tok.endsWith('**')) {
+      parts.push(
+        <strong key={`b_${keyCounter++}`} className="font-bold text-white">
+          {tok.slice(2, -2)}
+        </strong>
+      );
+    } else if (tok.startsWith('`') && tok.endsWith('`')) {
+      parts.push(
+        <code
+          key={`c_${keyCounter++}`}
+          className="px-1.5 py-0.5 rounded bg-black/55 border border-[#00F0FF]/25 font-mono text-[12px] text-[#00F0FF]"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    lastIdx = match.index + tok.length;
+  }
+
+  if (lastIdx < text.length) {
+    parts.push(text.slice(lastIdx));
+  }
+  return parts;
+}
+
+const FormattedSpruceMessage: React.FC<{ text: string }> = ({ text }) => {
+  const segments = text.split(/(```[\s\S]*?```)/g);
+  return (
+    <div className="space-y-2">
+      {segments.map((seg, sIdx) => {
+        if (seg.startsWith('```') && seg.endsWith('```')) {
+          const inner = seg.slice(3, -3).replace(/^[a-zA-Z0-9_-]+\r?\n/, '');
+          return (
+            <pre
+              key={`pre_${sIdx}`}
+              className="p-3 rounded-xl bg-black/70 border border-[#00F0FF]/25 overflow-x-auto text-xs font-mono text-emerald-300 leading-relaxed"
+            >
+              <code>{inner}</code>
+            </pre>
+          );
+        }
+
+        const lines = seg.split(/\r?\n/);
+        return (
+          <div key={`txt_${sIdx}`} className="space-y-1.5">
+            {lines.map((rawLine, lIdx) => {
+              const line = rawLine.trim();
+              if (!line) return <div key={`sp_${lIdx}`} className="h-1" />;
+
+              if (/^#{1,3}\s+/.test(line)) {
+                return (
+                  <div key={`h_${lIdx}`} className="font-display font-bold text-[#00F0FF] text-sm pt-1">
+                    {renderInlineSpans(line.replace(/^#{1,3}\s+/, ''))}
+                  </div>
+                );
+              }
+
+              if (/^[-*•]\s+/.test(line)) {
+                return (
+                  <div key={`ul_${lIdx}`} className="flex items-start gap-2 pl-1">
+                    <span className="text-[#F5B041] font-bold shrink-0">•</span>
+                    <span className="min-w-0 flex-1">{renderInlineSpans(line.replace(/^[-*•]\s+/, ''))}</span>
+                  </div>
+                );
+              }
+
+              const numMatch = line.match(/^(\d+\.)\s+(.+)$/);
+              if (numMatch) {
+                return (
+                  <div key={`ol_${lIdx}`} className="flex items-start gap-2 pl-1">
+                    <span className="text-[#00F0FF] font-mono text-xs font-bold shrink-0 pt-0.5">{numMatch[1]}</span>
+                    <span className="min-w-0 flex-1">{renderInlineSpans(numMatch[2])}</span>
+                  </div>
+                );
+              }
+
+              return <p key={`p_${lIdx}`}>{renderInlineSpans(line)}</p>;
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+};
 
 export const AIAgentView: React.FC = () => {
   const { vault, updateVault } = useVault();
@@ -91,9 +188,12 @@ export const AIAgentView: React.FC = () => {
     <div className="space-y-6 pb-24">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-white">Harun AI — “Spruce” Voice Companion</h1>
+          <h1 className="font-display text-2xl font-bold text-white flex items-center gap-2">
+            <span>Harun AI — “Spruce” Mini-Gemini</span>
+            <Sparkles className="w-5 h-5 text-[#F5B041]" />
+          </h1>
           <p className="text-sm text-slate-400">
-            Voice: <span className="text-[#00F0FF]">{selectedSpruceVoice?.name || 'System US English Male'}</span> · Live 2-way voice, memory & action executor.
+            Voice: <span className="text-[#00F0FF]">{selectedSpruceVoice?.name || 'System US English Male'}</span> · Open-topic deep reasoning, 2-way voice, memory &amp; vault actions.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -240,11 +340,12 @@ export const AIAgentView: React.FC = () => {
         <div className="lg:col-span-7 glass-panel rounded-3xl p-4 sm:p-5 flex flex-col min-h-[440px] h-[540px] sm:h-[640px] min-w-0">
           <div className="flex flex-wrap gap-1.5 pb-3 border-b border-white/10 shrink-0">
             {[
+              'Explain quantum entanglement like I am 16',
+              'Write a clean TypeScript binary search',
               'How are my grades and rank?',
+              'Deep mindset on patience & discipline',
               'What is my safe-to-spend today?',
-              'When is the next prayer?',
               'Add task Solve 10 Economics graphs',
-              'Log expense 120 ETB for coffee',
             ].map((prompt) => (
               <button
                 key={prompt}
@@ -259,8 +360,8 @@ export const AIAgentView: React.FC = () => {
 
           <div className="flex-1 overflow-y-auto space-y-3 py-4 pr-1">
             {vault.aiChatHistory.length === 0 ? (
-              <div className="text-center text-sm text-slate-400 py-16">
-                Ask Spruce anything about your grades, Shashemene prayer schedule, budget, or say “Add task ...” / “Mark Asr”.
+              <div className="text-center text-sm text-slate-400 py-14 px-4">
+                Ask Spruce literally anything — science, coding, philosophy, Ethiopian heritage, business, grades, Shashemene prayer schedule, or command “Add task ...” / “Mark Asr”.
               </div>
             ) : (
               vault.aiChatHistory.map((msg, i) => (
@@ -269,13 +370,13 @@ export const AIAgentView: React.FC = () => {
                   className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
                 >
                   <div
-                    className={`max-w-[82%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                    className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
                       msg.role === 'user'
                         ? 'bg-[#00F0FF] text-slate-950 font-medium'
                         : 'bg-white/10 text-slate-100 border border-white/10'
                     }`}
                   >
-                    {msg.text}
+                    {msg.role === 'model' ? <FormattedSpruceMessage text={msg.text} /> : msg.text}
                   </div>
                 </div>
               ))
@@ -288,7 +389,7 @@ export const AIAgentView: React.FC = () => {
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Talk to Spruce (or command: Add task..., Log expense..., Mark Fajr)..."
+              placeholder="Ask Mini-Gemini Spruce anything (science, code, life, or vault commands)..."
               className="flex-1 min-h-[46px] px-4 rounded-xl bg-black/50 border border-white/15 text-sm text-white focus:border-[#00F0FF] focus:outline-none"
             />
             <button

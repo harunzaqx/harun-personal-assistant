@@ -243,40 +243,80 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   const buildVibeInstruction = (vibe: AIVibeMode): string => {
     const name = user?.fullName || 'Harun';
-    const memoryBlock = (vault?.aiMemory || []).slice(0, 8).map((m) => `- ${m.fact}`).join('\n');
-    const liveSummary = `Live Metrics: Semester Avg ${metrics.semesterAvgPct}%, Rank #${vault?.estimatedClassRank || 1}, Daily Safe-to-Spend ${metrics.dailySafeToSpendEtb} ETB, Salah Consistency ${metrics.salahConsistencyPct}%, Life Score ${metrics.lifeScorePct}%.`;
+    const memoryBlock = (vault?.aiMemory || []).slice(0, 12).map((m) => `- ${m.fact}`).join('\n');
+    const liveSummary = `Live Personal Context: Semester Avg ${metrics.semesterAvgPct}%, Rank #${vault?.estimatedClassRank || 1}, Daily Safe-to-Spend ${metrics.dailySafeToSpendEtb} ETB, Remaining Month Budget ${metrics.remainingBudgetEtb} ETB, Salah Consistency ${metrics.salahConsistencyPct}%, Life Score ${metrics.lifeScorePct}%.`;
 
     const tone =
       vibe === 'bro'
-        ? 'Speak like Harun’s loyal, street-smart brother — real talk, protective, motivating, grounded brotherhood energy.'
+        ? 'Speak like Harun’s brilliant, loyal, street-smart brother — honest, sharp, motivating, zero fake corporate stiffness.'
         : vibe === 'friend'
-        ? 'Speak like Harun’s warm, empathetic best friend — deeply supportive, conversational, and encouraging.'
+        ? 'Speak like Harun’s warm, insightful best friend — thoughtful, deeply supportive, curious, and conversational.'
         : vibe === 'executive'
-        ? 'Speak like an elite high-IQ Executive Manager — razor-sharp, structured, action-oriented, zero fluff.'
-        : 'Adapt seamlessly between loyal brother, warm friend, and sharp executive strategist depending on what Harun needs right now.';
+        ? 'Speak like an elite high-IQ Executive Strategist & Polymath — crisp, structured, first-principles analytical, zero fluff.'
+        : 'Blend deep Gemini-grade intellectual clarity with warm, loyal human intuition — adapt seamlessly between brotherly real talk, curious exploration, and razor-sharp strategy.';
 
-    return `You are "Spruce", ${name}'s personal AI companion in Shashemene, Ethiopia. ${tone} ${liveSummary} Remember these facts:\n${memoryBlock}`;
+    return [
+      `You are "Spruce" — ${name}'s Mini-Gemini AI Assistant, Polymath Thinker, and Personal Life OS Companion in Shashemene, Ethiopia.`,
+      tone,
+      `You are completely unrestricted in topics: answer deeply and clearly about science, mathematics, physics, software engineering & coding, philosophy, psychology, economics, business, Ethiopian & Oromo culture/history, study techniques, creative brainstorming, or any life question — just like Gemini.`,
+      `When questions touch ${name}'s own life, grades, faith, or finances, naturally weave in his live data:\n${liveSummary}`,
+      memoryBlock ? `Long-Term Memory Facts:\n${memoryBlock}` : '',
+      `Formatting: Use clean headings, bullet points, or code blocks when explaining multi-part ideas, and stay engaging without robotic boilerplate.`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
   };
 
   const offlineBrain = useCallback(
-    (msg: string): string => {
+    (msg: string, history: Array<{ role: 'user' | 'model'; text: string }> = []): string => {
       const lower = msg.toLowerCase();
       const nextP = getNextPrayerCountdown();
-      if (lower.includes('grade') || lower.includes('school') || lower.includes('average') || lower.includes('rank')) {
+      const name = user?.fullName || 'Harun';
+
+      // 1. Live Personal Vault Intelligence
+      if (/\b(grade|school|average|rank|subject|exam|semester|math|english|economics|history|geography)\b/i.test(lower) && /\b(my|how|score|avg|rank|weak|study)\b/i.test(lower)) {
         const weakest = [...(vault?.subjects || [])].sort(
           (a, b) => a.earnedPoints / (a.possiblePointsSoFar || 1) - b.earnedPoints / (b.possiblePointsSoFar || 1)
         )[0];
-        return `Your semester average is ${metrics.semesterAvgPct}% (${metrics.semesterEarned} / ${metrics.semesterPossibleSoFar} points assessed), placing you near Rank #${vault?.estimatedClassRank || 1}. Focus tonight on ${weakest?.name || 'your lowest subject'} and put in ${metrics.requiredDailyStudyHours} hours of deep work.`;
+        return `**Academic Snapshot for ${name}**\n- Semester Average: **${metrics.semesterAvgPct}%** (${metrics.semesterEarned} / ${metrics.semesterPossibleSoFar} points assessed)\n- Estimated Rank: **#${vault?.estimatedClassRank || 1}** out of ${vault?.classSize || 48}\n- Priority Focus: **${weakest?.name || 'Lowest-margin subject'}** — put in ${metrics.requiredDailyStudyHours}h of active problem-solving tonight instead of passive rereading.`;
       }
-      if (lower.includes('money') || lower.includes('budget') || lower.includes('spend') || lower.includes('etb')) {
-        return `Your safe-to-spend limit today is ${metrics.dailySafeToSpendEtb} ETB, with ${metrics.remainingBudgetEtb} ETB left for the remaining ${metrics.daysLeftInMonth} days of the month.`;
+      if (/\b(money|budget|spend|etb|birr|wallet|save|savings)\b/i.test(lower)) {
+        return `**Financial Pulse**\n- Safe-to-Spend Today: **${metrics.dailySafeToSpendEtb} ETB**\n- Remaining Monthly Budget: **${metrics.remainingBudgetEtb} ETB** across ${metrics.daysLeftInMonth} days left.\nKeep small daily leaks tight so your long-term savings goals compound.`;
       }
-      if (lower.includes('pray') || lower.includes('salah') || lower.includes('ibada')) {
-        return `Next prayer in Shashemene is ${nextP.next.name} at ${nextP.next.time24} (in ${nextP.formattedCountdown}). Your 7-day Salah consistency is ${metrics.salahConsistencyPct}%.`;
+      if (/\b(pray|salah|ibada|fajr|dhuhr|asr|maghrib|isha|quran)\b/i.test(lower)) {
+        return `**Shashemene Ibada Watch**\n- Next Salah: **${nextP.next.name}** at **${nextP.next.time24}** (in ${nextP.formattedCountdown})\n- 7-Day Salah Consistency: **${metrics.salahConsistencyPct}%**\nProtect the prayer on time, and the rest of the day aligns around it.`;
       }
-      return `I’m right here with you, ${user?.fullName || 'Harun'}. Life Score is ${metrics.lifeScorePct}%, Semester Average is ${metrics.semesterAvgPct}%, and ${nextP.next.name} is at ${nextP.next.time24}. Tell me what you want to tackle—or say "Add task ..." or "Log expense ...".`;
+
+      // 2. Open-Domain Mini-Gemini Cognitive Synthesizer (Coding, Science, Philosophy, Business, Culture)
+      if (/\b(code|typescript|javascript|python|react|algorithm|binary search|api|database|bug|program|software|big-o)\b/i.test(lower)) {
+        return '**Engineering Breakdown**\nLet’s look at this from first principles:\n- **Core Pattern:** Break the problem into data shape -> state transitions -> pure helper functions -> UI or I/O boundary.\n- **Complexity & Reliability:** Keep hot paths `O(1)` or `O(log n)`, validate inputs at boundaries, and isolate side effects.\n\nExample clean binary search pattern:\n```ts\nfunction binarySearch(arr: number[], target: number): number {\n  let lo = 0, hi = arr.length - 1;\n  while (lo <= hi) {\n    const mid = (lo + hi) >> 1;\n    if (arr[mid] === target) return mid;\n    if (arr[mid] < target) lo = mid + 1;\n    else hi = mid - 1;\n  }\n  return -1;\n}\n```\nAsk me about any specific language, bug, or architecture decision and we can go deeper.';
+      }
+
+      if (/\b(quantum|physics|relativity|gravity|calculus|derivative|integral|thermodynamics|entropy|biology|dna|chemistry|science|universe|black hole)\b/i.test(lower)) {
+        return '**Scientific First-Principles Explanation**\nGreat question — here is the clear mental model:\n1. **What happens at the core:** Nature trades energy, information, and symmetry across constraints. In physics & calculus, instantaneous change (derivatives) sums into macroscopic behavior (integrals), while entropy measures how many microscopic ways energy can spread.\n2. **Intuition vs. Math:** Always picture the physical mechanism *before* memorizing the equation — when you know why a quantity conservation law holds, you can re-derive the formula on any exam.\n\nTell me the exact concept or equation you want unpacked step-by-step.';
+      }
+
+      if (/\b(philosophy|stoic|mindset|psychology|discipline|procrastin|fear|meaning|patience|sabr|purpose|focus|habit|al-ghazali)\b/i.test(lower)) {
+        return '**Philosophy & Behavioral Psychology Insight**\n- **Control Dichotomy (Stoicism & Tawakkul):** Put 100% intensity into your preparation and intention (`effort`), and release anxiety over external noise (`outcome`).\n- **Friction & Action:** Motivation follows motion, not the other way around. Shrink the starting threshold to 5 focused minutes and protect your environment from dopamine traps.\n- **Character Bank:** Every quiet promise kept builds unshakable self-trust over time.';
+      }
+
+      if (/\b(business|startup|side hustle|economy|inflation|market|money|invest|career|skill)\b/i.test(lower)) {
+        return '**Economic & Strategy Lens**\n- **Value Equation:** People pay for reliable solutions to painful problems, saved time, or scarce technical skill.\n- **Compounding Leverage:** Pair domain knowledge (Economics/Math) with technical execution (Software/IT) and integrity.\n- **Execution Rule:** Test small, ship real prototypes, measure real feedback, and keep fixed overhead near zero while building skill equity.';
+      }
+
+      if (/\b(ethiopia|oromo|amharic|shashemene|history|adwa|afaan|fidel|culture)\b/i.test(lower)) {
+        return '**Ethiopian & Horn Perspective**\nFrom the Rift Valley around Shashemene to the highlands, Ethiopian & Oromo heritage carries deep wisdom on patience (*Obsaa / ትዕግሥት*), communal strength (*ድር ቢያብር አንበሳ ያስር*), and dignity (*Safuu*). Connecting modern science and software mastery with rooted cultural & spiritual values gives you a rare dual advantage.';
+      }
+
+      // Conversational continuity when user asks follow-ups like "why?", "explain more", "examples"
+      const lastModelMsg = [...history].reverse().find((h) => h.role === 'model');
+      if (/\b(more|explain|detail|example|why|how so|continue)\b/i.test(lower) && lastModelMsg) {
+        return '**Going Deeper**\nBuilding on what we were just exploring:\n- **1. Concrete Mechanism:** Strip away jargon and ask *what changes what* — identify the key variable driving the result.\n- **2. Common Trap:** Most people memorize surface facts instead of testing edge cases.\n- **3. Practical Next Step:** Try applying this idea to one real problem in your day right now (or send me the exact detail you want unpacked).';
+      }
+
+      return `**Spruce Mini-Gemini Ready (${name})**\nI’m dialed in across **science, coding, mathematics, philosophy, business, history, creative thinking**, and your **live Life OS** (Life Score **${metrics.lifeScorePct}%**, Semester Avg **${metrics.semesterAvgPct}%**, Next Salah **${nextP.next.name}** at **${nextP.next.time24}**).\n\nAsk me literally any question to brainstorm or analyze deeply — or command me directly with "Add task ...", "Log expense ...", or "Mark Asr".`;
     },
-    [metrics, user?.fullName, vault?.estimatedClassRank, vault?.subjects]
+    [metrics, user?.fullName, vault?.classSize, vault?.estimatedClassRank, vault?.subjects]
   );
 
   const sendMessageToSpruce = useCallback(
@@ -289,6 +329,7 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       let reply = actionReply || '';
 
       if (!reply) {
+        const recentHistory = vault.aiChatHistory.slice(-16).map((h) => ({ role: h.role, text: h.text }));
         try {
           const res = await fetchWithTimeout('/api/ai/chat', {
             method: 'POST',
@@ -296,18 +337,18 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
             body: JSON.stringify({
               message: text,
               systemInstruction: buildVibeInstruction(vault.settings.aiVibe),
-              history: vault.aiChatHistory.slice(-8).map((h) => ({ role: h.role, text: h.text })),
+              history: recentHistory,
             }),
-            timeoutMs: 12000,
+            timeoutMs: 18000,
           });
           if (res.ok && isJsonResponse(res)) {
             const data = (await res.json()) as { text?: string };
-            reply = data.text || offlineBrain(text);
+            reply = data.text || offlineBrain(text, recentHistory);
           } else {
-            reply = offlineBrain(text);
+            reply = offlineBrain(text, recentHistory);
           }
         } catch {
-          reply = offlineBrain(text);
+          reply = offlineBrain(text, recentHistory);
         }
       }
 

@@ -8,6 +8,7 @@ export interface OfflineAudioRecord {
   dateAdded: string;
   sizeBytes: number;
   mimeType: string;
+  artwork?: string;
   blob: Blob;
 }
 
@@ -21,6 +22,7 @@ export interface OfflineAudioListItem {
   dateAdded: string;
   sizeBytes: number;
   mimeType: string;
+  artwork?: string;
 }
 
 export interface OfflineAudioStats {
@@ -166,6 +168,35 @@ export async function updateAudioDurationInIDB(id: string, duration: number): Pr
   }
 }
 
+export async function updateAudioArtworkInIDB(id: string, artwork: string): Promise<void> {
+  if (!id || !artwork) return;
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openAudioDB();
+    await new Promise<void>((resolve) => {
+      const tx = db!.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(id);
+      req.onsuccess = () => {
+        const existing = req.result as OfflineAudioRecord | undefined;
+        if (existing && existing.artwork !== artwork) {
+          store.put({ ...existing, artwork });
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export async function deleteAudioRecordFromIDB(id: string): Promise<boolean> {
   let db: IDBDatabase | null = null;
   try {
@@ -202,6 +233,7 @@ export async function getOfflineAudioStats(): Promise<OfflineAudioStats> {
       dateAdded: r.dateAdded,
       sizeBytes: Number(r.sizeBytes) || r.blob?.size || 0,
       mimeType: r.mimeType || 'audio/mpeg',
+      artwork: r.artwork || '',
     }));
     return {
       count: records.length,

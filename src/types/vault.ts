@@ -233,6 +233,7 @@ export interface OfflineAudioTrackMeta {
   dateAdded: string;
   sizeBytes: number;
   mimeType: string;
+  artwork?: string;
 }
 
 export interface MusicPlaylist {
@@ -702,6 +703,7 @@ export interface VaultData {
     offlineLyricsMap: Record<string, OfflineLyricCacheEntry>;
     savedLyricsVault?: Record<string, OfflineLyricCacheEntry>;
     offlineAudioTracks?: OfflineAudioTrackMeta[];
+    trackArtworks?: Record<string, string>;
   };
   watchlist: WatchlistItem[];
   dreamXI: FootballPlayer[];
