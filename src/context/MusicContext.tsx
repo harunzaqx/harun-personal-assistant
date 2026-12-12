@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { OfflineAudioTrackMeta, OfflineLyricCacheEntry, TrackItem } from '../types/vault';
+import { OfflineAudioTrackMeta, OfflineLyricCacheEntry, TrackItem, VocalRegion } from '../types/vault';
 import { useVault } from './VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { getOfflineTrackSignature, parseOfflineTrackMeta } from '../utils/offlineLyrics';
@@ -8,6 +8,7 @@ import { fetchWithTimeout, isJsonResponse, safeStorageGet, safeStorageSet } from
 import {
   deleteAudioRecordFromIDB,
   getAllAudioRecordsFromIDB,
+  getAudioRecordFromIDB,
   OfflineAudioListItem,
   saveAudioRecordToIDB,
   updateAudioArtworkInIDB,
@@ -19,6 +20,12 @@ import {
   buildTimedLyricsTimeline,
   TimedLyricLine,
 } from '../utils/lyricsEngine';
+import {
+  scanOfflineAudioForVocalRegions,
+  snapTimestampToVocalRegion,
+  VocalSensitivity,
+} from '../utils/vocalDetector';
+import { AudioMixMode, AudioSeparatorEngine, createAudioSeparatorEngine } from '../utils/audioSeparator';
 import { autoFetchTrackThumbnail } from '../utils/musicArtwork';
 import { createDefaultFeaturesV6 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
@@ -83,6 +90,21 @@ interface MusicContextValue {
   visualizerMode: 'bars' | 'ring' | 'vinyl';
   setVisualizerMode: (m: 'bars' | 'ring' | 'vinyl') => void;
   analyserNode: AnalyserNode | null;
+  vocalAnalyserNode: AnalyserNode | null;
+  audioSampleRate: number;
+  mixMode: AudioMixMode;
+  setMixMode: (mode: AudioMixMode) => void;
+  isolationStrength: number;
+  setIsolationStrength: (pct: number) => void;
+  separatorCorsBlocked: boolean;
+  vocalSensitivity: VocalSensitivity;
+  setVocalSensitivity: (s: VocalSensitivity) => void;
+  vocalRegions: VocalRegion[];
+  vocalScanStatus: 'idle' | 'scanning' | 'ready' | 'unavailable';
+  rescanTrackVocals: (
+    track?: TrackItem,
+    sensitivityOverride?: VocalSensitivity
+  ) => Promise<{ ok: boolean; message: string; regions: VocalRegion[]; snapTimeSec?: number }>;
   lyricsLines: LrcLine[];
   timedLyrics: TimedLyricLine[];
   rawSyncedLyrics: string;
@@ -141,7 +163,12 @@ interface MusicContextValue {
     syncedLyrics: string,
     plainLyrics: string,
     source?: string,
-    options?: { wordSyncedLyrics?: string; timingOffsetSec?: number }
+    options?: {
+      wordSyncedLyrics?: string;
+      timingOffsetSec?: number;
+      vocalRegions?: VocalRegion[];
+      vocalSensitivity?: VocalSensitivity;
+    }
   ) => void;
   stampLyricLine: (text: string) => void;
   saveCustomLyrics: (rawLrc: string) => void;
@@ -164,6 +191,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const audioCtxRef = useRef<AudioContext | null>(null);
   const filtersRef = useRef<BiquadFilterNode[]>([]);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const vocalAnalyserRef = useRef<AnalyserNode | null>(null);
+  const separatorRef = useRef<AudioSeparatorEngine | null>(null);
   const sourceConnectedRef = useRef(false);
 
   const [queue, setQueue] = useState<TrackItem[]>([]);
@@ -183,6 +212,22 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [deckExpanded, setDeckExpanded] = useState(false);
   const [visualizerMode, setVisualizerMode] = useState<'bars' | 'ring' | 'vinyl'>('bars');
 
+  const [mixMode, setMixModeState] = useState<AudioMixMode>(() => {
+    const saved = safeStorageGet('harun_audio_mix_mode');
+    return saved === 'vocal' || saved === 'instrumental' || saved === 'full' ? saved : 'full';
+  });
+  const [isolationStrength, setIsolationStrengthState] = useState<number>(() => {
+    const saved = Number(safeStorageGet('harun_isolation_strength'));
+    return Number.isFinite(saved) && saved >= 0 && saved <= 100 ? saved : 85;
+  });
+  const [separatorCorsBlocked, setSeparatorCorsBlocked] = useState(false);
+  const mixModeRef = useRef<AudioMixMode>(mixMode);
+  mixModeRef.current = mixMode;
+  const isolationStrengthRef = useRef<number>(isolationStrength);
+  isolationStrengthRef.current = isolationStrength;
+  const corsZeroStreakRef = useRef(0);
+  const corsProbeBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+
   const [lyricsLines, setLyricsLines] = useState<LrcLine[]>([]);
   const [rawSyncedLyrics, setRawSyncedLyrics] = useState('');
   const [plainLyrics, setPlainLyrics] = useState('');
@@ -190,6 +235,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [aiSyncingLyrics, setAiSyncingLyrics] = useState(false);
   const [lyricOffsetSec, setLyricOffsetSec] = useState(0);
+  const [vocalSensitivity, setVocalSensitivityState] = useState<VocalSensitivity>(() => {
+    const saved = safeStorageGet('harun_vocal_sensitivity');
+    return saved === 'low' || saved === 'high' || saved === 'auto' ? saved : 'auto';
+  });
+  const [vocalRegions, setVocalRegions] = useState<VocalRegion[]>([]);
+  const [vocalScanStatus, setVocalScanStatus] = useState<'idle' | 'scanning' | 'ready' | 'unavailable'>('idle');
 
   const [localTracks, setLocalTracks] = useState<TrackItem[]>([]);
   const [offlineTracksMeta, setOfflineTracksMeta] = useState<OfflineAudioListItem[]>([]);
@@ -197,18 +248,41 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [offlineLoading, setOfflineLoading] = useState(false);
   const blobUrlsRef = useRef<Map<string, string>>(new Map());
   const artworkInFlightRef = useRef<Set<string>>(new Set());
+  const vocalScanInFlightRef = useRef<Set<string>>(new Set());
 
   const currentTrack = useMemo(() => queue[currentIndex] || null, [queue, currentIndex]);
   const currentTrackRef = useRef<TrackItem | null>(null);
 
   useEffect(() => {
     currentTrackRef.current = currentTrack;
+    corsZeroStreakRef.current = 0;
+    setSeparatorCorsBlocked(false);
   }, [currentTrack]);
+
+  const setMixMode = useCallback((mode: AudioMixMode) => {
+    setMixModeState(mode);
+    mixModeRef.current = mode;
+    safeStorageSet('harun_audio_mix_mode', mode);
+    separatorRef.current?.setModeAndStrength(mode, isolationStrengthRef.current);
+  }, []);
+
+  const setIsolationStrength = useCallback((pct: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    setIsolationStrengthState(clamped);
+    isolationStrengthRef.current = clamped;
+    safeStorageSet('harun_isolation_strength', String(clamped));
+    separatorRef.current?.setModeAndStrength(mixModeRef.current, clamped);
+  }, []);
+
+  const setVocalSensitivity = useCallback((s: VocalSensitivity) => {
+    setVocalSensitivityState(s);
+    safeStorageSet('harun_vocal_sensitivity', s);
+  }, []);
 
   const timedLyrics = useMemo(() => {
     const dur = duration || currentTrack?.duration || 180;
-    return buildTimedLyricsTimeline(rawSyncedLyrics, plainLyrics, dur);
-  }, [currentTrack?.duration, duration, plainLyrics, rawSyncedLyrics]);
+    return buildTimedLyricsTimeline(rawSyncedLyrics, plainLyrics, dur, vocalRegions);
+  }, [currentTrack?.duration, duration, plainLyrics, rawSyncedLyrics, vocalRegions]);
 
   const getRawAudioTime = useCallback(() => {
     return audioRef.current?.currentTime || 0;
@@ -309,7 +383,33 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     audio.preload = 'auto';
     audioRef.current = audio;
 
-    const onTime = () => setCurrentTime(audio.currentTime || 0);
+    const onTime = () => {
+      setCurrentTime(audio.currentTime || 0);
+      const va = vocalAnalyserRef.current;
+      const tr = currentTrackRef.current;
+      if (va && !audio.paused && tr && !tr.isLocal && !tr.streamUrl.startsWith('blob:')) {
+        if (!corsProbeBufRef.current || corsProbeBufRef.current.length !== va.frequencyBinCount) {
+          corsProbeBufRef.current = new Uint8Array(new ArrayBuffer(va.frequencyBinCount));
+        }
+        va.getByteFrequencyData(corsProbeBufRef.current);
+        let peak = 0;
+        for (let i = 0; i < corsProbeBufRef.current.length; i += 8) {
+          if (corsProbeBufRef.current[i] > peak) {
+            peak = corsProbeBufRef.current[i];
+            break;
+          }
+        }
+        if (peak === 0) {
+          corsZeroStreakRef.current += 1;
+          if (corsZeroStreakRef.current >= 4) {
+            setSeparatorCorsBlocked(true);
+          }
+        } else {
+          corsZeroStreakRef.current = 0;
+          setSeparatorCorsBlocked(false);
+        }
+      }
+    };
     const onMeta = () => {
       const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
       setDuration(dur);
@@ -356,10 +456,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       audio.removeEventListener('play', onPlay);
       audio.removeEventListener('pause', onPause);
       audio.removeEventListener('error', onErr);
+      separatorRef.current?.dispose();
+      separatorRef.current = null;
     };
   }, []);
 
-  // Connect Web Audio 10-Band EQ safely (never breaks playback on CORS)
+  // Connect Web Audio 10-Band EQ + Pre-Separator Vocal Analyser + Real-Time Separator safely (never breaks playback on CORS)
   const ensureAudioGraph = useCallback(() => {
     const audio = audioRef.current;
     if (!audio || sourceConnectedRef.current) return;
@@ -372,6 +474,15 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (ctx.state === 'suspended') ctx.resume().catch(() => {});
 
       const src = ctx.createMediaElementSource(audio);
+      const vocalAnalyser = ctx.createAnalyser();
+      vocalAnalyser.fftSize = 2048;
+      vocalAnalyser.smoothingTimeConstant = 0.72;
+      vocalAnalyserRef.current = vocalAnalyser;
+
+      const separator = createAudioSeparatorEngine(ctx);
+      separator.setModeAndStrength(mixModeRef.current, isolationStrengthRef.current);
+      separatorRef.current = separator;
+
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 128;
       analyserRef.current = analyser;
@@ -391,11 +502,18 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         prev.connect(f);
         prev = f;
       }
-      prev.connect(analyser);
+      // Route pre-separator signal through vocalAnalyser so VAD always reads original 300-3400Hz vocals even in Instrumental Only mode
+      prev.connect(vocalAnalyser);
+      vocalAnalyser.connect(separator.input);
+      separator.output.connect(analyser);
       analyser.connect(ctx.destination);
       sourceConnectedRef.current = true;
     } catch {
       // Graceful fallback: native HTML5 audio plays without Web Audio interception
+      const tr = currentTrackRef.current;
+      if (tr && !tr.isLocal) {
+        setSeparatorCorsBlocked(true);
+      }
     }
   }, [eqBands]);
 
@@ -405,7 +523,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       syncedLyrics: string,
       plain: string,
       source = 'Saved Offline',
-      options?: { wordSyncedLyrics?: string; timingOffsetSec?: number }
+      options?: {
+        wordSyncedLyrics?: string;
+        timingOffsetSec?: number;
+        vocalRegions?: VocalRegion[];
+        vocalSensitivity?: VocalSensitivity;
+      }
     ) => {
       const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
       const existing =
@@ -420,6 +543,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         options?.wordSyncedLyrics !== undefined
           ? options.wordSyncedLyrics
           : existing?.wordSyncedLyrics;
+      const nextRegions =
+        options?.vocalRegions !== undefined ? options.vocalRegions : existing?.vocalRegions;
+      const nextSensitivity =
+        options?.vocalSensitivity !== undefined ? options.vocalSensitivity : existing?.vocalSensitivity;
 
       const entry: OfflineLyricCacheEntry = {
         signature: sig,
@@ -428,6 +555,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         syncedLyrics,
         plainLyrics: plain,
         ...(nextWordSynced ? { wordSyncedLyrics: nextWordSynced } : {}),
+        ...(nextRegions && nextRegions.length > 0 ? { vocalRegions: nextRegions } : {}),
+        ...(nextSensitivity ? { vocalSensitivity: nextSensitivity } : {}),
         timingOffsetSec: nextOffset,
         source,
         updatedAt: new Date().toISOString(),
@@ -437,6 +566,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         syncedLyrics,
         plainLyrics: plain,
         wordSyncedLyrics: nextWordSynced,
+        vocalRegions: nextRegions,
+        vocalSensitivity: nextSensitivity,
         timingOffsetSec: nextOffset,
         source,
       });
@@ -460,20 +591,88 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }));
       }
 
+      const active = currentTrackRef.current;
       if (
-        currentTrack &&
-        (currentTrack.id === track.id ||
-          (currentTrack.signature || getOfflineTrackSignature(currentTrack.artist, currentTrack.title)) === sig)
+        active &&
+        (active.id === track.id ||
+          (active.signature || getOfflineTrackSignature(active.artist, active.title)) === sig)
       ) {
         const effectiveSynced = nextWordSynced || syncedLyrics;
         setRawSyncedLyrics(effectiveSynced);
         setLyricsLines(effectiveSynced ? parseLrc(effectiveSynced) : []);
         setPlainLyrics(plain || '');
         setLyricOffsetSec(nextOffset);
-        setLyricsSource(`${source} (Encrypted Vault)`);
+        if (nextRegions && nextRegions.length > 0) {
+          setVocalRegions(nextRegions);
+          setVocalScanStatus('ready');
+        }
+        if (syncedLyrics || plain || nextWordSynced) {
+          setLyricsSource(`${source} (Encrypted Vault)`);
+        }
       }
     },
-    [currentTrack, updateVault, vault]
+    [updateVault, vault]
+  );
+
+  const scanOfflineTrackVocalsBg = useCallback(
+    async (track: TrackItem, sensitivityOverride?: VocalSensitivity): Promise<VocalRegion[]> => {
+      if (!track.isLocal) return [];
+      const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
+      if (vocalScanInFlightRef.current.has(sig)) return [];
+      vocalScanInFlightRef.current.add(sig);
+
+      const isActiveTrack = () => {
+        const active = currentTrackRef.current;
+        return Boolean(
+          active &&
+            (active.id === track.id ||
+              (active.signature || getOfflineTrackSignature(active.artist, active.title)) === sig)
+        );
+      };
+
+      if (isActiveTrack()) setVocalScanStatus('scanning');
+
+      try {
+        const rec = await getAudioRecordFromIDB(track.id);
+        if (!rec?.blob) {
+          if (isActiveTrack()) setVocalScanStatus('unavailable');
+          return [];
+        }
+        const sens = sensitivityOverride || vocalSensitivity;
+        const scanRes = await scanOfflineAudioForVocalRegions(rec.blob, sens);
+        if (scanRes.vocalRegions.length === 0) {
+          if (isActiveTrack()) setVocalScanStatus('unavailable');
+          return [];
+        }
+
+        const existing =
+          vault?.entertainment?.savedLyricsVault?.[sig] || vault?.entertainment?.offlineLyricsMap?.[sig];
+        saveTrackLyricsToVault(
+          track,
+          existing?.syncedLyrics || '',
+          existing?.plainLyrics || '',
+          existing?.source || 'Vocal Envelope Cache',
+          {
+            wordSyncedLyrics: existing?.wordSyncedLyrics,
+            timingOffsetSec: existing?.timingOffsetSec,
+            vocalRegions: scanRes.vocalRegions,
+            vocalSensitivity: sens,
+          }
+        );
+
+        if (isActiveTrack()) {
+          setVocalRegions(scanRes.vocalRegions);
+          setVocalScanStatus('ready');
+        }
+        return scanRes.vocalRegions;
+      } catch {
+        if (isActiveTrack()) setVocalScanStatus('unavailable');
+        return [];
+      } finally {
+        vocalScanInFlightRef.current.delete(sig);
+      }
+    },
+    [saveTrackLyricsToVault, vault?.entertainment?.offlineLyricsMap, vault?.entertainment?.savedLyricsVault, vocalSensitivity]
   );
 
   const searchAndSaveLyricsForTrack = useCallback(
@@ -534,6 +733,31 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     async (track: TrackItem) => {
       const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
 
+      const vaultHit =
+        vault?.entertainment?.savedLyricsVault?.[sig] || vault?.entertainment?.offlineLyricsMap?.[sig];
+      let cachedRegions: VocalRegion[] =
+        vaultHit?.vocalRegions && vaultHit.vocalRegions.length > 0 ? vaultHit.vocalRegions : [];
+
+      if (cachedRegions.length === 0) {
+        const rawCache = safeStorageGet(`lyrics_sig_${sig}`) || safeStorageGet(`lyrics_${track.id}`);
+        if (rawCache) {
+          try {
+            const parsedCache = JSON.parse(rawCache) as { vocalRegions?: VocalRegion[] };
+            if (Array.isArray(parsedCache.vocalRegions) && parsedCache.vocalRegions.length > 0) {
+              cachedRegions = parsedCache.vocalRegions;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      setVocalRegions(cachedRegions);
+      setVocalScanStatus(cachedRegions.length > 0 ? 'ready' : track.isLocal ? 'idle' : 'unavailable');
+      if (track.isLocal && cachedRegions.length === 0) {
+        scanOfflineTrackVocalsBg(track).catch(() => {});
+      }
+
       if (track.lrcLyrics) {
         setRawSyncedLyrics(track.lrcLyrics);
         setLyricsLines(parseLrc(track.lrcLyrics));
@@ -544,8 +768,6 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       // 1. Check Encrypted Vault savedLyricsVault / offlineLyricsMap FIRST (works 100% offline)
-      const vaultHit =
-        vault?.entertainment?.savedLyricsVault?.[sig] || vault?.entertainment?.offlineLyricsMap?.[sig];
       if (vaultHit && (vaultHit.wordSyncedLyrics || vaultHit.syncedLyrics || vaultHit.plainLyrics)) {
         const effectiveSynced = vaultHit.wordSyncedLyrics || vaultHit.syncedLyrics || '';
         setRawSyncedLyrics(effectiveSynced);
@@ -610,6 +832,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     },
     [
+      scanOfflineTrackVocalsBg,
       searchAndSaveLyricsForTrack,
       vault?.entertainment?.offlineLyricsMap,
       vault?.entertainment?.savedLyricsVault,
@@ -726,6 +949,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         saveTrackLyricsToVault(tr, existing.syncedLyrics, existing.plainLyrics, existing.source, {
           wordSyncedLyrics: existing.wordSyncedLyrics,
           timingOffsetSec: clamped,
+          vocalRegions: existing.vocalRegions,
+          vocalSensitivity: existing.vocalSensitivity,
         });
       } else if (rawSyncedLyrics || plainLyrics || tr.lrcLyrics) {
         saveTrackLyricsToVault(
@@ -733,11 +958,11 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           rawSyncedLyrics || tr.lrcLyrics || '',
           plainLyrics || '',
           lyricsSource || 'Synced Offset',
-          { timingOffsetSec: clamped }
+          { timingOffsetSec: clamped, vocalRegions }
         );
       }
     },
-    [lyricsSource, plainLyrics, rawSyncedLyrics, saveTrackLyricsToVault, vault]
+    [lyricsSource, plainLyrics, rawSyncedLyrics, saveTrackLyricsToVault, vault, vocalRegions]
   );
 
   const adjustLyricOffset = useCallback(
@@ -770,6 +995,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       SoundFX.click();
       setAiSyncingLyrics(true);
       try {
+        let activeRegions = stored?.vocalRegions || vocalRegions;
+        if (tr.isLocal && (!activeRegions || activeRegions.length === 0)) {
+          const scanned = await scanOfflineTrackVocalsBg(tr);
+          if (scanned.length > 0) activeRegions = scanned;
+        }
+
         let aiGuidance: AILyricTimingGuidance | null = null;
         const canCallOnline =
           (typeof navigator === 'undefined' || navigator.onLine !== false) &&
@@ -802,6 +1033,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           plainLyrics: basePlain,
           durationSec: trackDur,
           aiGuidance,
+          vocalRegions: activeRegions,
         });
 
         if (!calibrated.wordSyncedLyrics) {
@@ -816,6 +1048,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           {
             wordSyncedLyrics: calibrated.wordSyncedLyrics,
             timingOffsetSec: calibrated.timingOffsetSec,
+            vocalRegions: activeRegions,
+            vocalSensitivity,
           }
         );
         SoundFX.chime();
@@ -824,7 +1058,124 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setAiSyncingLyrics(false);
       }
     },
-    [duration, plainLyrics, rawSyncedLyrics, saveTrackLyricsToVault, vault?.entertainment?.offlineLyricsMap, vault?.entertainment?.savedLyricsVault, vault?.settings.performanceMode]
+    [
+      duration,
+      plainLyrics,
+      rawSyncedLyrics,
+      saveTrackLyricsToVault,
+      scanOfflineTrackVocalsBg,
+      vault?.entertainment?.offlineLyricsMap,
+      vault?.entertainment?.savedLyricsVault,
+      vault?.settings.performanceMode,
+      vocalRegions,
+      vocalSensitivity,
+    ]
+  );
+
+  const rescanTrackVocals = useCallback(
+    async (
+      track?: TrackItem,
+      sensitivityOverride?: VocalSensitivity
+    ): Promise<{ ok: boolean; message: string; regions: VocalRegion[]; snapTimeSec?: number }> => {
+      const tr = track || currentTrackRef.current;
+      if (!tr) return { ok: false, message: 'No active track selected.', regions: [] };
+      const sens = sensitivityOverride || vocalSensitivity;
+      const sig = tr.signature || getOfflineTrackSignature(tr.artist, tr.title);
+      const stored = vault?.entertainment?.savedLyricsVault?.[sig] || vault?.entertainment?.offlineLyricsMap?.[sig];
+      const baseSynced = stored?.syncedLyrics || rawSyncedLyrics || tr.lrcLyrics || '';
+      const basePlain = stored?.plainLyrics || plainLyrics || '';
+      const trackDur = duration || tr.duration || audioRef.current?.duration || 200;
+      const nowSec = audioRef.current?.currentTime || 0;
+
+      SoundFX.click();
+
+      if (tr.isLocal) {
+        setVocalScanStatus('scanning');
+        try {
+          const rec = await getAudioRecordFromIDB(tr.id);
+          if (!rec?.blob) {
+            setVocalScanStatus('unavailable');
+            return { ok: false, message: 'Offline audio file not found in IndexedDB.', regions: [] };
+          }
+          const res = await scanOfflineAudioForVocalRegions(rec.blob, sens);
+          setVocalRegions(res.vocalRegions);
+          setVocalScanStatus(res.vocalRegions.length > 0 ? 'ready' : 'unavailable');
+
+          let wordSynced = stored?.wordSyncedLyrics;
+          if (baseSynced.trim() || basePlain.trim()) {
+            const aligned = analyzeAndRealignLyricsTiming({
+              syncedLyrics: baseSynced,
+              plainLyrics: basePlain,
+              durationSec: res.durationSec || trackDur,
+              vocalRegions: res.vocalRegions,
+            });
+            if (aligned.wordSyncedLyrics) wordSynced = aligned.wordSyncedLyrics;
+          }
+
+          saveTrackLyricsToVault(
+            tr,
+            baseSynced,
+            basePlain,
+            stored?.source || 'Vocal Band Sync (300-3.4kHz)',
+            {
+              wordSyncedLyrics: wordSynced,
+              timingOffsetSec: stored?.timingOffsetSec ?? lyricOffsetSec,
+              vocalRegions: res.vocalRegions,
+              vocalSensitivity: sens,
+            }
+          );
+
+          const snapTimeSec = snapTimestampToVocalRegion(nowSec, res.vocalRegions);
+          SoundFX.chime();
+          return {
+            ok: true,
+            regions: res.vocalRegions,
+            snapTimeSec,
+            message: `Detected ${res.vocalRegions.length} vocal windows (${res.vocalActiveSec}s active voice, ${sens} sensitivity).`,
+          };
+        } catch {
+          setVocalScanStatus('unavailable');
+          return { ok: false, message: 'Could not decode track for vocal re-detection.', regions: [] };
+        }
+      }
+
+      // Remote / Online Stream: realign lyrics & snap clock to real-time 300-3400Hz VAD
+      if (baseSynced.trim() || basePlain.trim()) {
+        const aligned = analyzeAndRealignLyricsTiming({
+          syncedLyrics: baseSynced,
+          plainLyrics: basePlain,
+          durationSec: trackDur,
+          vocalRegions,
+        });
+        if (aligned.wordSyncedLyrics) {
+          saveTrackLyricsToVault(tr, baseSynced, basePlain, stored?.source || 'Real-Time Vocal VAD', {
+            wordSyncedLyrics: aligned.wordSyncedLyrics,
+            timingOffsetSec: stored?.timingOffsetSec ?? lyricOffsetSec,
+            vocalRegions,
+            vocalSensitivity: sens,
+          });
+        }
+      }
+      const snapTimeSec = vocalRegions.length > 0 ? snapTimestampToVocalRegion(nowSec, vocalRegions) : nowSec;
+      SoundFX.chime();
+      return {
+        ok: true,
+        regions: vocalRegions,
+        snapTimeSec,
+        message: `Live 300Hz–3.4kHz Vocal VAD re-locked (${sens} sensitivity).`,
+      };
+    },
+    [
+      duration,
+      lyricOffsetSec,
+      plainLyrics,
+      rawSyncedLyrics,
+      saveTrackLyricsToVault,
+      vault?.entertainment?.offlineLyricsMap,
+      vault?.entertainment?.savedLyricsVault,
+      vocalRegions,
+      vocalSensitivity,
+    ]
   );
 
   const importOfflineFiles = useCallback(
@@ -1410,6 +1761,18 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         visualizerMode,
         setVisualizerMode,
         analyserNode: analyserRef.current,
+        vocalAnalyserNode: vocalAnalyserRef.current,
+        audioSampleRate: audioCtxRef.current?.sampleRate || 44100,
+        mixMode,
+        setMixMode,
+        isolationStrength,
+        setIsolationStrength,
+        separatorCorsBlocked,
+        vocalSensitivity,
+        setVocalSensitivity,
+        vocalRegions,
+        vocalScanStatus,
+        rescanTrackVocals,
         lyricsLines,
         timedLyrics,
         rawSyncedLyrics,

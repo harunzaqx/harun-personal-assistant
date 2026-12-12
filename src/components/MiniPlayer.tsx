@@ -25,6 +25,7 @@ import {
   ArrowUp,
   ArrowDown,
   Trash2,
+  Crosshair,
 } from 'lucide-react';
 import { EQ_FREQUENCIES, EQ_PRESETS, useMusic } from '../context/MusicContext';
 import { useVault } from '../context/VaultContext';
@@ -34,6 +35,13 @@ import { getOfflineTrackSignature } from '../utils/offlineLyrics';
 import { createDefaultFeaturesV6 } from '../data/seedData';
 import { safeStorageGet } from '../utils/safeWeb';
 import { sanitizePlainText } from '../utils/sanitize';
+import {
+  analyzeRealtimeVocalFrame,
+  createAdaptiveVadTracker,
+  isTimeInsideVocalRegions,
+  VocalSensitivity,
+} from '../utils/vocalDetector';
+import { AudioMixMode } from '../utils/audioSeparator';
 
 function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0:00';
@@ -64,6 +72,18 @@ export const MiniPlayer: React.FC = () => {
     visualizerMode,
     setVisualizerMode,
     analyserNode,
+    vocalAnalyserNode,
+    audioSampleRate,
+    mixMode,
+    setMixMode,
+    isolationStrength,
+    setIsolationStrength,
+    separatorCorsBlocked,
+    vocalSensitivity,
+    setVocalSensitivity,
+    vocalRegions,
+    vocalScanStatus,
+    rescanTrackVocals,
     timedLyrics,
     rawSyncedLyrics,
     plainLyrics,
@@ -103,6 +123,10 @@ export const MiniPlayer: React.FC = () => {
   const [deckTab, setDeckTab] = useState<'lyrics' | 'eq' | 'queue'>('lyrics');
   const [stampInput, setStampInput] = useState('');
   const [rafTime, setRafTime] = useState(0);
+  const [wordClockTime, setWordClockTime] = useState(0);
+  const [vadStatus, setVadStatus] = useState<'vocal' | 'instrumental' | 'paused'>('paused');
+  const [rescanningVocals, setRescanningVocals] = useState(false);
+  const [vocalSyncMsg, setVocalSyncMsg] = useState('');
   const [aiSyncMsg, setAiSyncMsg] = useState('');
 
   // Tap Word-by-Word Sync Studio state
@@ -120,6 +144,44 @@ export const MiniPlayer: React.FC = () => {
   const activeLyricRef = useRef<HTMLDivElement | null>(null);
   const vinylArtImgRef = useRef<HTMLImageElement | null>(null);
 
+  // Real-time 300Hz-3400Hz Vocal Activity Detector refs (zero GC allocation per 60fps frame)
+  const vadTrackerRef = useRef(createAdaptiveVadTracker());
+  const freqBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const timeBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const vocalClockRef = useRef({
+    lastPerfMs: 0,
+    lastRawTime: 0,
+    heldWordTime: 0,
+    lastLineIdx: -1,
+  });
+
+  const timedLyricsRef = useRef(timedLyrics);
+  timedLyricsRef.current = timedLyrics;
+  const lyricOffsetRef = useRef(lyricOffsetSec);
+  lyricOffsetRef.current = lyricOffsetSec;
+  const vocalRegionsRef = useRef(vocalRegions);
+  vocalRegionsRef.current = vocalRegions;
+  const vocalSensRef = useRef(vocalSensitivity);
+  vocalSensRef.current = vocalSensitivity;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const vocalAnalyserRef = useRef(vocalAnalyserNode);
+  vocalAnalyserRef.current = vocalAnalyserNode;
+  const sampleRateRef = useRef(audioSampleRate);
+  sampleRateRef.current = audioSampleRate;
+
+  useEffect(() => {
+    vadTrackerRef.current = createAdaptiveVadTracker();
+    const raw = getRawAudioTime();
+    vocalClockRef.current = {
+      lastPerfMs: performance.now(),
+      lastRawTime: raw,
+      heldWordTime: raw + lyricOffsetRef.current,
+      lastLineIdx: -1,
+    };
+    setVocalSyncMsg('');
+  }, [currentTrack?.id, getRawAudioTime]);
+
   useEffect(() => {
     if (deckExpanded) {
       registerBackHandler('miniplayer_deck', () => setDeckExpanded(false));
@@ -129,24 +191,119 @@ export const MiniPlayer: React.FC = () => {
     return () => unregisterBackHandler('miniplayer_deck');
   }, [deckExpanded, registerBackHandler, setDeckExpanded, unregisterBackHandler]);
 
-  // 60fps requestAnimationFrame lyrics clock (runs only while expanded & lyrics tab active)
+  // 60fps requestAnimationFrame Vocal-Only Lyrics Clock (pauses word highlight during silence/instrumentals)
   useEffect(() => {
     if (!deckExpanded || deckTab !== 'lyrics') {
+      const t = currentTime + lyricOffsetRef.current;
       setRafTime(currentTime);
+      setWordClockTime(t);
+      setVadStatus(isPlaying ? 'vocal' : 'paused');
       return;
     }
+
     let rafId = 0;
+    const rawInit = getRawAudioTime();
+    vocalClockRef.current.lastPerfMs = performance.now();
+    vocalClockRef.current.lastRawTime = rawInit;
+    if (Math.abs(vocalClockRef.current.heldWordTime - (rawInit + lyricOffsetRef.current)) > 1.5) {
+      vocalClockRef.current.heldWordTime = rawInit + lyricOffsetRef.current;
+    }
+
     const tick = () => {
       if (!document.hidden) {
-        setRafTime(getRawAudioTime());
+        const nowMs = performance.now();
+        const rawNow = getRawAudioTime();
+        const offset = lyricOffsetRef.current;
+        const effectiveRaw = rawNow + offset;
+        const lines = timedLyricsRef.current;
+        const clock = vocalClockRef.current;
+        const dt = Math.min(0.08, Math.max(0, (nowMs - clock.lastPerfMs) / 1000));
+
+        // Snap immediately on user seek / skip jumps
+        if (Math.abs(rawNow - clock.lastRawTime) > 0.65) {
+          clock.heldWordTime = effectiveRaw;
+          clock.lastLineIdx = -1;
+        }
+
+        // Locate current LRC line & snap cleanly at [mm:ss.xx] line boundaries
+        let lineIdx = -1;
+        for (let i = 0; i < lines.length; i++) {
+          if (effectiveRaw >= lines[i].timeSec) lineIdx = i;
+          else break;
+        }
+        if (lineIdx !== clock.lastLineIdx && lineIdx >= 0) {
+          clock.heldWordTime = Math.max(effectiveRaw, lines[lineIdx].timeSec);
+          clock.lastLineIdx = lineIdx;
+        } else if (lineIdx < 0) {
+          clock.lastLineIdx = -1;
+        }
+
+        if (!isPlayingRef.current) {
+          setVadStatus('paused');
+        } else {
+          const regions = vocalRegionsRef.current;
+          const inRegion = regions.length > 0 ? isTimeInsideVocalRegions(rawNow, regions, 0.25) : true;
+          const vAnalyser = vocalAnalyserRef.current;
+          let vocalActive = inRegion;
+
+          if (vAnalyser) {
+            if (!freqBufRef.current || freqBufRef.current.length !== vAnalyser.frequencyBinCount) {
+              freqBufRef.current = new Uint8Array(new ArrayBuffer(vAnalyser.frequencyBinCount));
+            }
+            if (!timeBufRef.current || timeBufRef.current.length !== vAnalyser.fftSize) {
+              timeBufRef.current = new Uint8Array(new ArrayBuffer(vAnalyser.fftSize));
+            }
+            const frame = analyzeRealtimeVocalFrame(
+              vAnalyser,
+              sampleRateRef.current,
+              vocalSensRef.current,
+              vadTrackerRef.current,
+              freqBufRef.current,
+              timeBufRef.current,
+              true
+            );
+            if (!vadTrackerRef.current.isCorsBlocked) {
+              vocalActive =
+                frame.state === 'VOCAL_ACTIVE' &&
+                (regions.length === 0 || isTimeInsideVocalRegions(rawNow, regions, 0.35));
+            }
+          }
+
+          if (!vocalActive) {
+            // Silence or instrumental solo: hold word highlight steady without advancing
+            setVadStatus('instrumental');
+          } else {
+            setVadStatus('vocal');
+            const activeLine = lineIdx >= 0 ? lines[lineIdx] : null;
+            const lineMin = activeLine ? activeLine.timeSec : 0;
+            const lineMax = activeLine ? activeLine.endSec : effectiveRaw + 4;
+            if (clock.heldWordTime < lineMin) {
+              clock.heldWordTime = lineMin;
+            }
+            const target = Math.min(lineMax, Math.max(lineMin, effectiveRaw));
+            if (clock.heldWordTime < target) {
+              const gap = target - clock.heldWordTime;
+              const step = gap > 0.25 ? Math.min(gap, dt * 2.1) : Math.min(gap, dt * 1.15);
+              clock.heldWordTime = Math.min(target, clock.heldWordTime + step);
+            } else {
+              clock.heldWordTime = target;
+            }
+          }
+        }
+
+        clock.lastPerfMs = nowMs;
+        clock.lastRawTime = rawNow;
+        setRafTime(rawNow);
+        setWordClockTime(clock.heldWordTime);
       }
       rafId = requestAnimationFrame(tick);
     };
     tick();
     return () => cancelAnimationFrame(rafId);
-  }, [currentTime, deckExpanded, deckTab, getRawAudioTime]);
+  }, [currentTime, deckExpanded, deckTab, getRawAudioTime, isPlaying]);
 
   const effectiveTime = (deckExpanded && deckTab === 'lyrics' ? rafTime : currentTime) + lyricOffsetSec;
+  const effectiveWordTime = deckExpanded && deckTab === 'lyrics' ? wordClockTime : effectiveTime;
 
   const isFav = Boolean(currentTrack && vault?.favoriteTrackIds.includes(currentTrack.id));
 
@@ -754,7 +911,7 @@ export const MiniPlayer: React.FC = () => {
               </div>
 
               {/* Right Column: Time-Synced Lyrics / 10-Band EQ / Up Next Queue */}
-              <div className="lg:col-span-6 glass-panel rounded-3xl p-4 sm:p-6 flex flex-col min-h-[440px] lg:h-[520px] min-w-0">
+              <div className="lg:col-span-6 glass-panel rounded-3xl p-4 sm:p-6 flex flex-col min-h-[480px] lg:h-[590px] min-w-0">
                 <div className="grid grid-cols-3 gap-1.5 sm:gap-2 p-1 rounded-2xl bg-black/40 border border-white/10 mb-4 shrink-0">
                   <button
                     type="button"
@@ -788,11 +945,22 @@ export const MiniPlayer: React.FC = () => {
                 {/* TAB: 60FPS WORD-BY-WORD SYNCED LYRICS & TAP STUDIO */}
                 {deckTab === 'lyrics' && (
                   <div className="flex-1 flex flex-col min-h-0">
-                    {/* Sync Bar: Source + AI Auto-Sync + Fine-Tune Offset Controls + Word Sync Studio */}
+                    {/* Sync Bar: Vocal VAD Status + Fine-Tune Offset + Sensitivity Micro-Slider + Snap to Voice */}
                     <div className="space-y-2 mb-2.5 pb-2.5 border-b border-white/10">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-[11px] text-slate-400 truncate max-w-[210px]">
-                          {lyricsLoading ? 'Searching lyrics...' : lyricsSource || '60fps Cinema Vocal Sync'}
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="text-[11px] text-slate-400 truncate max-w-[155px]">
+                            {lyricsLoading ? 'Searching lyrics...' : lyricsSource || '60fps Vocal Sync'}
+                          </div>
+                          {vadStatus === 'instrumental' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F5B041]/15 border border-[#F5B041]/40 text-[10px] font-semibold text-[#F5B041] shrink-0">
+                              ♪ Instrumental / Pause
+                            </span>
+                          ) : vadStatus === 'vocal' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300 shrink-0">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> Vocal Active
+                            </span>
+                          ) : null}
                         </div>
                         <div className="flex flex-wrap items-center gap-1">
                           <button
@@ -838,6 +1006,139 @@ export const MiniPlayer: React.FC = () => {
                         </div>
                       </div>
 
+                      {/* Real-Time Vocal & Instrumental Mix Separator (Full Mix | Vocal Only | Instrumental Only) */}
+                      <div className="p-2 rounded-xl bg-black/45 border border-white/10 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div
+                            role="group"
+                            aria-label="Vocal and Instrumental Mix Mode"
+                            className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-black/60 border border-white/10 flex-1 min-w-[230px]"
+                          >
+                            {(
+                              [
+                                { id: 'full', label: 'Full Mix' },
+                                { id: 'vocal', label: 'Vocal Only' },
+                                { id: 'instrumental', label: 'Instrumental' },
+                              ] as Array<{ id: AudioMixMode; label: string }>
+                            ).map((opt) => {
+                              const active = mixMode === opt.id;
+                              const activeStyle =
+                                opt.id === 'vocal'
+                                  ? 'bg-[#10B981] text-slate-950 shadow-[0_0_14px_rgba(16,185,129,0.4)]'
+                                  : opt.id === 'instrumental'
+                                    ? 'bg-[#F5B041] text-slate-950 shadow-[0_0_14px_rgba(245,176,65,0.4)]'
+                                    : 'bg-[#00F0FF] text-slate-950 shadow-[0_0_14px_rgba(0,240,255,0.35)]';
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => {
+                                    SoundFX.click();
+                                    setMixMode(opt.id);
+                                  }}
+                                  className={`min-h-[44px] px-2 rounded-lg text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+                                    active ? activeStyle : 'text-slate-300 hover:text-white hover:bg-white/5'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                          <div className="flex items-center gap-2 flex-1 min-w-[180px]">
+                            <span className="text-[10px] font-semibold text-slate-300 whitespace-nowrap">
+                              Isolation Strength:
+                            </span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={1}
+                              aria-label="Vocal Isolation Strength"
+                              value={isolationStrength}
+                              onChange={(e) => setIsolationStrength(Number(e.target.value))}
+                              className="flex-1 min-w-[80px] accent-[#00F0FF] cursor-pointer"
+                            />
+                            <span className="text-[10px] font-mono text-[#00F0FF] w-8 text-right tabular-nums">
+                              {isolationStrength}%
+                            </span>
+                          </div>
+                          {separatorCorsBlocked && (
+                            <span
+                              title="External stream blocks Web Audio CORS routing; normal playback continues uninterrupted."
+                              className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-amber-300 whitespace-nowrap"
+                            >
+                              Offline / CORS-Enabled Tracks Only
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Vocal Sensitivity (Low / Auto / High) + Snap to Voice */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-black/40 border border-white/10">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[10px] font-semibold text-slate-300 whitespace-nowrap">
+                            Vocal Sensitivity:
+                          </span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={2}
+                            step={1}
+                            aria-label="Vocal Sensitivity"
+                            value={vocalSensitivity === 'low' ? 0 : vocalSensitivity === 'auto' ? 1 : 2}
+                            onChange={(e) => {
+                              const idx = Number(e.target.value);
+                              const nextSens: VocalSensitivity = idx === 0 ? 'low' : idx === 2 ? 'high' : 'auto';
+                              SoundFX.click();
+                              setVocalSensitivity(nextSens);
+                              if (currentTrack?.isLocal) {
+                                rescanTrackVocals(currentTrack, nextSens).then((res) => {
+                                  setVocalSyncMsg(res.message);
+                                  setTimeout(() => setVocalSyncMsg(''), 3500);
+                                });
+                              }
+                            }}
+                            className="w-16 sm:w-20 accent-[#00F0FF] cursor-pointer"
+                          />
+                          <span className="text-[10px] font-mono uppercase text-[#00F0FF] w-8">
+                            {vocalSensitivity}
+                          </span>
+                          {vocalRegions.length > 0 && (
+                            <span className="hidden sm:inline text-[10px] text-slate-400">
+                              · {vocalRegions.length} zones
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={rescanningVocals || vocalScanStatus === 'scanning'}
+                          onClick={async () => {
+                            if (!currentTrack) return;
+                            setRescanningVocals(true);
+                            try {
+                              const res = await rescanTrackVocals(currentTrack);
+                              vadTrackerRef.current = createAdaptiveVadTracker();
+                              const nowEff = getRawAudioTime() + lyricOffsetSec;
+                              vocalClockRef.current.heldWordTime = nowEff;
+                              vocalClockRef.current.lastLineIdx = -1;
+                              setWordClockTime(nowEff);
+                              setVocalSyncMsg(res.message);
+                              setTimeout(() => setVocalSyncMsg(''), 4500);
+                            } finally {
+                              setRescanningVocals(false);
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-[#00F0FF]/15 border border-[#00F0FF]/40 hover:bg-[#00F0FF]/25 text-[10px] font-bold text-[#00F0FF] flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                        >
+                          <Crosshair className={`w-3 h-3 ${rescanningVocals || vocalScanStatus === 'scanning' ? 'animate-spin' : ''}`} />
+                          {rescanningVocals || vocalScanStatus === 'scanning' ? 'Detecting Vocals...' : 'Snap to Voice'}
+                        </button>
+                      </div>
+
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <button
                           type="button"
@@ -868,9 +1169,9 @@ export const MiniPlayer: React.FC = () => {
                         </button>
                       </div>
 
-                      {aiSyncMsg && (
+                      {(aiSyncMsg || vocalSyncMsg) && (
                         <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-400/30 rounded-lg px-2.5 py-1.5">
-                          {aiSyncMsg}
+                          {vocalSyncMsg || aiSyncMsg}
                         </div>
                       )}
                     </div>
@@ -1015,7 +1316,7 @@ export const MiniPlayer: React.FC = () => {
                                 {!line.isSectionHeader && (
                                   <div className="flex flex-wrap gap-x-1.5 gap-y-1.5 leading-relaxed">
                                     {line.words.map((word, wIdx) => {
-                                      const fill = getWordFillProgress(word, effectiveTime);
+                                      const fill = getWordFillProgress(word, effectiveWordTime);
                                       const pct = Math.round(fill * 100);
                                       const isCurrentWord = fill > 0 && fill < 1;
                                       const isSungWord = fill >= 1;
@@ -1114,9 +1415,80 @@ export const MiniPlayer: React.FC = () => {
                   </div>
                 )}
 
-                {/* TAB: 10-BAND GRAPHIC EQUALIZER */}
+                {/* TAB: 10-BAND GRAPHIC EQUALIZER & VOCAL SEPARATOR */}
                 {deckTab === 'eq' && (
-                  <div className="flex-1 flex flex-col justify-between">
+                  <div className="flex-1 flex flex-col justify-between gap-3 overflow-y-auto pr-1">
+                    {/* Vocal & Instrumental Mix Separator in EQ Controls */}
+                    <div className="p-3 rounded-2xl bg-black/45 border border-white/10 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#00F0FF]">
+                          Real-Time Vocal &amp; Beat Separator
+                        </span>
+                        {separatorCorsBlocked && (
+                          <span
+                            title="External stream blocks Web Audio CORS routing; normal playback continues uninterrupted."
+                            className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-amber-300"
+                          >
+                            Offline / CORS-Enabled Tracks Only
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        role="group"
+                        aria-label="Equalizer Mix Separator Mode"
+                        className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-black/60 border border-white/10"
+                      >
+                        {(
+                          [
+                            { id: 'full', label: 'Full Mix' },
+                            { id: 'vocal', label: 'Vocal Only' },
+                            { id: 'instrumental', label: 'Instrumental Only' },
+                          ] as Array<{ id: AudioMixMode; label: string }>
+                        ).map((opt) => {
+                          const active = mixMode === opt.id;
+                          const activeStyle =
+                            opt.id === 'vocal'
+                              ? 'bg-[#10B981] text-slate-950'
+                              : opt.id === 'instrumental'
+                                ? 'bg-[#F5B041] text-slate-950'
+                                : 'bg-[#00F0FF] text-slate-950';
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => {
+                                SoundFX.click();
+                                setMixMode(opt.id);
+                              }}
+                              className={`min-h-[44px] px-2 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                                active ? activeStyle : 'text-slate-300 hover:text-white hover:bg-white/5'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-slate-300 whitespace-nowrap">
+                          Isolation Strength:
+                        </span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          aria-label="Equalizer Isolation Strength"
+                          value={isolationStrength}
+                          onChange={(e) => setIsolationStrength(Number(e.target.value))}
+                          className="flex-1 accent-[#00F0FF] cursor-pointer"
+                        />
+                        <span className="text-xs font-mono text-[#00F0FF] w-10 text-right tabular-nums">
+                          {isolationStrength}%
+                        </span>
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap gap-1.5">
                       {Object.keys(EQ_PRESETS).map((preset) => (
                         <button
@@ -1131,7 +1503,7 @@ export const MiniPlayer: React.FC = () => {
                         </button>
                       ))}
                     </div>
-                    <div className="grid grid-cols-5 sm:grid-cols-10 gap-2 py-4">
+                    <div className="grid grid-cols-5 sm:grid-cols-10 gap-2 py-2">
                       {EQ_FREQUENCIES.map((freq, idx) => (
                         <div key={freq} className="flex flex-col items-center gap-2">
                           <span className="text-[10px] font-mono text-[#00F0FF]">{eqBands[idx] > 0 ? `+${eqBands[idx]}` : eqBands[idx]}dB</span>
@@ -1142,7 +1514,7 @@ export const MiniPlayer: React.FC = () => {
                             step={1}
                             value={eqBands[idx]}
                             onChange={(e) => setEqBand(idx, Number(e.target.value))}
-                            className="h-28 accent-[#00F0FF] cursor-pointer"
+                            className="h-24 accent-[#00F0FF] cursor-pointer"
                             style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
                           />
                           <span className="text-[10px] font-mono text-slate-400">
@@ -1152,7 +1524,7 @@ export const MiniPlayer: React.FC = () => {
                       ))}
                     </div>
                     <p className="text-[11px] text-slate-400">
-                      Real-time Web Audio 10-Band BiquadFilter EQ with automatic CORS fallback for remote streams.
+                      Real-time Web Audio 10-Band EQ &amp; Mid/Side Vocal Separator with automatic CORS fallback for remote streams.
                     </p>
                   </div>
                 )}

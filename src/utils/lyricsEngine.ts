@@ -1,3 +1,5 @@
+import { VocalRegion } from '../types/vault';
+
 export interface TimedWord {
   text: string;
   startSec: number;
@@ -99,6 +101,41 @@ export function getWordVocalWeight(token: string): number {
   return Math.max(1.4, syllableUnits + breathPauseBonus);
 }
 
+function mapVocalOffsetToAudioTime(
+  offsetSec: number,
+  slices: VocalRegion[],
+  isEndBoundary = false
+): number {
+  if (slices.length === 0) return offsetSec;
+  let acc = 0;
+  for (let i = 0; i < slices.length; i++) {
+    const s = slices[i];
+    const len = Math.max(0.01, s.endSec - s.startSec);
+    if (isEndBoundary ? offsetSec <= acc + len + 0.0005 : offsetSec < acc + len - 0.0005) {
+      return s.startSec + Math.max(0, offsetSec - acc);
+    }
+    acc += len;
+  }
+  return slices[slices.length - 1].endSec;
+}
+
+function intersectRegionsWithWindow(
+  winStart: number,
+  winEnd: number,
+  regions?: VocalRegion[]
+): VocalRegion[] {
+  if (!regions || regions.length === 0) return [];
+  const out: VocalRegion[] = [];
+  for (const r of regions) {
+    const s = Math.max(winStart, r.startSec);
+    const e = Math.min(winEnd, r.endSec);
+    if (e - s >= 0.08) {
+      out.push({ startSec: s, endSec: e });
+    }
+  }
+  return out;
+}
+
 function distributeWordsOverWindow(text: string, startSec: number, endSec: number): TimedWord[] {
   const tokens = text
     .split(/\s+/)
@@ -122,6 +159,47 @@ function distributeWordsOverWindow(text: string, startSec: number, endSec: numbe
       text: token,
       startSec: wStart,
       endSec: Math.max(wStart + 0.09, wEnd),
+      indexInLine: idx,
+    };
+  });
+}
+
+export function distributeWordsInVocalRegions(
+  text: string,
+  winStart: number,
+  winEnd: number,
+  vocalRegions?: VocalRegion[]
+): TimedWord[] {
+  const slices = intersectRegionsWithWindow(winStart, winEnd, vocalRegions);
+  const activeTotal = slices.reduce((sum, s) => sum + (s.endSec - s.startSec), 0);
+  if (slices.length === 0 || activeTotal < 0.35) {
+    return distributeWordsOverWindow(text, winStart, winEnd);
+  }
+
+  const tokens = text
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return [];
+
+  const weights = tokens.map((w) => getWordVocalWeight(w));
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || tokens.length;
+
+  let vocalCursor = 0;
+  return tokens.map((token, idx) => {
+    const portion = (weights[idx] / totalWeight) * activeTotal;
+    const hasTailPause = idx < tokens.length - 1 && BREATH_PUNCT_RE.test(token);
+    const activePortion = hasTailPause ? portion * 0.84 : portion;
+    const wStart = mapVocalOffsetToAudioTime(vocalCursor, slices, false);
+    const wEndRaw =
+      idx === tokens.length - 1
+        ? slices[slices.length - 1].endSec
+        : mapVocalOffsetToAudioTime(vocalCursor + Math.max(0.08, activePortion), slices, true);
+    vocalCursor += portion;
+    return {
+      text: token,
+      startSec: wStart,
+      endSec: Math.max(wStart + 0.09, wEndRaw),
       indexInLine: idx,
     };
   });
@@ -183,10 +261,12 @@ function parseEnhancedWordTaggedLine(rawBody: string, lineStartSec: number, fall
 export function buildTimedLyricsTimeline(
   syncedLyrics: string,
   plainLyrics: string,
-  durationSec: number
+  durationSec: number,
+  vocalRegions?: VocalRegion[]
 ): TimedLyricLine[] {
   const safeDuration = Number.isFinite(durationSec) && durationSec > 10 ? durationSec : 180;
   const rawSynced = (syncedLyrics || '').trim();
+  const validRegions = (vocalRegions || []).filter((r) => r.endSec - r.startSec >= 0.25);
 
   if (rawSynced) {
     const rawLines = rawSynced.split(/\r?\n/);
@@ -234,7 +314,7 @@ export function buildTimedLyricsTimeline(
         }
 
         if (words.length === 0 && !isSectionHeader) {
-          words = distributeWordsOverWindow(cleanText || '♪', item.timeSec, endSec);
+          words = distributeWordsInVocalRegions(cleanText || '♪', item.timeSec, endSec, validRegions);
         }
 
         return {
@@ -249,7 +329,7 @@ export function buildTimedLyricsTimeline(
     }
   }
 
-  // Tier 3: Plain text smart distribution across track duration
+  // Tier 3: Plain text smart distribution strictly inside detected vocal regions (or track duration fallback)
   const rawPlain = (plainLyrics || syncedLyrics || '').trim();
   if (!rawPlain) return [];
 
@@ -268,6 +348,31 @@ export function buildTimedLyricsTimeline(
     return Math.max(4.5, vocalSum + 1.2);
   });
   const totalWeight = weights.reduce((a, b) => a + b, 0) || nonEmptyLines.length;
+
+  const totalVocalSpan = validRegions.reduce((sum, r) => sum + (r.endSec - r.startSec), 0);
+  if (validRegions.length > 0 && totalVocalSpan >= 6) {
+    let vocalCursor = 0;
+    return parsedParts.map((part, idx) => {
+      const segDur = (weights[idx] / totalWeight) * totalVocalSpan;
+      const start = mapVocalOffsetToAudioTime(vocalCursor, validRegions, false);
+      const end =
+        idx === parsedParts.length - 1
+          ? validRegions[validRegions.length - 1].endSec
+          : mapVocalOffsetToAudioTime(vocalCursor + segDur, validRegions, true);
+      vocalCursor += segDur;
+      const words = part.isSectionHeader
+        ? []
+        : distributeWordsInVocalRegions(part.cleanText, start, Math.max(start + 0.5, end), validRegions);
+      return {
+        timeSec: start,
+        endSec: Math.max(start + 0.5, end),
+        text: part.cleanText,
+        partTag: part.partTag,
+        isSectionHeader: part.isSectionHeader,
+        words,
+      };
+    });
+  }
 
   const introLead = Math.min(3, safeDuration * 0.03);
   const usableSpan = Math.max(15, safeDuration - introLead - 2);
@@ -392,16 +497,27 @@ export function analyzeAndRealignLyricsTiming(params: {
   plainLyrics: string;
   durationSec: number;
   aiGuidance?: AILyricTimingGuidance | null;
+  vocalRegions?: VocalRegion[];
 }): { wordSyncedLyrics: string; timingOffsetSec: number; summary: string } {
   const safeDuration = Number.isFinite(params.durationSec) && params.durationSec > 12 ? params.durationSec : 200;
   const g = params.aiGuidance || {};
+  const validRegions = (params.vocalRegions || []).filter((r) => r.endSec - r.startSec >= 0.25);
   const hasSyncedSource = /\[\d{1,2}:\d{2}/.test(params.syncedLyrics || '');
 
-  // If line-synced LRC already exists, refine word-level cadence within each line window & apply AI offset/pacing
+  // If line-synced LRC already exists, refine word-level cadence within each line window & vocal regions
   if (hasSyncedSource) {
-    const baseTimeline = buildTimedLyricsTimeline(params.syncedLyrics, params.plainLyrics, safeDuration);
+    const baseTimeline = buildTimedLyricsTimeline(
+      params.syncedLyrics,
+      params.plainLyrics,
+      safeDuration,
+      validRegions
+    );
     const pacing = Math.max(0.85, Math.min(1.15, Number(g.pacingMultiplier) || 1));
     const offset = Math.round(Math.max(-6, Math.min(6, Number(g.globalOffsetSec) || 0)) * 100) / 100;
+    const scaledRegions =
+      validRegions.length > 0
+        ? validRegions.map((r) => ({ startSec: r.startSec * pacing, endSec: r.endSec * pacing }))
+        : undefined;
 
     const lrcLines = baseTimeline
       .map((line) => {
@@ -411,7 +527,7 @@ export function analyzeAndRealignLyricsTiming(params: {
           const headerText = line.partTag ? `[${line.partTag}]` : line.text;
           return `[${formatLrcTimestamp(lineStart)}] ${headerText}`;
         }
-        const refinedWords = distributeWordsOverWindow(line.text, lineStart, lineEnd);
+        const refinedWords = distributeWordsInVocalRegions(line.text, lineStart, lineEnd, scaledRegions);
         const prefix = line.partTag ? `[${line.partTag}] ` : '';
         const wordChunk = refinedWords
           .map((w) => `<${formatLrcTimestamp(w.startSec)}>${w.text}`)
@@ -426,11 +542,11 @@ export function analyzeAndRealignLyricsTiming(params: {
       timingOffsetSec: offset,
       summary:
         g.summary ||
-        `Recalibrated ${baseTimeline.length} lines with syllable & vowel cadence pacing (${pacing.toFixed(2)}x).`,
+        `Recalibrated ${baseTimeline.length} lines${validRegions.length > 0 ? ` inside ${validRegions.length} vocal windows` : ''} (${pacing.toFixed(2)}x).`,
     };
   }
 
-  // Plain-text lyrics: calibrate intro lead, vocal syllable density (EN / አማርኛ / Afaan Oromo), & breath gaps
+  // Plain-text lyrics: map lines strictly inside detected vocal regions (300Hz-3400Hz), skipping intros & instrumental solos
   const sourcePlain = (params.plainLyrics || params.syncedLyrics || '').trim();
   if (!sourcePlain) {
     return { wordSyncedLyrics: '', timingOffsetSec: 0, summary: 'No lyrics text available to calibrate.' };
@@ -442,14 +558,6 @@ export function analyzeAndRealignLyricsTiming(params: {
     .filter(Boolean);
   const parsedParts = rawLines.map((l) => extractPartTag(l));
 
-  const introLead = Math.max(
-    1.5,
-    Math.min(safeDuration * 0.14, typeof g.introLeadSec === 'number' ? g.introLeadSec : Math.min(8, safeDuration * 0.05))
-  );
-  const outroMargin = Math.min(6, safeDuration * 0.04);
-  const breathGapRatio = Math.max(0.02, Math.min(0.18, Number(g.breathPauseRatio) || 0.07));
-  const usableSpan = Math.max(12, safeDuration - introLead - outroMargin);
-
   const weights = parsedParts.map((p) => {
     if (p.isSectionHeader) return 2.2;
     const toks = p.cleanText.split(/\s+/).filter(Boolean);
@@ -457,6 +565,49 @@ export function analyzeAndRealignLyricsTiming(params: {
     return Math.max(4.5, vocalSum + 1.5);
   });
   const totalWeight = weights.reduce((a, b) => a + b, 0) || parsedParts.length;
+  const offset = Math.round(Math.max(-6, Math.min(6, Number(g.globalOffsetSec) || 0)) * 100) / 100;
+
+  const totalVocalSpan = validRegions.reduce((sum, r) => sum + (r.endSec - r.startSec), 0);
+  if (validRegions.length > 0 && totalVocalSpan >= 6) {
+    let vocalCursor = 0;
+    const linesOut: string[] = [];
+
+    parsedParts.forEach((part, idx) => {
+      const segSpan = (weights[idx] / totalWeight) * totalVocalSpan;
+      const start = mapVocalOffsetToAudioTime(vocalCursor, validRegions, false);
+      const end =
+        idx === parsedParts.length - 1
+          ? validRegions[validRegions.length - 1].endSec
+          : mapVocalOffsetToAudioTime(vocalCursor + segSpan, validRegions, true);
+      vocalCursor += segSpan;
+
+      if (part.isSectionHeader) {
+        linesOut.push(`[${formatLrcTimestamp(start)}] [${part.partTag || part.cleanText}]`);
+        return;
+      }
+
+      const words = distributeWordsInVocalRegions(part.cleanText, start, Math.max(start + 0.45, end), validRegions);
+      const prefix = part.partTag ? `[${part.partTag}] ` : '';
+      const wordChunk = words.map((w) => `<${formatLrcTimestamp(w.startSec)}>${w.text}`).join(' ');
+      linesOut.push(`[${formatLrcTimestamp(start)}] ${prefix}${wordChunk}`);
+    });
+
+    return {
+      wordSyncedLyrics: linesOut.join('\n'),
+      timingOffsetSec: offset,
+      summary:
+        g.summary ||
+        `Mapped ${parsedParts.length} lyric lines strictly onto ${validRegions.length} detected vocal windows (${Math.round(totalVocalSpan)}s singing time).`,
+    };
+  }
+
+  const introLead = Math.max(
+    1.5,
+    Math.min(safeDuration * 0.14, typeof g.introLeadSec === 'number' ? g.introLeadSec : Math.min(8, safeDuration * 0.05))
+  );
+  const outroMargin = Math.min(6, safeDuration * 0.04);
+  const breathGapRatio = Math.max(0.02, Math.min(0.18, Number(g.breathPauseRatio) || 0.07));
+  const usableSpan = Math.max(12, safeDuration - introLead - outroMargin);
 
   let cursor = introLead;
   const linesOut: string[] = [];
@@ -479,7 +630,6 @@ export function analyzeAndRealignLyricsTiming(params: {
     linesOut.push(`[${formatLrcTimestamp(start)}] ${prefix}${wordChunk}`);
   });
 
-  const offset = Math.round(Math.max(-6, Math.min(6, Number(g.globalOffsetSec) || 0)) * 100) / 100;
   return {
     wordSyncedLyrics: linesOut.join('\n'),
     timingOffsetSec: offset,
@@ -488,4 +638,5 @@ export function analyzeAndRealignLyricsTiming(params: {
       `AI generated word-level timing across ${parsedParts.length} lines (${introLead.toFixed(1)}s intro lead, syllable & breath cadence).`,
   };
 }
+
 

@@ -210,6 +210,11 @@ export interface TrackItem {
   signature?: string;
 }
 
+export interface VocalRegion {
+  startSec: number;
+  endSec: number;
+}
+
 export interface OfflineLyricCacheEntry {
   signature: string;
   title: string;
@@ -218,6 +223,8 @@ export interface OfflineLyricCacheEntry {
   plainLyrics: string;
   wordSyncedLyrics?: string;
   timingOffsetSec?: number;
+  vocalRegions?: VocalRegion[];
+  vocalSensitivity?: 'low' | 'auto' | 'high';
   source: string;
   lang?: 'en' | 'am' | 'om' | 'mixed';
   updatedAt: string;
