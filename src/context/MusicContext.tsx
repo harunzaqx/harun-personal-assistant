@@ -31,6 +31,13 @@ import { autoFetchTrackThumbnail } from '../utils/musicArtwork';
 import { createDefaultFeaturesV6 } from '../data/seedData';
 import { safeJsonParse, sanitizeMediaUrl, sanitizePlainText } from '../utils/sanitize';
 import {
+  AudioCandidate,
+  buildEdgeRelayUrl,
+  prefetchNextAudioTrack,
+  resolveTrackAudioCandidates,
+  StreamStatusInfo,
+} from '../utils/streamingEngine';
+import {
   canAutoCloudUpload,
   DEFAULT_CLOUDINARY_FOLDER,
   resolveCloudConnectorConfig,
@@ -188,6 +195,8 @@ interface MusicContextValue {
   ) => Promise<string>;
   aiAutoSyncLyrics: (track?: TrackItem) => Promise<{ ok: boolean; message: string }>;
   aiSyncingLyrics: boolean;
+  streamStatus: StreamStatusInfo;
+  switchAudioMirror: () => Promise<void>;
 }
 
 const MusicContext = createContext<MusicContextValue | null>(null);
@@ -286,14 +295,46 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     safeStorageSet('harun_vocal_sensitivity', s);
   }, []);
 
+  const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
+  const usingFallbackAudioRef = useRef(false);
+  const streamCandidatesRef = useRef<AudioCandidate[]>([]);
+  const streamCandidateIdxRef = useRef(0);
+  const playSeqRef = useRef(0);
+  const prefetchedForTrackIdRef = useRef('');
+  const pendingResumeTimeRef = useRef<number | null>(null);
+  const isPlayingRef = useRef(false);
+  const watchdogRef = useRef<{ lastTime: number; lastAdvanceAt: number }>({
+    lastTime: 0,
+    lastAdvanceAt: Date.now(),
+  });
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const repeatModeRef = useRef<'off' | 'all' | 'one'>('off');
+  const queueRef = useRef<TrackItem[]>([]);
+  const currentIndexRef = useRef(0);
+  const sleepTimerMinRef = useRef<number | null>(null);
+  const mutedRef = useRef(false);
+  const volumeRef = useRef(0.85);
+  const playbackRateRef = useRef(1);
+
+  const [streamStatus, setStreamStatus] = useState<StreamStatusInfo>({
+    tier: 1,
+    tierLabel: 'Tier 1: Ready',
+    latencyMs: 0,
+    corsMode: 'cors',
+  });
+
   const timedLyrics = useMemo(() => {
     const dur = duration || currentTrack?.duration || 180;
     return buildTimedLyricsTimeline(rawSyncedLyrics, plainLyrics, dur, vocalRegions);
   }, [currentTrack?.duration, duration, plainLyrics, rawSyncedLyrics, vocalRegions]);
 
-  const getRawAudioTime = useCallback(() => {
-    return audioRef.current?.currentTime || 0;
+  const getActiveAudioEl = useCallback((): HTMLAudioElement | null => {
+    return usingFallbackAudioRef.current ? fallbackAudioRef.current : audioRef.current;
   }, []);
+
+  const getRawAudioTime = useCallback(() => {
+    return getActiveAudioEl()?.currentTime || 0;
+  }, [getActiveAudioEl]);
 
   const refreshOfflineLibrary = useCallback(async () => {
     setOfflineLoading(true);
@@ -437,89 +478,355 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, []);
 
-  // Initialize single <audio> element + coordinate global audio focus
+  useEffect(() => {
+    repeatModeRef.current = repeatMode;
+  }, [repeatMode]);
+
+  useEffect(() => {
+    queueRef.current = queue;
+    currentIndexRef.current = currentIndex;
+  }, [currentIndex, queue]);
+
+  useEffect(() => {
+    sleepTimerMinRef.current = sleepTimerMin;
+  }, [sleepTimerMin]);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+    volumeRef.current = volume;
+    playbackRateRef.current = playbackRate;
+  }, [muted, playbackRate, volume]);
+
+  const activateCandidateOnAudio = useCallback(
+    (
+      candidate: AudioCandidate,
+      resumeAtSec: number,
+      useSyntheticFallbackEl: boolean,
+      noticeText?: string
+    ) => {
+      const primaryEl = audioRef.current;
+      const fallbackEl = fallbackAudioRef.current;
+      if (!primaryEl || !fallbackEl) return;
+
+      usingFallbackAudioRef.current = useSyntheticFallbackEl;
+      const targetEl = useSyntheticFallbackEl ? fallbackEl : primaryEl;
+      const otherEl = useSyntheticFallbackEl ? primaryEl : fallbackEl;
+
+      try {
+        otherEl.pause();
+        otherEl.removeAttribute('src');
+        otherEl.load();
+      } catch {
+        // ignore cleanup
+      }
+
+      if (useSyntheticFallbackEl) {
+        targetEl.removeAttribute('crossorigin');
+        setSeparatorCorsBlocked(true);
+      } else if (candidate.preferCors || candidate.url.startsWith('blob:') || candidate.url.startsWith('/api/')) {
+        targetEl.crossOrigin = 'anonymous';
+        setSeparatorCorsBlocked(false);
+      } else {
+        targetEl.removeAttribute('crossorigin');
+      }
+
+      pendingResumeTimeRef.current = resumeAtSec > 0.3 ? resumeAtSec : null;
+      watchdogRef.current = { lastTime: resumeAtSec, lastAdvanceAt: Date.now() };
+      corsZeroStreakRef.current = 0;
+
+      targetEl.src = candidate.url;
+      targetEl.playbackRate = playbackRateRef.current;
+      targetEl.volume = mutedRef.current ? 0 : volumeRef.current;
+      targetEl.load();
+      targetEl.play().catch(() => {});
+
+      setStreamStatus({
+        tier: candidate.tier,
+        tierLabel: candidate.tierLabel,
+        latencyMs: candidate.latencyMs,
+        corsMode: useSyntheticFallbackEl ? 'synthetic' : candidate.tier === 4 ? 'relay' : 'cors',
+        mirrorHost: candidate.mirrorHost,
+        ...(noticeText ? { notice: noticeText } : {}),
+      });
+      if (noticeText) {
+        if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = setTimeout(() => {
+          setStreamStatus((prev) => ({ ...prev, notice: undefined }));
+        }, 4500);
+      }
+    },
+    []
+  );
+
+  const rotateAudioMirror = useCallback(
+    (reasonNotice = 'Switched to faster mirror') => {
+      const candidates = streamCandidatesRef.current;
+      const activeEl = usingFallbackAudioRef.current ? fallbackAudioRef.current : audioRef.current;
+      const resumeAt = activeEl?.currentTime || 0;
+      const tr = currentTrackRef.current;
+      if (!tr) return;
+
+      const nextIdx = streamCandidateIdxRef.current + 1;
+      if (nextIdx < candidates.length) {
+        streamCandidateIdxRef.current = nextIdx;
+        activateCandidateOnAudio(candidates[nextIdx], resumeAt, false, reasonNotice);
+        return;
+      }
+
+      // If all CORS/relay candidates exhausted, fall back cleanly to non-CORS playback element so audio never silences
+      if (!usingFallbackAudioRef.current && candidates.length > 0 && !tr.isLocal) {
+        const directCand = candidates.find((c) => !c.url.startsWith('/api/stream')) || candidates[0];
+        activateCandidateOnAudio(
+          {
+            ...directCand,
+            tier: 5,
+            tierLabel: 'Tier 5: Clean Audio Fallback',
+            preferCors: false,
+          },
+          resumeAt,
+          true,
+          'Switched to clean stream mode'
+        );
+        return;
+      }
+
+      // Final emergency relay attempt if not already tried
+      if (tr.streamUrl && !tr.streamUrl.startsWith('blob:') && !activeEl?.src.includes('/api/stream')) {
+        const relayUrl = buildEdgeRelayUrl(tr.streamUrl);
+        if (relayUrl) {
+          activateCandidateOnAudio(
+            {
+              url: relayUrl,
+              tier: 4,
+              tierLabel: 'Tier 4: Edge CORS Relay',
+              latencyMs: 280,
+              preferCors: true,
+              mirrorHost: 'edge-relay',
+            },
+            resumeAt,
+            false,
+            reasonNotice
+          );
+          return;
+        }
+      }
+
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+    },
+    [activateCandidateOnAudio]
+  );
+
+  // Initialize dual coordinated <audio> elements (CORS/WebAudio primary + clean non-CORS fallback)
   useEffect(() => {
     const audio = new Audio();
     audio.preload = 'auto';
+    audio.crossOrigin = 'anonymous';
     audioRef.current = audio;
 
-    const onTime = () => {
-      setCurrentTime(audio.currentTime || 0);
-      const va = vocalAnalyserRef.current;
+    const fallbackAudio = new Audio();
+    fallbackAudio.preload = 'auto';
+    fallbackAudioRef.current = fallbackAudio;
+
+    let lastMediaPosSync = 0;
+
+    const handleTimeUpdate = (el: HTMLAudioElement, isFallback: boolean) => {
+      if (usingFallbackAudioRef.current !== isFallback) return;
+      const cur = el.currentTime || 0;
+      setCurrentTime(cur);
+      if (Math.abs(cur - watchdogRef.current.lastTime) > 0.05) {
+        watchdogRef.current.lastTime = cur;
+        watchdogRef.current.lastAdvanceAt = Date.now();
+      }
+
+      const dur = Number.isFinite(el.duration) ? el.duration : 0;
       const tr = currentTrackRef.current;
-      if (va && !audio.paused && tr && !tr.isLocal && !tr.streamUrl.startsWith('blob:')) {
-        if (!corsProbeBufRef.current || corsProbeBufRef.current.length !== va.frequencyBinCount) {
-          corsProbeBufRef.current = new Uint8Array(new ArrayBuffer(va.frequencyBinCount));
+
+      // Update MediaSession timeline position (~1s throttle)
+      const now = Date.now();
+      if (
+        'mediaSession' in navigator &&
+        typeof navigator.mediaSession.setPositionState === 'function' &&
+        dur > 0 &&
+        now - lastMediaPosSync > 1000
+      ) {
+        lastMediaPosSync = now;
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: dur,
+            playbackRate: el.playbackRate || 1,
+            position: Math.min(dur, cur),
+          });
+        } catch {
+          // ignore unsupported platforms
         }
-        va.getByteFrequencyData(corsProbeBufRef.current);
-        let peak = 0;
-        for (let i = 0; i < corsProbeBufRef.current.length; i += 8) {
-          if (corsProbeBufRef.current[i] > peak) {
-            peak = corsProbeBufRef.current[i];
-            break;
+      }
+
+      // 15-second pre-fetch next track cleanly before current ends
+      if (tr && dur > 20 && dur - cur <= 15 && prefetchedForTrackIdRef.current !== tr.id) {
+        prefetchedForTrackIdRef.current = tr.id;
+        const q = queueRef.current;
+        if (q.length > 1) {
+          const nextIdx = (currentIndexRef.current + 1) % q.length;
+          if (nextIdx !== currentIndexRef.current || repeatModeRef.current === 'all') {
+            prefetchNextAudioTrack(q[nextIdx]).catch(() => {});
           }
         }
-        if (peak === 0) {
-          corsZeroStreakRef.current += 1;
-          if (corsZeroStreakRef.current >= 4) {
-            setSeparatorCorsBlocked(true);
+      }
+
+      // Probe WebAudio AnalyserNode for CORS zero-tainting on primary element
+      if (!isFallback) {
+        const va = vocalAnalyserRef.current;
+        if (va && !el.paused && tr && !tr.isLocal && !tr.streamUrl.startsWith('blob:')) {
+          if (!corsProbeBufRef.current || corsProbeBufRef.current.length !== va.frequencyBinCount) {
+            corsProbeBufRef.current = new Uint8Array(new ArrayBuffer(va.frequencyBinCount));
           }
-        } else {
-          corsZeroStreakRef.current = 0;
-          setSeparatorCorsBlocked(false);
+          va.getByteFrequencyData(corsProbeBufRef.current);
+          let peak = 0;
+          for (let i = 0; i < corsProbeBufRef.current.length; i += 8) {
+            if (corsProbeBufRef.current[i] > peak) {
+              peak = corsProbeBufRef.current[i];
+              break;
+            }
+          }
+          if (peak === 0) {
+            corsZeroStreakRef.current += 1;
+            if (corsZeroStreakRef.current >= 4) {
+              setSeparatorCorsBlocked(true);
+              // If primary stream was direct external and tainted WebAudio, upgrade through Edge Relay preserving timestamp
+              const currentSrc = el.src || '';
+              if (
+                corsZeroStreakRef.current === 4 &&
+                currentSrc.startsWith('http') &&
+                !currentSrc.includes('/api/stream') &&
+                !currentSrc.includes('/api/media/')
+              ) {
+                const relayUrl = buildEdgeRelayUrl(currentSrc);
+                if (relayUrl) {
+                  activateCandidateOnAudio(
+                    {
+                      url: relayUrl,
+                      tier: 4,
+                      tierLabel: 'Tier 4: Edge CORS Relay',
+                      latencyMs: 240,
+                      preferCors: true,
+                      mirrorHost: 'edge-relay',
+                    },
+                    cur,
+                    false,
+                    'Enabled EQ & Vocal Relay'
+                  );
+                }
+              }
+            }
+          } else {
+            corsZeroStreakRef.current = 0;
+            setSeparatorCorsBlocked(false);
+          }
         }
       }
     };
-    const onMeta = () => {
-      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+
+    const handleLoadedMeta = (el: HTMLAudioElement, isFallback: boolean) => {
+      if (usingFallbackAudioRef.current !== isFallback) return;
+      const dur = Number.isFinite(el.duration) ? el.duration : 0;
       setDuration(dur);
+      if (pendingResumeTimeRef.current !== null && pendingResumeTimeRef.current > 0.3) {
+        const targetPos = Math.min(dur > 1 ? dur - 0.5 : pendingResumeTimeRef.current, pendingResumeTimeRef.current);
+        pendingResumeTimeRef.current = null;
+        try {
+          el.currentTime = Math.max(0, targetPos);
+        } catch {
+          // ignore seek before ready
+        }
+      }
       const tr = currentTrackRef.current;
       if (tr?.isLocal && dur > 0 && (!tr.duration || Math.abs(tr.duration - dur) > 2)) {
         updateAudioDurationInIDB(tr.id, dur).catch(() => {});
         setLocalTracks((prev) => prev.map((x) => (x.id === tr.id ? { ...x, duration: Math.round(dur) } : x)));
       }
     };
-    const onPlay = () => {
+
+    const handlePlay = (isFallback: boolean) => {
+      if (usingFallbackAudioRef.current !== isFallback) return;
       requestAudioFocus('music');
+      isPlayingRef.current = true;
       setIsPlaying(true);
-    };
-    const onPause = () => setIsPlaying(false);
-    const onErr = () => {
-      const src = audio.src;
-      if (src && !src.includes('/api/media/stream-proxy') && !src.startsWith('blob:') && src.startsWith('http')) {
-        const resumeAt = audio.currentTime || 0;
-        audio.src = `/api/media/stream-proxy?url=${encodeURIComponent(src)}`;
-        audio.currentTime = resumeAt;
-        audio.play().catch(() => setIsPlaying(false));
-      } else {
-        setIsPlaying(false);
+      watchdogRef.current.lastAdvanceAt = Date.now();
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.playbackState = 'playing';
       }
     };
 
-    audio.addEventListener('timeupdate', onTime);
-    audio.addEventListener('loadedmetadata', onMeta);
-    audio.addEventListener('durationchange', onMeta);
-    audio.addEventListener('play', onPlay);
-    audio.addEventListener('pause', onPause);
-    audio.addEventListener('error', onErr);
+    const handlePause = (isFallback: boolean) => {
+      if (usingFallbackAudioRef.current !== isFallback) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.playbackState = 'paused';
+      }
+    };
+
+    const handleStallOrError = (el: HTMLAudioElement, isFallback: boolean) => {
+      if (usingFallbackAudioRef.current !== isFallback) return;
+      if (!el.getAttribute('src')) return;
+      rotateAudioMirror('Switched to faster mirror');
+    };
+
+    const bind = (el: HTMLAudioElement, isFallback: boolean) => {
+      const onT = () => handleTimeUpdate(el, isFallback);
+      const onM = () => handleLoadedMeta(el, isFallback);
+      const onP = () => handlePlay(isFallback);
+      const onPa = () => handlePause(isFallback);
+      const onEr = () => handleStallOrError(el, isFallback);
+      el.addEventListener('timeupdate', onT);
+      el.addEventListener('loadedmetadata', onM);
+      el.addEventListener('durationchange', onM);
+      el.addEventListener('play', onP);
+      el.addEventListener('pause', onPa);
+      el.addEventListener('error', onEr);
+      return () => {
+        el.removeEventListener('timeupdate', onT);
+        el.removeEventListener('loadedmetadata', onM);
+        el.removeEventListener('durationchange', onM);
+        el.removeEventListener('play', onP);
+        el.removeEventListener('pause', onPa);
+        el.removeEventListener('error', onEr);
+      };
+    };
+
+    const unbindPrimary = bind(audio, false);
+    const unbindFallback = bind(fallbackAudio, true);
+
+    // 6-second anti-freeze playback watchdog
+    const watchdogInterval = setInterval(() => {
+      if (!isPlayingRef.current) return;
+      const activeEl = usingFallbackAudioRef.current ? fallbackAudioRef.current : audioRef.current;
+      if (!activeEl || activeEl.paused || activeEl.ended || !activeEl.getAttribute('src')) return;
+      const elapsed = Date.now() - watchdogRef.current.lastAdvanceAt;
+      if (elapsed >= 6000 && activeEl.readyState < 3) {
+        watchdogRef.current.lastAdvanceAt = Date.now();
+        rotateAudioMirror('Switched to faster mirror');
+      }
+    }, 1500);
 
     const unsubscribeFocus = subscribeAudioFocus('music', () => {
       if (!audio.paused) audio.pause();
+      if (!fallbackAudio.paused) fallbackAudio.pause();
     });
 
     return () => {
+      clearInterval(watchdogInterval);
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
       unsubscribeFocus();
       audio.pause();
-      audio.removeEventListener('timeupdate', onTime);
-      audio.removeEventListener('loadedmetadata', onMeta);
-      audio.removeEventListener('durationchange', onMeta);
-      audio.removeEventListener('play', onPlay);
-      audio.removeEventListener('pause', onPause);
-      audio.removeEventListener('error', onErr);
+      fallbackAudio.pause();
+      unbindPrimary();
+      unbindFallback();
       separatorRef.current?.dispose();
       separatorRef.current = null;
     };
-  }, []);
+  }, [activateCandidateOnAudio, rotateAudioMirror]);
 
   // Connect Web Audio 10-Band EQ + Pre-Separator Vocal Analyser + Real-Time Separator safely (never breaks playback on CORS)
   const ensureAudioGraph = useCallback(() => {
@@ -1585,15 +1892,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const loadAndPlay = useCallback(
-    (track: TrackItem) => {
-      const audio = audioRef.current;
-      if (!audio) return;
+    async (track: TrackItem) => {
+      const primaryAudio = audioRef.current;
+      if (!primaryAudio) return;
+
+      const seq = ++playSeqRef.current;
+      prefetchedForTrackIdRef.current = '';
       requestAudioFocus('music');
       ensureAudioGraph();
-      audio.src = track.streamUrl;
-      audio.playbackRate = playbackRate;
-      audio.volume = muted ? 0 : volume;
-      audio.play().catch(() => {});
       fetchLyricsForTrack(track);
 
       const sig = track.signature || getOfflineTrackSignature(track.artist, track.title);
@@ -1615,9 +1921,55 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           // ignore MediaSession errors on unsupported platforms
         }
       }
+
+      setStreamStatus({
+        tier: track.isLocal ? 1 : 2,
+        tierLabel: track.isLocal ? 'Tier 1: Offline Vault' : 'Connecting best mirror...',
+        latencyMs: 0,
+        corsMode: 'cors',
+      });
+
+      const candidates = await resolveTrackAudioCandidates(track);
+      if (seq !== playSeqRef.current) return;
+
+      const fallbackCandidates: AudioCandidate[] =
+        candidates.length > 0
+          ? candidates
+          : [
+              {
+                url: track.streamUrl,
+                tier: 1,
+                tierLabel: track.isLocal ? 'Tier 1: Offline Vault' : 'Tier 1: Direct Stream',
+                latencyMs: 120,
+                preferCors: true,
+              },
+            ];
+
+      streamCandidatesRef.current = fallbackCandidates;
+      streamCandidateIdxRef.current = 0;
+      activateCandidateOnAudio(fallbackCandidates[0], 0, false);
     },
-    [ensureAudioGraph, fetchLyricsForTrack, muted, playbackRate, refreshTrackArtwork, vault?.entertainment?.trackArtworks, volume]
+    [
+      activateCandidateOnAudio,
+      ensureAudioGraph,
+      fetchLyricsForTrack,
+      refreshTrackArtwork,
+      vault?.entertainment?.trackArtworks,
+    ]
   );
+
+  const switchAudioMirror = useCallback(async () => {
+    const tr = currentTrackRef.current;
+    if (!tr) return;
+    SoundFX.click();
+    if (streamCandidatesRef.current.length <= 1 && !tr.isLocal) {
+      const fresh = await resolveTrackAudioCandidates(tr);
+      if (fresh.length > 0) {
+        streamCandidatesRef.current = fresh;
+      }
+    }
+    rotateAudioMirror('Switched mirror manually');
+  }, [rotateAudioMirror]);
 
   const nextTrack = useCallback(() => {
     if (queue.length === 0) return;
@@ -1656,24 +2008,34 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [currentIndex, loadAndPlay, queue]);
 
   useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    const onEnded = () => {
+    const a1 = audioRef.current;
+    const a2 = fallbackAudioRef.current;
+    if (!a1 || !a2) return;
+    const onEnded = (isFallback: boolean) => {
+      if (usingFallbackAudioRef.current !== isFallback) return;
       if (sleepTimerMin === 0) {
         setSleepTimerMin(null);
+        isPlayingRef.current = false;
         setIsPlaying(false);
         return;
       }
       nextTrack();
     };
-    audio.addEventListener('ended', onEnded);
-    return () => audio.removeEventListener('ended', onEnded);
+    const e1 = () => onEnded(false);
+    const e2 = () => onEnded(true);
+    a1.addEventListener('ended', e1);
+    a2.addEventListener('ended', e2);
+    return () => {
+      a1.removeEventListener('ended', e1);
+      a2.removeEventListener('ended', e2);
+    };
   }, [nextTrack, sleepTimerMin]);
 
   useEffect(() => {
     if (sleepTimerMin === null || sleepTimerMin <= 0) return;
     const t = setTimeout(() => {
       audioRef.current?.pause();
+      fallbackAudioRef.current?.pause();
       setSleepTimerMin(null);
     }, sleepTimerMin * 60 * 1000);
     return () => clearTimeout(t);
@@ -1681,11 +2043,29 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
+    const active = () => (usingFallbackAudioRef.current ? fallbackAudioRef.current : audioRef.current);
     try {
-      navigator.mediaSession.setActionHandler('play', () => audioRef.current?.play().catch(() => {}));
-      navigator.mediaSession.setActionHandler('pause', () => audioRef.current?.pause());
+      navigator.mediaSession.setActionHandler('play', () => active()?.play().catch(() => {}));
+      navigator.mediaSession.setActionHandler('pause', () => active()?.pause());
       navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
       navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
+      navigator.mediaSession.setActionHandler('seekbackward', (details) => {
+        const el = active();
+        if (!el) return;
+        const offset = details?.seekOffset ?? 10;
+        el.currentTime = Math.max(0, (el.currentTime || 0) - offset);
+      });
+      navigator.mediaSession.setActionHandler('seekforward', (details) => {
+        const el = active();
+        if (!el) return;
+        const offset = details?.seekOffset ?? 10;
+        el.currentTime = Math.min(el.duration || 9999, (el.currentTime || 0) + offset);
+      });
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        const el = active();
+        if (!el || typeof details?.seekTime !== 'number') return;
+        el.currentTime = Math.max(0, Math.min(el.duration || details.seekTime, details.seekTime));
+      });
     } catch {
       // ignore unsupported handlers
     }
@@ -1753,36 +2133,46 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const togglePlayPause = useCallback(() => {
-    const audio = audioRef.current;
+    const audio = getActiveAudioEl();
     if (!audio || !currentTrack) return;
     SoundFX.click();
-    ensureAudioGraph();
+    if (!usingFallbackAudioRef.current) {
+      ensureAudioGraph();
+    }
     if (audio.paused) {
       requestAudioFocus('music');
       audio.play().catch(() => {});
     } else {
       audio.pause();
     }
-  }, [currentTrack, ensureAudioGraph]);
+  }, [currentTrack, ensureAudioGraph, getActiveAudioEl]);
 
-  const seekTo = useCallback((sec: number) => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.currentTime = Math.max(0, Math.min(sec, audio.duration || sec));
-    setCurrentTime(audio.currentTime);
-  }, []);
+  const seekTo = useCallback(
+    (sec: number) => {
+      const audio = getActiveAudioEl();
+      if (!audio) return;
+      audio.currentTime = Math.max(0, Math.min(sec, audio.duration || sec));
+      setCurrentTime(audio.currentTime);
+    },
+    [getActiveAudioEl]
+  );
 
-  const skipBy = useCallback((deltaSec: number) => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    SoundFX.click();
-    audio.currentTime = Math.max(0, Math.min((audio.currentTime || 0) + deltaSec, audio.duration || 9999));
-  }, []);
+  const skipBy = useCallback(
+    (deltaSec: number) => {
+      const audio = getActiveAudioEl();
+      if (!audio) return;
+      SoundFX.click();
+      audio.currentTime = Math.max(0, Math.min((audio.currentTime || 0) + deltaSec, audio.duration || 9999));
+    },
+    [getActiveAudioEl]
+  );
 
   const setVolume = useCallback(
     (v: number) => {
       setVolumeState(v);
-      if (audioRef.current) audioRef.current.volume = muted ? 0 : v;
+      const targetVol = muted ? 0 : v;
+      if (audioRef.current) audioRef.current.volume = targetVol;
+      if (fallbackAudioRef.current) fallbackAudioRef.current.volume = targetVol;
     },
     [muted]
   );
@@ -1790,7 +2180,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const toggleMute = useCallback(() => {
     setMuted((m) => {
       const next = !m;
-      if (audioRef.current) audioRef.current.volume = next ? 0 : volume;
+      const targetVol = next ? 0 : volume;
+      if (audioRef.current) audioRef.current.volume = targetVol;
+      if (fallbackAudioRef.current) fallbackAudioRef.current.volume = targetVol;
       return next;
     });
   }, [volume]);
@@ -1798,6 +2190,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const setPlaybackRate = useCallback((r: number) => {
     setPlaybackRateState(r);
     if (audioRef.current) audioRef.current.playbackRate = r;
+    if (fallbackAudioRef.current) fallbackAudioRef.current.playbackRate = r;
   }, []);
 
   const setEqBand = useCallback((index: number, db: number) => {
@@ -1950,6 +2343,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         refreshTrackArtwork,
         aiAutoSyncLyrics,
         aiSyncingLyrics,
+        streamStatus,
+        switchAudioMirror,
       }}
     >
       {children}

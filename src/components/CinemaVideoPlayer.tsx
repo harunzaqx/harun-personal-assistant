@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
 import {
   Bookmark,
   Camera,
@@ -7,6 +8,7 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  RefreshCw,
   Repeat,
   Subtitles,
   Sun,
@@ -19,17 +21,36 @@ import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinato
 import { safeStorageGet, safeStorageSet } from '../utils/safeWeb';
 import { createDefaultFeaturesV6 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
+import { buildEdgeRelayUrl, resolveCinemaVideoPlan, VideoCandidate } from '../utils/streamingEngine';
 
 interface CinemaVideoPlayerProps {
   src: string;
   title: string;
   poster?: string;
+  fallbackEmbedUrl?: string;
 }
 
-export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title, poster }) => {
+export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
+  src,
+  title,
+  poster,
+  fallbackEmbedUrl,
+}) => {
   const { vault, updateVault, registerBackHandler, unregisterBackHandler } = useVault();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+
+  const [candidates, setCandidates] = useState<VideoCandidate[]>([]);
+  const [candIdx, setCandIdx] = useState(0);
+  const [mirrorNotice, setMirrorNotice] = useState('');
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSeekRef = useRef<number | null>(null);
+  const watchdogRef = useRef<{ lastTime: number; lastAdvanceAt: number }>({
+    lastTime: 0,
+    lastAdvanceAt: Date.now(),
+  });
+  const playingRef = useRef(false);
 
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -50,6 +71,19 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' }>({ time: 0, side: 'left' });
   const subInputRef = useRef<HTMLInputElement | null>(null);
 
+  const activeCandidate: VideoCandidate = useMemo(() => {
+    if (candidates[candIdx]) return candidates[candIdx];
+    return {
+      url: src,
+      tier: 1,
+      tierLabel: 'Tier 1: Resolving...',
+      latencyMs: 0,
+      isHls: false,
+    };
+  }, [candIdx, candidates, src]);
+
+  const activeUrl = activeCandidate.url || src;
+
   const getInitialCorsMode = (url: string): 'anonymous' | undefined => {
     if (!url) return undefined;
     if (
@@ -61,11 +95,143 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
     }
     return undefined;
   };
-  const [corsMode, setCorsMode] = useState<'anonymous' | undefined>(() => getInitialCorsMode(src));
+  const [corsMode, setCorsMode] = useState<'anonymous' | undefined>(() => getInitialCorsMode(activeUrl));
 
   useEffect(() => {
-    setCorsMode(getInitialCorsMode(src));
-  }, [src]);
+    setCorsMode(getInitialCorsMode(activeUrl));
+  }, [activeUrl]);
+
+  // Resolve 5-tier video playback plan when source changes
+  useEffect(() => {
+    let cancelled = false;
+    setMirrorNotice('');
+    setCandIdx(0);
+    const saved = safeStorageGet(`vid_pos_${src}`);
+    pendingSeekRef.current = saved ? Number(saved) || null : null;
+
+    resolveCinemaVideoPlan(src, fallbackEmbedUrl).then((plan) => {
+      if (cancelled) return;
+      if (plan.candidates.length > 0) {
+        setCandidates(plan.candidates);
+      } else {
+        setCandidates([
+          {
+            url: src,
+            tier: 1,
+            tierLabel: 'Tier 1: Direct Stream',
+            latencyMs: 120,
+            isHls: false,
+          },
+        ]);
+      }
+      setCandIdx(0);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [fallbackEmbedUrl, src]);
+
+  const flashMirrorNotice = useCallback((msg: string) => {
+    setMirrorNotice(msg);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => setMirrorNotice(''), 4500);
+  }, []);
+
+  const rotateVideoMirror = useCallback(
+    (reason = 'Switched to faster mirror') => {
+      const curTime = videoRef.current?.currentTime || 0;
+      if (curTime > 0.5) pendingSeekRef.current = curTime;
+
+      setCandIdx((prev) => {
+        const next = prev + 1;
+        if (next < candidates.length) {
+          flashMirrorNotice(reason);
+          return next;
+        }
+        // Append Edge Relay if current URL wasn't already relayed or embedded
+        const curCand = candidates[prev];
+        if (
+          curCand &&
+          !curCand.isEmbed &&
+          !curCand.isHls &&
+          curCand.url.startsWith('http') &&
+          !curCand.url.includes('/api/stream')
+        ) {
+          const relayUrl = buildEdgeRelayUrl(curCand.url);
+          if (relayUrl && !candidates.some((c) => c.url === relayUrl)) {
+            setCandidates((list) => [
+              ...list,
+              {
+                url: relayUrl,
+                tier: 4,
+                tierLabel: 'Tier 4: Edge CORS Relay',
+                latencyMs: 260,
+                isHls: false,
+                mirrorHost: 'edge-relay',
+              },
+            ]);
+            flashMirrorNotice('Routed through Edge Relay');
+            return prev + 1;
+          }
+        }
+        return prev;
+      });
+    },
+    [candidates, flashMirrorNotice]
+  );
+
+  // Attach HLS.js or direct video element src for the active candidate
+  useEffect(() => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    const v = videoRef.current;
+    if (!v || activeCandidate.isEmbed || !activeUrl) return;
+
+    watchdogRef.current = { lastTime: pendingSeekRef.current || 0, lastAdvanceAt: Date.now() };
+
+    if (activeCandidate.isHls) {
+      if (Hls.isSupported()) {
+        const hls = new Hls({
+          lowLatencyMode: false,
+          enableWorker: true,
+        });
+        hlsRef.current = hls;
+        hls.loadSource(activeUrl);
+        hls.attachMedia(v);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (pendingSeekRef.current && pendingSeekRef.current > 0.5) {
+            v.currentTime = pendingSeekRef.current;
+            pendingSeekRef.current = null;
+          }
+          v.play().catch(() => {});
+        });
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (data.fatal) {
+            hls.destroy();
+            hlsRef.current = null;
+            rotateVideoMirror('Switched to backup video mirror');
+          }
+        });
+      } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
+        v.src = activeUrl;
+      } else {
+        rotateVideoMirror('Switching to compatible video format');
+      }
+    } else {
+      v.src = activeUrl;
+      v.load();
+    }
+
+    return () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [activeCandidate.isEmbed, activeCandidate.isHls, activeUrl, rotateVideoMirror]);
 
   useEffect(() => {
     if (theater) {
@@ -83,40 +249,64 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
     );
   }, [src, title, vault?.featuresV6?.mediaBookmarks]);
 
-  // Restore saved timestamp
-  useEffect(() => {
-    const saved = safeStorageGet(`vid_pos_${src}`);
-    if (saved && videoRef.current) {
-      videoRef.current.currentTime = Number(saved) || 0;
-    }
-  }, [src]);
-
   useEffect(() => {
     const v = videoRef.current;
-    if (!v) return;
+    if (!v || activeCandidate.isEmbed) return;
     const onTime = () => {
       setCurrentTime(v.currentTime);
+      if (Math.abs(v.currentTime - watchdogRef.current.lastTime) > 0.05) {
+        watchdogRef.current.lastTime = v.currentTime;
+        watchdogRef.current.lastAdvanceAt = Date.now();
+      }
       safeStorageSet(`vid_pos_${src}`, String(Math.floor(v.currentTime)));
       if (loopA !== null && loopB !== null && loopB > loopA && v.currentTime >= loopB) {
         v.currentTime = loopA;
       }
     };
-    const onMeta = () => setDuration(Number.isFinite(v.duration) ? v.duration : 0);
+    const onMeta = () => {
+      const dur = Number.isFinite(v.duration) ? v.duration : 0;
+      setDuration(dur);
+      if (pendingSeekRef.current && pendingSeekRef.current > 0.5) {
+        const target = Math.min(dur > 1 ? dur - 0.5 : pendingSeekRef.current, pendingSeekRef.current);
+        pendingSeekRef.current = null;
+        try {
+          v.currentTime = Math.max(0, target);
+        } catch {
+          // ignore
+        }
+      }
+    };
     const onPlay = () => {
       requestAudioFocus('video');
+      playingRef.current = true;
       setPlaying(true);
+      watchdogRef.current.lastAdvanceAt = Date.now();
     };
-    const onPause = () => setPlaying(false);
+    const onPause = () => {
+      playingRef.current = false;
+      setPlaying(false);
+    };
+
     v.addEventListener('timeupdate', onTime);
     v.addEventListener('loadedmetadata', onMeta);
     v.addEventListener('play', onPlay);
     v.addEventListener('pause', onPause);
+
+    // 6-second video stall watchdog
+    const wdTimer = setInterval(() => {
+      if (!playingRef.current || v.paused || v.ended) return;
+      if (Date.now() - watchdogRef.current.lastAdvanceAt >= 6000 && v.readyState < 3) {
+        watchdogRef.current.lastAdvanceAt = Date.now();
+        rotateVideoMirror('Switched to faster mirror');
+      }
+    }, 1500);
 
     const unsubscribe = subscribeAudioFocus('video', () => {
       if (!v.paused) v.pause();
     });
 
     return () => {
+      clearInterval(wdTimer);
       unsubscribe();
       try {
         if (!v.paused) v.pause();
@@ -128,11 +318,17 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
       v.removeEventListener('play', onPlay);
       v.removeEventListener('pause', onPause);
     };
-  }, [loopA, loopB, src]);
+  }, [activeCandidate.isEmbed, loopA, loopB, rotateVideoMirror, src]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
 
   const togglePlay = () => {
     const v = videoRef.current;
-    if (!v) return;
+    if (!v || activeCandidate.isEmbed) return;
     SoundFX.click();
     if (v.paused) {
       requestAudioFocus('video');
@@ -143,6 +339,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
   };
 
   const handleVideoTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (activeCandidate.isEmbed) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const side = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
     const now = Date.now();
@@ -159,7 +356,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
 
   const captureScreenshot = () => {
     const v = videoRef.current;
-    if (!v) return;
+    if (!v || activeCandidate.isEmbed) return;
     SoundFX.chime();
     try {
       const c = document.createElement('canvas');
@@ -224,20 +421,36 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
       }`}
     >
       <div className="relative bg-black aspect-video w-full overflow-hidden select-none" onClick={handleVideoTap}>
-        <video
-          ref={videoRef}
-          src={src}
-          poster={poster}
-          crossOrigin={corsMode}
-          onError={() => {
-            if (corsMode === 'anonymous' && !src.startsWith('blob:')) {
-              setCorsMode(undefined);
-            }
-          }}
-          playsInline
-          style={{ filter: `brightness(${brightness})` }}
-          className="w-full h-full object-contain"
-        />
+        {activeCandidate.isEmbed ? (
+          <iframe
+            src={activeCandidate.url}
+            title={title || 'Cinema Privacy Player'}
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+            allowFullScreen
+            referrerPolicy="no-referrer"
+            className="w-full h-full border-0"
+          />
+        ) : (
+          <video
+            ref={videoRef}
+            poster={poster}
+            crossOrigin={corsMode}
+            onError={(e) => {
+              if (corsMode === 'anonymous' && !activeUrl.startsWith('blob:')) {
+                const el = e.currentTarget;
+                el.removeAttribute('crossorigin');
+                setCorsMode(undefined);
+                el.load();
+                el.play().catch(() => {});
+                return;
+              }
+              rotateVideoMirror('Switched to faster mirror');
+            }}
+            playsInline
+            style={{ filter: `brightness(${brightness})` }}
+            className="w-full h-full object-contain"
+          />
+        )}
 
         {tapOverlay && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
@@ -245,7 +458,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
           </div>
         )}
 
-        {activeCue && (
+        {activeCue && !activeCandidate.isEmbed && (
           <div className="absolute bottom-6 left-4 right-4 flex justify-center pointer-events-none">
             <div
               style={{ fontSize: `${subFontSize}px`, backgroundColor: `rgba(0,0,0,${subOpacity})` }}
@@ -259,71 +472,105 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
 
       {/* Controls */}
       <div className="p-4 space-y-3 bg-[#0A0F1D]">
-        {savedSnapMsg && <div className="text-xs text-emerald-400 font-semibold">{savedSnapMsg}</div>}
-        <div className="flex items-center gap-3">
-          <span className="text-xs font-mono text-slate-400">{fmt(currentTime)}</span>
-          <input
-            type="range"
-            min={0}
-            max={duration || 100}
-            step={0.5}
-            value={currentTime}
-            onChange={(e) => {
-              if (videoRef.current) videoRef.current.currentTime = Number(e.target.value);
-            }}
-            className="flex-1 accent-[#00F0FF] cursor-pointer"
-          />
-          <span className="text-xs font-mono text-slate-400">{fmt(duration)}</span>
+        {/* Stream Engine Status Pill & 1-Tap Switch Mirror */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#00F0FF]/10 border border-[#00F0FF]/30 text-[10px] font-semibold text-[#00F0FF]">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              <span>{activeCandidate.tierLabel}</span>
+              {activeCandidate.latencyMs > 0 && (
+                <span className="font-mono text-slate-300">{activeCandidate.latencyMs}ms</span>
+              )}
+            </span>
+            {mirrorNotice && (
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
+                {mirrorNotice}
+              </span>
+            )}
+          </div>
+          {!src.startsWith('blob:') && (
+            <button
+              type="button"
+              onClick={() => rotateVideoMirror('Switched mirror manually')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/5 hover:bg-[#00F0FF]/15 border border-white/15 hover:border-[#00F0FF]/40 text-[10px] font-semibold text-slate-200 hover:text-[#00F0FF] cursor-pointer transition"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Switch Mirror / Relay
+            </button>
+          )}
         </div>
+
+        {savedSnapMsg && <div className="text-xs text-emerald-400 font-semibold">{savedSnapMsg}</div>}
+        {!activeCandidate.isEmbed && (
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-mono text-slate-400">{fmt(currentTime)}</span>
+            <input
+              type="range"
+              min={0}
+              max={duration || 100}
+              step={0.5}
+              value={currentTime}
+              onChange={(e) => {
+                if (videoRef.current) videoRef.current.currentTime = Number(e.target.value);
+              }}
+              className="flex-1 accent-[#00F0FF] cursor-pointer"
+            />
+            <span className="text-xs font-mono text-slate-400">{fmt(duration)}</span>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={togglePlay}
-              className="min-w-[44px] min-h-[44px] rounded-xl bg-[#00F0FF] text-slate-950 flex items-center justify-center cursor-pointer"
-            >
-              {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const speeds = [0.5, 1, 1.25, 1.5, 2];
-                const next = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
-                setSpeed(next);
-                if (videoRef.current) videoRef.current.playbackRate = next;
-              }}
-              className="min-h-[40px] px-3 rounded-xl bg-white/5 border border-white/10 text-xs font-mono text-white cursor-pointer"
-            >
-              {speed}x
-            </button>
+            {!activeCandidate.isEmbed && (
+              <>
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  className="min-w-[44px] min-h-[44px] rounded-xl bg-[#00F0FF] text-slate-950 flex items-center justify-center cursor-pointer"
+                >
+                  {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const speeds = [0.5, 1, 1.25, 1.5, 2];
+                    const next = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
+                    setSpeed(next);
+                    if (videoRef.current) videoRef.current.playbackRate = next;
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl bg-white/5 border border-white/10 text-xs font-mono text-white cursor-pointer"
+                >
+                  {speed}x
+                </button>
 
-            {/* A -> B Study Loop */}
-            <button
-              type="button"
-              onClick={() => {
-                if (loopA === null) setLoopA(currentTime);
-                else if (loopB === null) setLoopB(currentTime);
-                else {
-                  setLoopA(null);
-                  setLoopB(null);
-                }
-              }}
-              className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 cursor-pointer ${
-                loopB !== null ? 'border-[#F5B041] bg-[#F5B041]/20 text-[#F5B041]' : 'border-white/10 text-slate-300'
-              }`}
-            >
-              <Repeat className="w-3.5 h-3.5" />
-              {loopA === null ? 'Loop A-B' : loopB === null ? `A:${fmt(loopA)} Set B` : `Looping ${fmt(loopA)}-${fmt(loopB)}`}
-            </button>
+                {/* A -> B Study Loop */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (loopA === null) setLoopA(currentTime);
+                    else if (loopB === null) setLoopB(currentTime);
+                    else {
+                      setLoopA(null);
+                      setLoopB(null);
+                    }
+                  }}
+                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                    loopB !== null ? 'border-[#F5B041] bg-[#F5B041]/20 text-[#F5B041]' : 'border-white/10 text-slate-300'
+                  }`}
+                >
+                  <Repeat className="w-3.5 h-3.5" />
+                  {loopA === null ? 'Loop A-B' : loopB === null ? `A:${fmt(loopA)} Set B` : `Looping ${fmt(loopA)}-${fmt(loopB)}`}
+                </button>
 
-            <button
-              type="button"
-              onClick={captureScreenshot}
-              className="min-h-[40px] px-3 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
-            >
-              <Camera className="w-3.5 h-3.5 text-[#00F0FF]" /> Snap PNG
-            </button>
+                <button
+                  type="button"
+                  onClick={captureScreenshot}
+                  className="min-h-[40px] px-3 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5 text-[#00F0FF]" /> Snap PNG
+                </button>
+              </>
+            )}
 
             <button
               type="button"
@@ -361,79 +608,87 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
               <Bookmark className="w-3.5 h-3.5" /> Bookmark Moment (🔖)
             </button>
 
-            <button
-              type="button"
-              onClick={() => subInputRef.current?.click()}
-              className="min-h-[40px] px-3 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
-            >
-              <Subtitles className="w-3.5 h-3.5 text-[#F5B041]" /> .VTT/.SRT
-            </button>
-            <input
-              ref={subInputRef}
-              type="file"
-              accept=".vtt,.srt"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) loadSubtitles(f);
-              }}
-            />
+            {!activeCandidate.isEmbed && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => subInputRef.current?.click()}
+                  className="min-h-[40px] px-3 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Subtitles className="w-3.5 h-3.5 text-[#F5B041]" /> .VTT/.SRT
+                </button>
+                <input
+                  ref={subInputRef}
+                  type="file"
+                  accept=".vtt,.srt"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) loadSubtitles(f);
+                  }}
+                />
+              </>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Volume & Brightness */}
-            <div className="flex items-center gap-1.5 text-xs text-slate-300">
-              <button
-                type="button"
-                onClick={() => {
-                  const m = !muted;
-                  setMuted(m);
-                  if (videoRef.current) videoRef.current.muted = m;
-                }}
-                className="cursor-pointer"
-              >
-                {muted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-[#00F0FF]" />}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={volume}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setVolume(val);
-                  if (videoRef.current) videoRef.current.volume = val;
-                }}
-                className="w-16 accent-[#00F0FF]"
-              />
-            </div>
+            {!activeCandidate.isEmbed && (
+              <>
+                {/* Volume & Brightness */}
+                <div className="flex items-center gap-1.5 text-xs text-slate-300">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const m = !muted;
+                      setMuted(m);
+                      if (videoRef.current) videoRef.current.muted = m;
+                    }}
+                    className="cursor-pointer"
+                  >
+                    {muted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-[#00F0FF]" />}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={volume}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setVolume(val);
+                      if (videoRef.current) videoRef.current.volume = val;
+                    }}
+                    className="w-16 accent-[#00F0FF]"
+                  />
+                </div>
 
-            <div className="flex items-center gap-1.5 text-xs text-slate-300">
-              <Sun className="w-4 h-4 text-[#F5B041]" />
-              <input
-                type="range"
-                min={0.4}
-                max={1.4}
-                step={0.05}
-                value={brightness}
-                onChange={(e) => setBrightness(Number(e.target.value))}
-                className="w-16 accent-[#F5B041]"
-              />
-            </div>
+                <div className="flex items-center gap-1.5 text-xs text-slate-300">
+                  <Sun className="w-4 h-4 text-[#F5B041]" />
+                  <input
+                    type="range"
+                    min={0.4}
+                    max={1.4}
+                    step={0.05}
+                    value={brightness}
+                    onChange={(e) => setBrightness(Number(e.target.value))}
+                    className="w-16 accent-[#F5B041]"
+                  />
+                </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                if (videoRef.current && document.pictureInPictureEnabled) {
-                  videoRef.current.requestPictureInPicture().catch(() => {});
-                }
-              }}
-              title="Picture-in-Picture"
-              className="min-w-[40px] min-h-[40px] rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-slate-200 cursor-pointer"
-            >
-              <PictureInPicture2 className="w-4 h-4" />
-            </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (videoRef.current && document.pictureInPictureEnabled) {
+                      videoRef.current.requestPictureInPicture().catch(() => {});
+                    }
+                  }}
+                  title="Picture-in-Picture"
+                  className="min-w-[40px] min-h-[40px] rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-slate-200 cursor-pointer"
+                >
+                  <PictureInPicture2 className="w-4 h-4" />
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => setTheater((t) => !t)}
@@ -452,7 +707,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
           </div>
         </div>
 
-        {subtitleCues.length > 0 && (
+        {subtitleCues.length > 0 && !activeCandidate.isEmbed && (
           <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-400 pt-1">
             <label className="flex items-center gap-2">
               Subtitle Size:
@@ -492,7 +747,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({ src, title
                     type="button"
                     onClick={() => {
                       SoundFX.click();
-                      if (videoRef.current) {
+                      if (videoRef.current && !activeCandidate.isEmbed) {
                         videoRef.current.currentTime = b.timestampSec;
                         setCurrentTime(b.timestampSec);
                       }

@@ -26,6 +26,7 @@ import {
   ArrowDown,
   Trash2,
   Crosshair,
+  RefreshCw,
 } from 'lucide-react';
 import { EQ_FREQUENCIES, EQ_PRESETS, useMusic } from '../context/MusicContext';
 import { useVault } from '../context/VaultContext';
@@ -116,6 +117,8 @@ export const MiniPlayer: React.FC = () => {
     stampLyricLine,
     aiAutoSyncLyrics,
     aiSyncingLyrics,
+    streamStatus,
+    switchAudioMirror,
   } = useMusic();
 
   const { vault, updateVault, registerBackHandler, unregisterBackHandler } = useVault();
@@ -434,7 +437,7 @@ export const MiniPlayer: React.FC = () => {
       }
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      if (analyserNode && isPlaying) {
+      if (analyserNode && isPlaying && !separatorCorsBlocked) {
         analyserNode.getByteFrequencyData(dataArray);
       } else {
         for (let i = 0; i < dataArray.length; i++) {
@@ -525,7 +528,7 @@ export const MiniPlayer: React.FC = () => {
     };
     draw();
     return () => cancelAnimationFrame(rafId);
-  }, [analyserNode, deckExpanded, isPlaying, visualizerMode]);
+  }, [analyserNode, deckExpanded, isPlaying, separatorCorsBlocked, visualizerMode]);
 
   if (!currentTrack) return null;
 
@@ -666,6 +669,34 @@ export const MiniPlayer: React.FC = () => {
                     <div className="text-xs text-[#00F0FF] font-semibold mb-1">{currentTrack.source}</div>
                     <h2 className="font-display text-xl sm:text-2xl font-bold text-white truncate">{currentTrack.title}</h2>
                     <p className="text-sm text-slate-400 truncate mt-0.5">{currentTrack.artist}</p>
+
+                    {/* Stream Engine Status Pill + 1-Tap Switch Mirror / Relay */}
+                    <div className="mt-2.5 flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#00F0FF]/10 border border-[#00F0FF]/30 text-[10px] font-semibold text-[#00F0FF]">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                        <span>{streamStatus.tierLabel}</span>
+                        {streamStatus.latencyMs > 0 && (
+                          <span className="font-mono text-slate-300">{streamStatus.latencyMs}ms</span>
+                        )}
+                      </span>
+                      {!currentTrack.isLocal && (
+                        <button
+                          type="button"
+                          onClick={switchAudioMirror}
+                          title="Switch to next fastest mirror or Edge Relay"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/5 hover:bg-[#00F0FF]/15 border border-white/15 hover:border-[#00F0FF]/40 text-[10px] font-semibold text-slate-200 hover:text-[#00F0FF] cursor-pointer transition"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Switch Mirror / Relay
+                        </button>
+                      )}
+                      {streamStatus.notice && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
+                          {streamStatus.notice}
+                        </span>
+                      )}
+                    </div>
+
                     <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 mt-4">
                       <button
                         type="button"

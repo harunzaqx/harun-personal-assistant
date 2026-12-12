@@ -213,31 +213,12 @@ export const MusicView: React.FC = () => {
         return;
       }
 
-      // Direct CORS fallback via Audius Discovery when deployed on static hosting (e.g. Vercel)
-      const audRes = await fetchWithTimeout(
-        `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(finalQuery)}&app_name=HarunPersonalAssistant`,
-        { timeoutMs: 8000 }
-      );
-      if (audRes.ok && isJsonResponse(audRes)) {
-        const audData = (await audRes.json()) as {
-          data?: Array<{
-            id: string;
-            title?: string;
-            user?: { name?: string };
-            duration?: number;
-            artwork?: { '480x480'?: string; '150x150'?: string };
-          }>;
-        };
-        const mapped: TrackItem[] = (audData.data || []).slice(0, 20).map((item) => ({
-          id: `aud_${item.id}`,
-          title: item.title || 'Untitled Track',
-          artist: item.user?.name || 'Independent Artist',
-          duration: item.duration || 0,
-          artwork: item.artwork?.['480x480'] || item.artwork?.['150x150'] || '',
-          streamUrl: `https://discoveryprovider.audius.co/v1/tracks/${item.id}/stream?app_name=HarunPersonalAssistant`,
-          source: 'Audius Direct',
-        }));
-        setResults(mapped);
+      const tracks = await (async () => {
+        const { searchAudioMirrorsClient } = await import('../utils/streamingEngine');
+        return searchAudioMirrorsClient(finalQuery);
+      })();
+      if (tracks.length > 0) {
+        setResults(tracks);
       }
     } catch {
       // offline safe exit

@@ -87,7 +87,7 @@ export function sanitizeMediaUrl(input: string | null | undefined): string {
   const trimmed = String(input).trim();
   if (!trimmed) return '';
   if (trimmed.startsWith('blob:')) return trimmed;
-  if (trimmed.startsWith('/api/media/')) return trimmed;
+  if (trimmed.startsWith('/api/media/') || trimmed.startsWith('/api/stream')) return trimmed;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {

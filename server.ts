@@ -1345,6 +1345,136 @@ Return ONLY a valid JSON object with numeric pacing estimates:
 
 // ================== MEDIA SEARCH & STREAMING PROXIES ==================
 
+const PIPED_MIRRORS = [
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.adminforge.de',
+  'https://api.piped.private.coffee',
+  'https://pipedapi.tokhmi.xyz',
+];
+
+const INVIDIOUS_MIRRORS = [
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+  'https://yewtu.be',
+  'https://iv.melmac.space',
+];
+
+function applyMediaCorsHeaders(res: Response): void {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept, Origin');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, Content-Type');
+}
+
+async function resolveVideoAudioViaCobalt(videoId: string): Promise<string | null> {
+  const cobaltEndpoints = ['https://api.cobalt.tools/', 'https://cobalt-api.kwiatekmiki.com/'];
+  for (const endpoint of cobaltEndpoints) {
+    try {
+      const resp = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            url: `https://www.youtube.com/watch?v=${videoId}`,
+            downloadMode: 'audio',
+            audioFormat: 'mp3',
+          }),
+        },
+        3800
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as { url?: string; status?: string };
+        if (data?.url && (await isSafeExternalUrlAsync(data.url))) {
+          return data.url;
+        }
+      }
+    } catch {
+      // try next Cobalt resolver
+    }
+  }
+  return null;
+}
+
+async function resolveStreamForVideoId(
+  videoId: string,
+  mode: 'audio' | 'video'
+): Promise<{ url: string; mimeType: string } | null> {
+  // 1. Race Piped instances
+  try {
+    const pipedPick = await Promise.any(
+      PIPED_MIRRORS.map(async (mirror) => {
+        const r = await fetchWithTimeout(`${mirror}/streams/${encodeURIComponent(videoId)}`, {}, 3800);
+        if (!r.ok) throw new Error('piped non-ok');
+        const json = (await r.json()) as {
+          audioStreams?: Array<{ url: string; bitrate?: number; mimeType?: string }>;
+          videoStreams?: Array<{ url: string; videoOnly?: boolean; quality?: string; mimeType?: string }>;
+        };
+        if (mode === 'audio') {
+          const best = json.audioStreams
+            ?.filter((a) => Boolean(a.url))
+            .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+          if (!best?.url) throw new Error('no piped audio');
+          return { url: best.url, mimeType: best.mimeType || 'audio/mp4' };
+        }
+        const muxed =
+          json.videoStreams?.find((v) => !v.videoOnly && v.url) ||
+          json.videoStreams?.find((v) => Boolean(v.url));
+        if (!muxed?.url) throw new Error('no piped video');
+        return { url: muxed.url, mimeType: muxed.mimeType || 'video/mp4' };
+      })
+    );
+    if (pipedPick?.url && (await isSafeExternalUrlAsync(pipedPick.url))) {
+      return pipedPick;
+    }
+  } catch {
+    // Fall through to Invidious
+  }
+
+  // 2. Race Invidious instances
+  try {
+    const invPick = await Promise.any(
+      INVIDIOUS_MIRRORS.map(async (mirror) => {
+        const r = await fetchWithTimeout(`${mirror}/api/v1/videos/${encodeURIComponent(videoId)}`, {}, 3800);
+        if (!r.ok) throw new Error('invidious non-ok');
+        const json = (await r.json()) as {
+          adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string }>;
+          formatStreams?: Array<{ url?: string; type?: string; resolution?: string }>;
+        };
+        if (mode === 'audio') {
+          const audioFmt = (json.adaptiveFormats || [])
+            .filter((f) => f.url && (f.type || '').startsWith('audio/'))
+            .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))[0];
+          if (!audioFmt?.url) throw new Error('no invidious audio');
+          return { url: audioFmt.url, mimeType: audioFmt.type?.split(';')[0] || 'audio/mp4' };
+        }
+        const vidFmt =
+          (json.formatStreams || []).find((f) => Boolean(f.url)) ||
+          (json.adaptiveFormats || []).find((f) => f.url && (f.type || '').startsWith('video/'));
+        if (!vidFmt?.url) throw new Error('no invidious video');
+        return { url: vidFmt.url, mimeType: vidFmt.type?.split(';')[0] || 'video/mp4' };
+      })
+    );
+    if (invPick?.url && (await isSafeExternalUrlAsync(invPick.url))) {
+      return invPick;
+    }
+  } catch {
+    // Fall through to Cobalt
+  }
+
+  // 3. Cobalt fallback for audio
+  if (mode === 'audio') {
+    const cobaltUrl = await resolveVideoAudioViaCobalt(videoId);
+    if (cobaltUrl) {
+      return { url: cobaltUrl, mimeType: 'audio/mpeg' };
+    }
+  }
+  return null;
+}
+
 app.get('/api/media/music-search', async (req: Request, res: Response) => {
   const q = String(req.query.q || '').trim();
   if (!q) {
@@ -1361,15 +1491,16 @@ app.get('/api/media/music-search', async (req: Request, res: Response) => {
     streamUrl: string;
     source: string;
     fallbackUrl?: string;
+    embedUrl?: string;
   }> = [];
 
-  // 1. Audius Full-Track Discovery Search
+  // 1. Audius Full-Track Discovery Search (Tier 1)
   try {
     const nodes = await getAudiusNodes();
     for (const node of nodes.slice(0, 2)) {
       try {
         const url = `${node}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=HarunPersonalAssistant`;
-        const r = await fetchWithTimeout(url, {}, 4000);
+        const r = await fetchWithTimeout(url, {}, 3800);
         if (r.ok) {
           const json = (await r.json()) as {
             data?: Array<{
@@ -1388,7 +1519,8 @@ app.get('/api/media/music-search', async (req: Request, res: Response) => {
                 artist: t.user?.name || 'Independent Artist',
                 duration: t.duration || 210,
                 artwork: t.artwork?.['480x480'] || t.artwork?.['150x150'] || '',
-                streamUrl: `/api/media/audius-stream/${encodeURIComponent(t.id)}`,
+                streamUrl: `${node}/v1/tracks/${encodeURIComponent(t.id)}/stream?app_name=HarunPersonalAssistant`,
+                fallbackUrl: `/api/media/audius-stream/${encodeURIComponent(t.id)}`,
                 source: 'Audius Full Stream',
               });
             }
@@ -1403,12 +1535,94 @@ app.get('/api/media/music-search', async (req: Request, res: Response) => {
     // ignore
   }
 
-  // 2. Internet Archive Full Audio Search (great for world/Amharic/Afaan Oromo & public domain full tracks)
+  // 2. Piped + Invidious Mirror Pool (Tier 2: Amharic / Afaan Oromo / Global audio-only)
+  let tier2Count = 0;
+  try {
+    const pipedItems = await Promise.any(
+      PIPED_MIRRORS.map(async (mirror) => {
+        const pRes = await fetchWithTimeout(
+          `${mirror}/search?q=${encodeURIComponent(q)}&filter=music_songs`,
+          {},
+          3500
+        );
+        if (!pRes.ok) throw new Error('piped search non-ok');
+        const pJson = (await pRes.json()) as {
+          items?: Array<{
+            url?: string;
+            title?: string;
+            uploaderName?: string;
+            duration?: number;
+            thumbnail?: string;
+          }>;
+        };
+        if (!Array.isArray(pJson.items) || pJson.items.length === 0) throw new Error('empty piped');
+        return pJson.items;
+      })
+    );
+    for (const item of pipedItems.slice(0, 8)) {
+      const vidId = item.url?.split('v=')[1] || '';
+      if (!vidId) continue;
+      results.push({
+        id: `piped_${vidId}`,
+        title: item.title || q,
+        artist: item.uploaderName || 'YouTube Music',
+        duration: item.duration || 210,
+        artwork: item.thumbnail || '',
+        streamUrl: `/api/media/piped-audio/${encodeURIComponent(vidId)}`,
+        embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vidId)}?autoplay=1&rel=0`,
+        source: 'Piped Full Stream',
+      });
+      tier2Count += 1;
+    }
+  } catch {
+    // fallback to Invidious search
+  }
+
+  if (tier2Count === 0) {
+    try {
+      const invItems = await Promise.any(
+        INVIDIOUS_MIRRORS.map(async (mirror) => {
+          const iRes = await fetchWithTimeout(
+            `${mirror}/api/v1/search?q=${encodeURIComponent(q)}&type=video`,
+            {},
+            3500
+          );
+          if (!iRes.ok) throw new Error('invidious search non-ok');
+          const list = (await iRes.json()) as Array<{
+            videoId?: string;
+            title?: string;
+            author?: string;
+            lengthSeconds?: number;
+            videoThumbnails?: Array<{ url?: string }>;
+          }>;
+          if (!Array.isArray(list) || list.length === 0) throw new Error('empty invidious');
+          return list;
+        })
+      );
+      for (const item of invItems.slice(0, 8)) {
+        if (!item.videoId) continue;
+        results.push({
+          id: `inv_${item.videoId}`,
+          title: item.title || q,
+          artist: item.author || 'Audio Mirror',
+          duration: item.lengthSeconds || 210,
+          artwork: item.videoThumbnails?.[0]?.url || '',
+          streamUrl: `/api/media/piped-audio/${encodeURIComponent(item.videoId)}`,
+          embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.videoId)}?autoplay=1&rel=0`,
+          source: 'Invidious Audio Mirror',
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3. Internet Archive Full Audio Search (Tier 3: Amharic / Afaan Oromo & public domain archives)
   try {
     const iaUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       `(${q}) AND mediatype:audio`
     )}&fl[]=identifier,title,creator&rows=8&output=json`;
-    const iaRes = await fetchWithTimeout(iaUrl, {}, 4000);
+    const iaRes = await fetchWithTimeout(iaUrl, {}, 3800);
     if (iaRes.ok) {
       const iaJson = (await iaRes.json()) as {
         response?: { docs?: Array<{ identifier: string; title?: string; creator?: string | string[] }> };
@@ -1430,47 +1644,6 @@ app.get('/api/media/music-search', async (req: Request, res: Response) => {
     // ignore
   }
 
-  // 3. Piped Mirror Pool (Audio-only stream)
-  const pipedMirrors = [
-    'https://pipedapi.kavin.rocks',
-    'https://pipedapi.adminforge.de',
-    'https://api.piped.private.coffee',
-  ];
-  for (const mirror of pipedMirrors) {
-    try {
-      const pRes = await fetchWithTimeout(`${mirror}/search?q=${encodeURIComponent(q)}&filter=music_songs`, {}, 3500);
-      if (pRes.ok) {
-        const pJson = (await pRes.json()) as {
-          items?: Array<{
-            url?: string;
-            title?: string;
-            uploaderName?: string;
-            duration?: number;
-            thumbnail?: string;
-          }>;
-        };
-        if (Array.isArray(pJson.items) && pJson.items.length > 0) {
-          for (const item of pJson.items.slice(0, 8)) {
-            const vidId = item.url?.split('v=')[1] || '';
-            if (!vidId) continue;
-            results.push({
-              id: `piped_${vidId}`,
-              title: item.title || q,
-              artist: item.uploaderName || 'YouTube Music',
-              duration: item.duration || 210,
-              artwork: item.thumbnail || '',
-              streamUrl: `/api/media/piped-audio/${encodeURIComponent(vidId)}`,
-              source: 'Piped Full Stream',
-            });
-          }
-          break;
-        }
-      }
-    } catch {
-      // try next mirror
-    }
-  }
-
   res.json({ tracks: results });
 });
 
@@ -1488,6 +1661,7 @@ app.get('/api/media/audius-stream/:trackId', async (req: Request, res: Response)
       if (req.headers.range) headers['Range'] = req.headers.range;
       const upstream = await fetchSafeExternal(target, { headers }, 8000);
       if (upstream.ok || upstream.status === 206) {
+        applyMediaCorsHeaders(res);
         res.status(upstream.status);
         const ct = upstream.headers.get('content-type') || 'audio/mpeg';
         res.setHeader('Content-Type', ct);
@@ -1536,6 +1710,7 @@ app.get('/api/media/ia-audio/:identifier', async (req: Request, res: Response) =
     const headers: Record<string, string> = {};
     if (req.headers.range) headers['Range'] = req.headers.range;
     const upstream = await fetchSafeExternal(fileUrl, { headers }, 10000);
+    applyMediaCorsHeaders(res);
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
     const cr = upstream.headers.get('content-range');
@@ -1563,47 +1738,37 @@ app.get('/api/media/piped-audio/:videoId', async (req: Request, res: Response) =
     res.status(400).json({ error: 'Invalid video ID.' });
     return;
   }
-  const pipedMirrors = [
-    'https://pipedapi.kavin.rocks',
-    'https://pipedapi.adminforge.de',
-    'https://api.piped.private.coffee',
-  ];
-  for (const mirror of pipedMirrors) {
-    try {
-      const r = await fetchWithTimeout(`${mirror}/streams/${encodeURIComponent(videoId)}`, {}, 4500);
-      if (r.ok) {
-        const json = (await r.json()) as { audioStreams?: Array<{ url: string; bitrate?: number; mimeType?: string }> };
-        const best = json.audioStreams?.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-        if (best?.url && (await isSafeExternalUrlAsync(best.url))) {
-          const headers: Record<string, string> = {};
-          if (req.headers.range) headers['Range'] = req.headers.range;
-          const upstream = await fetchSafeExternal(best.url, { headers }, 8000);
-          if (upstream.ok || upstream.status === 206) {
-            res.status(upstream.status);
-            res.setHeader('Content-Type', best.mimeType || 'audio/mp4');
-            const cr = upstream.headers.get('content-range');
-            if (cr) res.setHeader('Content-Range', cr);
-            const cl = upstream.headers.get('content-length');
-            if (cl) res.setHeader('Content-Length', cl);
-            res.setHeader('Accept-Ranges', 'bytes');
-            if (upstream.body) {
-              const reader = upstream.body.getReader();
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                res.write(Buffer.from(value));
-              }
-              res.end();
-              return;
-            }
+  try {
+    const resolved = await resolveStreamForVideoId(videoId, 'audio');
+    if (resolved) {
+      const headers: Record<string, string> = {};
+      if (req.headers.range) headers['Range'] = req.headers.range;
+      const upstream = await fetchSafeExternal(resolved.url, { headers }, 9000);
+      if (upstream.ok || upstream.status === 206) {
+        applyMediaCorsHeaders(res);
+        res.status(upstream.status);
+        res.setHeader('Content-Type', resolved.mimeType || 'audio/mp4');
+        const cr = upstream.headers.get('content-range');
+        if (cr) res.setHeader('Content-Range', cr);
+        const cl = upstream.headers.get('content-length');
+        if (cl) res.setHeader('Content-Length', cl);
+        res.setHeader('Accept-Ranges', 'bytes');
+        if (upstream.body) {
+          const reader = upstream.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            res.write(Buffer.from(value));
           }
+          res.end();
+          return;
         }
       }
-    } catch {
-      // try next mirror
     }
+  } catch {
+    // fall through
   }
-  res.status(502).json({ error: 'Piped audio mirrors unavailable.' });
+  res.status(502).json({ error: 'Audio stream mirrors unavailable.' });
 });
 
 app.get('/api/media/video-search', async (req: Request, res: Response) => {
@@ -1620,35 +1785,77 @@ app.get('/api/media/video-search', async (req: Request, res: Response) => {
     duration: number;
     thumbnail: string;
     streamUrl: string;
+    embedUrl?: string;
     source: string;
   }> = [];
 
-  // 1. Piped Video Search
-  const pipedMirrors = ['https://pipedapi.kavin.rocks', 'https://pipedapi.adminforge.de'];
-  for (const mirror of pipedMirrors) {
-    try {
-      const r = await fetchWithTimeout(`${mirror}/search?q=${encodeURIComponent(q)}&filter=videos`, {}, 4000);
-      if (r.ok) {
+  // 1. Race Piped Video Mirrors
+  try {
+    const pipedItems = await Promise.any(
+      PIPED_MIRRORS.map(async (mirror) => {
+        const r = await fetchWithTimeout(`${mirror}/search?q=${encodeURIComponent(q)}&filter=videos`, {}, 3800);
+        if (!r.ok) throw new Error('piped vid non-ok');
         const j = (await r.json()) as {
           items?: Array<{ url?: string; title?: string; uploaderName?: string; duration?: number; thumbnail?: string }>;
         };
-        for (const item of (j.items || []).slice(0, 8)) {
-          const vidId = item.url?.split('v=')[1];
-          if (!vidId) continue;
-          videos.push({
-            id: `piped_vid_${vidId}`,
-            title: item.title || q,
-            channel: item.uploaderName || 'Video Channel',
-            duration: item.duration || 300,
-            thumbnail: item.thumbnail || '',
-            streamUrl: `/api/media/piped-video/${encodeURIComponent(vidId)}`,
-            source: 'Piped Cinema',
-          });
-        }
-        if (videos.length > 0) break;
+        if (!Array.isArray(j.items) || j.items.length === 0) throw new Error('empty piped vids');
+        return j.items;
+      })
+    );
+    for (const item of pipedItems.slice(0, 8)) {
+      const vidId = item.url?.split('v=')[1];
+      if (!vidId) continue;
+      videos.push({
+        id: `piped_vid_${vidId}`,
+        title: item.title || q,
+        channel: item.uploaderName || 'Video Channel',
+        duration: item.duration || 300,
+        thumbnail: item.thumbnail || '',
+        streamUrl: `/api/media/piped-video/${encodeURIComponent(vidId)}`,
+        embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vidId)}?autoplay=1&rel=0`,
+        source: 'Piped Cinema',
+      });
+    }
+  } catch {
+    // fallback to Invidious video search
+  }
+
+  if (videos.length === 0) {
+    try {
+      const invItems = await Promise.any(
+        INVIDIOUS_MIRRORS.map(async (mirror) => {
+          const r = await fetchWithTimeout(
+            `${mirror}/api/v1/search?q=${encodeURIComponent(q)}&type=video`,
+            {},
+            3800
+          );
+          if (!r.ok) throw new Error('invidious vid non-ok');
+          const list = (await r.json()) as Array<{
+            videoId?: string;
+            title?: string;
+            author?: string;
+            lengthSeconds?: number;
+            videoThumbnails?: Array<{ url?: string }>;
+          }>;
+          if (!Array.isArray(list) || list.length === 0) throw new Error('empty invidious vids');
+          return list;
+        })
+      );
+      for (const item of invItems.slice(0, 8)) {
+        if (!item.videoId) continue;
+        videos.push({
+          id: `inv_vid_${item.videoId}`,
+          title: item.title || q,
+          channel: item.author || 'Video Mirror',
+          duration: item.lengthSeconds || 300,
+          thumbnail: item.videoThumbnails?.[0]?.url || '',
+          streamUrl: `/api/media/piped-video/${encodeURIComponent(item.videoId)}`,
+          embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.videoId)}?autoplay=1&rel=0`,
+          source: 'Invidious Cinema',
+        });
       }
     } catch {
-      // continue
+      // ignore
     }
   }
 
@@ -1657,7 +1864,7 @@ app.get('/api/media/video-search', async (req: Request, res: Response) => {
     const iaUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       `(${q}) AND mediatype:movies`
     )}&fl[]=identifier,title,creator&rows=6&output=json`;
-    const iaRes = await fetchWithTimeout(iaUrl, {}, 4000);
+    const iaRes = await fetchWithTimeout(iaUrl, {}, 3800);
     if (iaRes.ok) {
       const iaJson = (await iaRes.json()) as {
         response?: { docs?: Array<{ identifier: string; title?: string; creator?: string | string[] }> };
@@ -1670,6 +1877,7 @@ app.get('/api/media/video-search', async (req: Request, res: Response) => {
           duration: 360,
           thumbnail: `https://archive.org/services/img/${encodeURIComponent(doc.identifier)}`,
           streamUrl: `/api/media/ia-video/${encodeURIComponent(doc.identifier)}`,
+          embedUrl: `https://archive.org/embed/${encodeURIComponent(doc.identifier)}`,
           source: 'Archive Cinema',
         });
       }
@@ -1687,41 +1895,35 @@ app.get('/api/media/piped-video/:videoId', async (req: Request, res: Response) =
     res.status(400).json({ error: 'Invalid video ID.' });
     return;
   }
-  const pipedMirrors = ['https://pipedapi.kavin.rocks', 'https://pipedapi.adminforge.de'];
-  for (const mirror of pipedMirrors) {
-    try {
-      const r = await fetchWithTimeout(`${mirror}/streams/${encodeURIComponent(videoId)}`, {}, 5000);
-      if (r.ok) {
-        const json = (await r.json()) as {
-          videoStreams?: Array<{ url: string; videoOnly?: boolean; quality?: string; mimeType?: string }>;
-        };
-        const muxed = json.videoStreams?.find((v) => !v.videoOnly && v.url) || json.videoStreams?.[0];
-        if (muxed?.url && (await isSafeExternalUrlAsync(muxed.url))) {
-          const headers: Record<string, string> = {};
-          if (req.headers.range) headers['Range'] = req.headers.range;
-          const upstream = await fetchSafeExternal(muxed.url, { headers }, 8000);
-          res.status(upstream.status);
-          res.setHeader('Content-Type', muxed.mimeType || 'video/mp4');
-          const cr = upstream.headers.get('content-range');
-          if (cr) res.setHeader('Content-Range', cr);
-          const cl = upstream.headers.get('content-length');
-          if (cl) res.setHeader('Content-Length', cl);
-          res.setHeader('Accept-Ranges', 'bytes');
-          if (upstream.body) {
-            const reader = upstream.body.getReader();
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              res.write(Buffer.from(value));
-            }
-            res.end();
-            return;
+  try {
+    const resolved = await resolveStreamForVideoId(videoId, 'video');
+    if (resolved) {
+      const headers: Record<string, string> = {};
+      if (req.headers.range) headers['Range'] = req.headers.range;
+      const upstream = await fetchSafeExternal(resolved.url, { headers }, 9000);
+      if (upstream.ok || upstream.status === 206) {
+        applyMediaCorsHeaders(res);
+        res.status(upstream.status);
+        res.setHeader('Content-Type', resolved.mimeType || 'video/mp4');
+        const cr = upstream.headers.get('content-range');
+        if (cr) res.setHeader('Content-Range', cr);
+        const cl = upstream.headers.get('content-length');
+        if (cl) res.setHeader('Content-Length', cl);
+        res.setHeader('Accept-Ranges', 'bytes');
+        if (upstream.body) {
+          const reader = upstream.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            res.write(Buffer.from(value));
           }
+          res.end();
+          return;
         }
       }
-    } catch {
-      // next mirror
     }
+  } catch {
+    // fall through
   }
   res.status(502).json({ error: 'Video stream unavailable.' });
 });
@@ -1748,6 +1950,7 @@ app.get('/api/media/ia-video/:identifier', async (req: Request, res: Response) =
     const headers: Record<string, string> = {};
     if (req.headers.range) headers['Range'] = req.headers.range;
     const upstream = await fetchSafeExternal(fileUrl, { headers }, 10000);
+    applyMediaCorsHeaders(res);
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'video/mp4');
     const cr = upstream.headers.get('content-range');
@@ -1769,24 +1972,34 @@ app.get('/api/media/ia-video/:identifier', async (req: Request, res: Response) =
   }
 });
 
-app.get('/api/media/stream-proxy', async (req: Request, res: Response) => {
+async function handleExpressStreamRelay(req: Request, res: Response) {
   const rawUrl = String(req.query.url || '');
   if (!(await isSafeExternalUrlAsync(rawUrl))) {
+    applyMediaCorsHeaders(res);
     res.status(400).json({ error: 'Invalid or unsafe stream URL.' });
     return;
   }
   try {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = {
+      Accept: '*/*',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    };
     if (req.headers.range) headers['Range'] = req.headers.range;
-    const upstream = await fetchSafeExternal(rawUrl, { headers }, 10000);
+    const parsedTarget = new URL(rawUrl);
+    if (!parsedTarget.hostname.includes('drive.google.com')) {
+      headers['Referer'] = `${parsedTarget.origin}/`;
+    }
+    const upstream = await fetchSafeExternal(rawUrl, { headers, method: req.method === 'HEAD' ? 'HEAD' : 'GET' }, 12000);
+    applyMediaCorsHeaders(res);
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
     const cr = upstream.headers.get('content-range');
     if (cr) res.setHeader('Content-Range', cr);
     const cl = upstream.headers.get('content-length');
     if (cl) res.setHeader('Content-Length', cl);
-    res.setHeader('Accept-Ranges', 'bytes');
-    if (upstream.body) {
+    res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+    if (req.method !== 'HEAD' && upstream.body) {
       const reader = upstream.body.getReader();
       while (true) {
         const { done, value } = await reader.read();
@@ -1796,9 +2009,18 @@ app.get('/api/media/stream-proxy', async (req: Request, res: Response) => {
     }
     res.end();
   } catch {
+    applyMediaCorsHeaders(res);
     res.status(502).json({ error: 'Stream proxy error.' });
   }
+}
+
+app.options('/api/stream', (_req: Request, res: Response) => {
+  applyMediaCorsHeaders(res);
+  res.status(204).end();
 });
+app.head('/api/stream', handleExpressStreamRelay);
+app.get('/api/stream', handleExpressStreamRelay);
+app.get('/api/media/stream-proxy', handleExpressStreamRelay);
 
 async function queryLrclibAndOvh(
   title: string,

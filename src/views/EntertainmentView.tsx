@@ -42,8 +42,8 @@ export const EntertainmentView: React.FC = () => {
   // Cinema Video Search & Streamer
   const [vidQuery, setVidQuery] = useState('');
   const [vidUrlInput, setVidUrlInput] = useState('');
-  const [vidResults, setVidResults] = useState<Array<{ id: string; title: string; channel: string; thumbnail: string; streamUrl: string; source: string }>>([]);
-  const [activeVideo, setActiveVideo] = useState<{ src: string; title: string; poster?: string } | null>(null);
+  const [vidResults, setVidResults] = useState<Array<{ id: string; title: string; channel: string; thumbnail: string; streamUrl: string; embedUrl?: string; source: string }>>([]);
+  const [activeVideo, setActiveVideo] = useState<{ src: string; title: string; poster?: string; embedUrl?: string } | null>(null);
   const [searchingVids, setSearchingVids] = useState(false);
   const [vidError, setVidError] = useState('');
   const localVidRef = useRef<HTMLInputElement | null>(null);
@@ -153,15 +153,37 @@ export const EntertainmentView: React.FC = () => {
       });
       if (res.ok && isJsonResponse(res)) {
         const j = (await res.json()) as { videos: typeof vidResults };
-        setVidResults(j.videos || []);
-        if (!activeVideo && j.videos?.[0]) {
-          setActiveVideo({ src: j.videos[0].streamUrl, title: j.videos[0].title, poster: j.videos[0].thumbnail });
+        if (j.videos && j.videos.length > 0) {
+          setVidResults(j.videos);
+          if (!activeVideo && j.videos[0]) {
+            setActiveVideo({
+              src: j.videos[0].streamUrl,
+              title: j.videos[0].title,
+              poster: j.videos[0].thumbnail,
+              embedUrl: j.videos[0].embedUrl,
+            });
+          }
+          return;
+        }
+      }
+
+      const { searchVideoMirrorsClient } = await import('../utils/streamingEngine');
+      const mirrorVids = await searchVideoMirrorsClient(q.trim());
+      if (mirrorVids.length > 0) {
+        setVidResults(mirrorVids);
+        if (!activeVideo) {
+          setActiveVideo({
+            src: mirrorVids[0].streamUrl,
+            title: mirrorVids[0].title,
+            poster: mirrorVids[0].thumbnail,
+            embedUrl: mirrorVids[0].embedUrl,
+          });
         }
       } else {
-        setVidError('Could not reach video search mirrors right now. Try a direct MP4 URL or local file.');
+        setVidError('Could not reach video search mirrors right now. Try pasting a YouTube/Drive/.m3u8/MP4 URL or local file.');
       }
     } catch {
-      setVidError('Video search timed out or offline. You can paste a direct stream URL or open a local video.');
+      setVidError('Video search timed out or offline. Paste a YouTube, Drive, Dropbox, .m3u8, MP4 URL, or open a local video.');
     } finally {
       setSearchingVids(false);
     }
@@ -256,7 +278,7 @@ export const EntertainmentView: React.FC = () => {
                 type="text"
                 value={vidUrlInput}
                 onChange={(e) => setVidUrlInput(e.target.value)}
-                placeholder="Paste direct MP4 / WebM / stream URL..."
+                placeholder="Paste YouTube, Drive, Dropbox, .m3u8, Vimeo or MP4 URL..."
                 className="flex-1 min-w-[160px] min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
               />
               <button
@@ -309,10 +331,15 @@ export const EntertainmentView: React.FC = () => {
           )}
 
           {activeVideo ? (
-            <CinemaVideoPlayer src={activeVideo.src} title={activeVideo.title} poster={activeVideo.poster} />
+            <CinemaVideoPlayer
+              src={activeVideo.src}
+              title={activeVideo.title}
+              poster={activeVideo.poster}
+              fallbackEmbedUrl={activeVideo.embedUrl}
+            />
           ) : (
             <div className="glass-panel rounded-2xl p-10 text-center text-sm text-slate-400">
-              Search an online lecture/video above, paste a stream URL, or open a local `.mp4` / `.webm` file to launch the Cinema Video Player.
+              Search an online lecture/video above, paste a YouTube / Google Drive / Dropbox / `.m3u8` / MP4 link, or open a local `.mp4` / `.webm` file to launch the Cinema Video Player.
             </div>
           )}
 
@@ -322,7 +349,15 @@ export const EntertainmentView: React.FC = () => {
                 <button
                   key={v.id}
                   type="button"
-                  onClick={() => { SoundFX.click(); setActiveVideo({ src: v.streamUrl, title: v.title, poster: v.thumbnail }); }}
+                  onClick={() => {
+                    SoundFX.click();
+                    setActiveVideo({
+                      src: v.streamUrl,
+                      title: v.title,
+                      poster: v.thumbnail,
+                      embedUrl: v.embedUrl,
+                    });
+                  }}
                   className="glass-panel rounded-2xl p-3 text-left tactile-card flex items-center gap-3"
                 >
                   <div className="w-20 h-14 rounded-xl overflow-hidden bg-slate-900 shrink-0 flex items-center justify-center">

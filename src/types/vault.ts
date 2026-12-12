@@ -220,6 +220,9 @@ export interface TrackItem {
   signature?: string;
   cloudUrl?: string;
   cloudBytes?: number;
+  fallbackUrl?: string;
+  embedUrl?: string;
+  mirrorCandidates?: string[];
 }
 
 export interface VocalRegion {
