@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  AlertTriangle,
   Bookmark,
   Camera,
+  CheckCircle2,
   Download,
+  HardDriveDownload,
   Maximize,
   Minimize,
   Pause,
@@ -11,10 +14,12 @@ import {
   Play,
   RefreshCw,
   Repeat,
+  Sliders,
   Subtitles,
   Sun,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
@@ -25,16 +30,25 @@ import { sanitizePlainText } from '../utils/sanitize';
 import {
   buildEdgeRelayUrl,
   buildYouTubeEmbedUrl,
+  isHlsStreamUrl,
+  isLikelyNonMediaWebpageUrl,
   resolveCinemaVideoPlan,
   resolveUniversalMediaUrl,
   VideoCandidate,
 } from '../utils/streamingEngine';
+import {
+  ChunkedSaveProgress,
+  formatVideoBytes,
+  getOfflineVideoRecord,
+  saveVideoChunkedToIDB,
+} from '../utils/offlineVideoDB';
 
 interface CinemaVideoPlayerProps {
   src: string;
   title: string;
   poster?: string;
   fallbackEmbedUrl?: string;
+  onOfflineLibraryChanged?: () => void;
 }
 
 export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
@@ -42,6 +56,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
   title,
   poster,
   fallbackEmbedUrl,
+  onOfflineLibraryChanged,
 }) => {
   const {
     vault,
@@ -52,6 +67,13 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
     decrementUpload,
   } = useVault();
   const [downloadingVid, setDownloadingVid] = useState(false);
+  const [savingOffline, setSavingOffline] = useState(false);
+  const [offlineProgress, setOfflineProgress] = useState<ChunkedSaveProgress | null>(null);
+  const [isOfflineCached, setIsOfflineCached] = useState(false);
+  const [offlinePlaybackUrl, setOfflinePlaybackUrl] = useState<string | null>(null);
+  const offlineAbortRef = useRef<AbortController | null>(null);
+  const offlinePlaybackUrlRef = useRef<string | null>(null);
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -59,6 +81,13 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
   const [candidates, setCandidates] = useState<VideoCandidate[]>([]);
   const [candIdx, setCandIdx] = useState(0);
   const [mirrorNotice, setMirrorNotice] = useState('');
+  const [formatGuardError, setFormatGuardError] = useState('');
+  const [hlsLevels, setHlsLevels] = useState<
+    Array<{ index: number; label: string; height: number; bitrate: number }>
+  >([]);
+  const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1);
+  const [currentAutoHeight, setCurrentAutoHeight] = useState<number>(0);
+
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
   const watchdogRef = useRef<{ lastTime: number; lastAdvanceAt: number }>({
@@ -87,15 +116,24 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
   const subInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeCandidate: VideoCandidate = useMemo(() => {
+    if (offlinePlaybackUrl && typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        url: offlinePlaybackUrl,
+        tier: 1,
+        tierLabel: 'Tier 1: Offline Vault (HarunOfflineVideoDB)',
+        latencyMs: 0,
+        isHls: false,
+      };
+    }
     if (candidates[candIdx]) return candidates[candIdx];
     return {
-      url: src,
+      url: offlinePlaybackUrl || src,
       tier: 1,
-      tierLabel: 'Tier 1: Resolving...',
+      tierLabel: offlinePlaybackUrl ? 'Tier 1: Offline Cached' : 'Tier 1: Resolving...',
       latencyMs: 0,
-      isHls: false,
+      isHls: isHlsStreamUrl(src),
     };
-  }, [candIdx, candidates, src]);
+  }, [candIdx, candidates, offlinePlaybackUrl, src]);
 
   const activeUrl = useMemo(() => {
     const raw = activeCandidate.url || src;
@@ -125,13 +163,42 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
     setCorsMode(getInitialCorsMode(activeUrl));
   }, [activeUrl]);
 
-  // Resolve 5-tier video playback plan when source changes
+  // Check HarunOfflineVideoDB & resolve 5-tier video playback plan when source changes
   useEffect(() => {
     let cancelled = false;
     setMirrorNotice('');
+    setFormatGuardError('');
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+    setCurrentAutoHeight(0);
     setCandIdx(0);
+    setIsOfflineCached(false);
+    if (offlinePlaybackUrlRef.current) {
+      URL.revokeObjectURL(offlinePlaybackUrlRef.current);
+      offlinePlaybackUrlRef.current = null;
+    }
+    setOfflinePlaybackUrl(null);
+
     const saved = safeStorageGet(`vid_pos_${src}`);
     pendingSeekRef.current = saved ? Number(saved) || null : null;
+
+    getOfflineVideoRecord(src, title).then((cachedRec) => {
+      if (cancelled || !cachedRec?.blob) return;
+      const objUrl = URL.createObjectURL(cachedRec.blob);
+      offlinePlaybackUrlRef.current = objUrl;
+      setOfflinePlaybackUrl(objUrl);
+      setIsOfflineCached(true);
+    });
+
+    if (!fallbackEmbedUrl && isLikelyNonMediaWebpageUrl(src)) {
+      setFormatGuardError(
+        'This URL appears to be a webpage rather than a direct video stream. Paste a direct .mp4, .m3u8 (HLS), .webm, .ogg, Cloudinary media link, supported video URL, or open a local video file.'
+      );
+      setCandidates([]);
+      return () => {
+        cancelled = true;
+      };
+    }
 
     resolveCinemaVideoPlan(src, fallbackEmbedUrl).then((plan) => {
       if (cancelled) return;
@@ -142,9 +209,9 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
           {
             url: src,
             tier: 1,
-            tierLabel: 'Tier 1: Direct Stream',
+            tierLabel: isHlsStreamUrl(src) ? 'Tier 2: HLS Adaptive Stream' : 'Tier 1: Direct Stream',
             latencyMs: 120,
-            isHls: false,
+            isHls: isHlsStreamUrl(src),
           },
         ]);
       }
@@ -154,7 +221,17 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [fallbackEmbedUrl, src]);
+  }, [fallbackEmbedUrl, src, title]);
+
+  useEffect(() => {
+    return () => {
+      if (offlinePlaybackUrlRef.current) {
+        URL.revokeObjectURL(offlinePlaybackUrlRef.current);
+        offlinePlaybackUrlRef.current = null;
+      }
+      offlineAbortRef.current?.abort();
+    };
+  }, []);
 
   const flashMirrorNotice = useCallback((msg: string) => {
     setMirrorNotice(msg);
@@ -199,6 +276,26 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
             return prev + 1;
           }
         }
+        if (offlinePlaybackUrlRef.current) {
+          setCandidates((list) => {
+            if (list.some((c) => c.url === offlinePlaybackUrlRef.current)) return list;
+            return [
+              ...list,
+              {
+                url: offlinePlaybackUrlRef.current!,
+                tier: 1,
+                tierLabel: 'Tier 1: Offline Cached Copy',
+                latencyMs: 0,
+                isHls: false,
+              },
+            ];
+          });
+          flashMirrorNotice('Playing from HarunOfflineVideoDB');
+          return prev + 1;
+        }
+        setFormatGuardError(
+          'Unable to stream this link directly. Make sure it points to a direct media file (.mp4, .m3u8, .webm, .ogg, Cloudinary) or open a local video file.'
+        );
         return prev;
       });
     },
@@ -211,26 +308,46 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+    setCurrentAutoHeight(0);
+
     const v = videoRef.current;
-    if (!v || activeCandidate.isEmbed || !activeUrl) return;
+    if (!v || activeCandidate.isEmbed || !activeUrl || formatGuardError) return;
 
     watchdogRef.current = { lastTime: pendingSeekRef.current || 0, lastAdvanceAt: Date.now() };
+    const treatAsHls = activeCandidate.isHls || isHlsStreamUrl(activeUrl);
 
-    if (activeCandidate.isHls) {
+    if (treatAsHls) {
       if (Hls.isSupported()) {
         const hls = new Hls({
           lowLatencyMode: false,
           enableWorker: true,
+          capLevelToPlayerSize: true,
         });
         hlsRef.current = hls;
         hls.loadSource(activeUrl);
         hls.attachMedia(v);
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+          const levels = (data?.levels || []).map((lvl, idx) => ({
+            index: idx,
+            height: lvl.height || 0,
+            bitrate: lvl.bitrate || 0,
+            label: lvl.height
+              ? `${lvl.height}p`
+              : lvl.name || `${Math.max(100, Math.round((lvl.bitrate || 0) / 1000))} kbps`,
+          }));
+          setHlsLevels(levels);
+          setSelectedHlsLevel(-1);
           if (pendingSeekRef.current && pendingSeekRef.current > 0.5) {
             v.currentTime = pendingSeekRef.current;
             pendingSeekRef.current = null;
           }
           v.play().catch(() => {});
+        });
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+          const lvl = hls.levels?.[data.level];
+          if (lvl?.height) setCurrentAutoHeight(lvl.height);
         });
         hls.on(Hls.Events.ERROR, (_evt, data) => {
           if (data.fatal) {
@@ -255,7 +372,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [activeCandidate.isEmbed, activeCandidate.isHls, activeUrl, rotateVideoMirror]);
+  }, [activeCandidate.isEmbed, activeCandidate.isHls, activeUrl, formatGuardError, rotateVideoMirror]);
 
   useEffect(() => {
     if (theater) {
@@ -290,6 +407,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
     const onMeta = () => {
       const dur = Number.isFinite(v.duration) ? v.duration : 0;
       setDuration(dur);
+      setFormatGuardError('');
       if (pendingSeekRef.current && pendingSeekRef.current > 0.5) {
         const target = Math.min(dur > 1 ? dur - 0.5 : pendingSeekRef.current, pendingSeekRef.current);
         pendingSeekRef.current = null;
@@ -352,7 +470,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
 
   const togglePlay = () => {
     const v = videoRef.current;
-    if (!v || activeCandidate.isEmbed) return;
+    if (!v || activeCandidate.isEmbed || formatGuardError) return;
     SoundFX.click();
     if (v.paused) {
       requestAudioFocus('video');
@@ -363,7 +481,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
   };
 
   const handleVideoTap = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (activeCandidate.isEmbed) return;
+    if (activeCandidate.isEmbed || formatGuardError) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const side = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
     const now = Date.now();
@@ -411,6 +529,73 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
     } catch {
       setSavedSnapMsg('Remote stream blocked canvas pixel export (CORS). Local/proxied streams work!');
       setTimeout(() => setSavedSnapMsg(''), 3000);
+    }
+  };
+
+  const saveVideoOfflineChunked = async () => {
+    if (savingOffline) return;
+    SoundFX.click();
+
+    let targetUrl = src;
+    if (
+      !src.startsWith('blob:') &&
+      (activeCandidate.isEmbed || isLikelyNonMediaWebpageUrl(src))
+    ) {
+      const directCand = candidates.find(
+        (c) => !c.isEmbed && !c.isHls && c.url && !c.url.includes('youtube.com/embed')
+      );
+      if (directCand?.url) {
+        targetUrl = directCand.url;
+      } else {
+        setSavedSnapMsg('Offline saving supports direct MP4/WebM/Cloudinary streams or local video files.');
+        setTimeout(() => setSavedSnapMsg(''), 4000);
+        return;
+      }
+    } else if (!src.startsWith('blob:') && activeUrl && !activeCandidate.isEmbed && !isHlsStreamUrl(activeUrl)) {
+      targetUrl = activeUrl;
+    }
+
+    const controller = new AbortController();
+    offlineAbortRef.current = controller;
+    setSavingOffline(true);
+    incrementUpload();
+    setOfflineProgress({
+      loadedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      mbPerSec: 0,
+      phase: 'connecting',
+    });
+
+    try {
+      const result = await saveVideoChunkedToIDB(targetUrl, title || 'Harun Cinema Video', {
+        poster,
+        signal: controller.signal,
+        onProgress: (p) => setOfflineProgress(p),
+      });
+      if (result.ok) {
+        SoundFX.chime();
+        setIsOfflineCached(true);
+        const rec = await getOfflineVideoRecord(targetUrl, title);
+        if (rec?.blob) {
+          if (offlinePlaybackUrlRef.current) URL.revokeObjectURL(offlinePlaybackUrlRef.current);
+          const u = URL.createObjectURL(rec.blob);
+          offlinePlaybackUrlRef.current = u;
+          setOfflinePlaybackUrl(u);
+        }
+        onOfflineLibraryChanged?.();
+        setSavedSnapMsg(
+          `Saved offline in HarunOfflineVideoDB (${formatVideoBytes(result.record?.bytes || 0)})!`
+        );
+      } else {
+        setSavedSnapMsg(result.error || 'Could not cache video offline.');
+      }
+    } finally {
+      offlineAbortRef.current = null;
+      decrementUpload();
+      setSavingOffline(false);
+      setTimeout(() => setOfflineProgress(null), 1200);
+      setTimeout(() => setSavedSnapMsg(''), 4500);
     }
   };
 
@@ -544,7 +729,41 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
       }`}
     >
       <div className="relative bg-black aspect-video w-full overflow-hidden select-none" onClick={handleVideoTap}>
-        {activeCandidate.isEmbed ? (
+        {formatGuardError ? (
+          <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-[#06080F]">
+            <div className="max-w-md p-5 rounded-2xl bg-amber-500/10 border border-amber-400/35 space-y-2.5">
+              <div className="flex items-center justify-center gap-2 text-[#F5B041] font-display font-bold text-sm">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                Direct Media Stream Required
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">{formatGuardError}</p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {offlinePlaybackUrl && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFormatGuardError('');
+                      setCandidates([
+                        {
+                          url: offlinePlaybackUrl,
+                          tier: 1,
+                          tierLabel: 'Tier 1: Offline Cached (HarunOfflineVideoDB)',
+                          latencyMs: 0,
+                          isHls: false,
+                        },
+                      ]);
+                      setCandIdx(0);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-semibold cursor-pointer"
+                  >
+                    Play Offline Cached Copy
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : activeCandidate.isEmbed ? (
           <iframe
             src={activeUrl}
             title={title || 'Cinema Privacy Player'}
@@ -557,6 +776,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
           <video
             ref={videoRef}
             poster={poster}
+            preload="metadata"
             crossOrigin={corsMode}
             onError={(e) => {
               if (corsMode === 'anonymous' && !activeUrl.startsWith('blob:')) {
@@ -570,7 +790,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
               rotateVideoMirror('Switched to faster mirror');
             }}
             playsInline
-            style={{ filter: `brightness(${brightness})` }}
+            style={{ filter: `brightness(${brightness})`, transform: 'translateZ(0)' }}
             className="w-full h-full object-contain"
           />
         )}
@@ -581,7 +801,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
           </div>
         )}
 
-        {activeCue && !activeCandidate.isEmbed && (
+        {activeCue && !activeCandidate.isEmbed && !formatGuardError && (
           <div className="absolute bottom-6 left-4 right-4 flex justify-center pointer-events-none">
             <div
               style={{ fontSize: `${subFontSize}px`, backgroundColor: `rgba(0,0,0,${subOpacity})` }}
@@ -595,7 +815,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
 
       {/* Controls */}
       <div className="p-4 space-y-3 bg-[#0A0F1D]">
-        {/* Stream Engine Status Pill & 1-Tap Switch Mirror */}
+        {/* Stream Engine Status Pill & Adaptive HLS Quality Selector */}
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#00F0FF]/10 border border-[#00F0FF]/30 text-[10px] font-semibold text-[#00F0FF]">
@@ -605,26 +825,111 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
                 <span className="font-mono text-slate-300">{activeCandidate.latencyMs}ms</span>
               )}
             </span>
+            {isOfflineCached && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
+                <CheckCircle2 className="w-3 h-3" />
+                Offline Cached
+              </span>
+            )}
             {mirrorNotice && (
               <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
                 {mirrorNotice}
               </span>
             )}
           </div>
-          {!src.startsWith('blob:') && (
-            <button
-              type="button"
-              onClick={() => rotateVideoMirror('Switched mirror manually')}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/5 hover:bg-[#00F0FF]/15 border border-white/15 hover:border-[#00F0FF]/40 text-[10px] font-semibold text-slate-200 hover:text-[#00F0FF] cursor-pointer transition"
-            >
-              <RefreshCw className="w-3 h-3" />
-              Switch Mirror / Relay
-            </button>
-          )}
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {hlsLevels.length > 0 && (
+              <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/50 border border-[#00F0FF]/35 text-[10px] font-semibold text-[#00F0FF]">
+                <Sliders className="w-3 h-3 shrink-0" />
+                <select
+                  aria-label="HLS adaptive quality"
+                  value={selectedHlsLevel}
+                  onChange={(e) => {
+                    const lvl = Number(e.target.value);
+                    setSelectedHlsLevel(lvl);
+                    if (hlsRef.current) {
+                      hlsRef.current.currentLevel = lvl;
+                    }
+                  }}
+                  className="bg-transparent text-[#00F0FF] focus:outline-none cursor-pointer"
+                >
+                  <option value={-1} className="bg-[#06080F] text-white">
+                    Auto{currentAutoHeight ? ` (${currentAutoHeight}p)` : ''}
+                  </option>
+                  {hlsLevels.map((lvl) => (
+                    <option key={lvl.index} value={lvl.index} className="bg-[#06080F] text-white">
+                      {lvl.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {!src.startsWith('blob:') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFormatGuardError('');
+                  rotateVideoMirror('Switched mirror manually');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/5 hover:bg-[#00F0FF]/15 border border-white/15 hover:border-[#00F0FF]/40 text-[10px] font-semibold text-slate-200 hover:text-[#00F0FF] cursor-pointer transition"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Switch Mirror / Relay
+              </button>
+            )}
+          </div>
         </div>
 
+        {/* Real-time MB/s Chunked Offline Saver Progress Bar */}
+        {offlineProgress && (
+          <div className="p-3 rounded-xl bg-black/50 border border-[#00F0FF]/35 space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-semibold text-[#00F0FF]">
+                {offlineProgress.phase === 'connecting'
+                  ? 'Connecting stream to HarunOfflineVideoDB...'
+                  : offlineProgress.phase === 'saving'
+                    ? 'Writing encrypted/offline blob to IndexedDB...'
+                    : `Saving Offline: ${offlineProgress.percent > 0 ? `${offlineProgress.percent}%` : formatVideoBytes(offlineProgress.loadedBytes)}`}
+              </span>
+              <div className="flex items-center gap-2 font-mono text-emerald-300">
+                <span>
+                  {formatVideoBytes(offlineProgress.loadedBytes)}
+                  {offlineProgress.totalBytes > 0 ? ` / ${formatVideoBytes(offlineProgress.totalBytes)}` : ''}
+                </span>
+                {offlineProgress.mbPerSec > 0 && <span>• {offlineProgress.mbPerSec} MB/s</span>}
+                {savingOffline && (
+                  <button
+                    type="button"
+                    onClick={() => offlineAbortRef.current?.abort()}
+                    className="p-1 rounded-md bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 cursor-pointer"
+                    aria-label="Cancel offline save"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-[#00F0FF] to-[#10B981] transition-all duration-150"
+                style={{
+                  width: `${
+                    offlineProgress.totalBytes > 0
+                      ? Math.max(4, offlineProgress.percent)
+                      : offlineProgress.phase === 'saving'
+                        ? 100
+                        : 45
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         {savedSnapMsg && <div className="text-xs text-emerald-400 font-semibold">{savedSnapMsg}</div>}
-        {!activeCandidate.isEmbed && (
+        {!activeCandidate.isEmbed && !formatGuardError && (
           <div className="flex items-center gap-3">
             <span className="text-xs font-mono text-slate-400">{fmt(currentTime)}</span>
             <input
@@ -644,7 +949,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            {!activeCandidate.isEmbed && (
+            {!activeCandidate.isEmbed && !formatGuardError && (
               <>
                 <button
                   type="button"
@@ -697,11 +1002,25 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
 
             <button
               type="button"
+              onClick={saveVideoOfflineChunked}
+              disabled={savingOffline}
+              className="min-h-[40px] px-3 rounded-xl bg-[#00F0FF]/15 border border-[#00F0FF]/40 text-xs font-semibold text-[#00F0FF] hover:bg-[#00F0FF]/25 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <HardDriveDownload className="w-3.5 h-3.5" />
+              {savingOffline
+                ? 'Caching...'
+                : isOfflineCached
+                  ? 'Saved Offline ✓'
+                  : 'Save Offline'}
+            </button>
+
+            <button
+              type="button"
               onClick={downloadVideo}
               disabled={downloadingVid}
               className="min-h-[40px] px-3 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
-              <Download className="w-3.5 h-3.5" /> {downloadingVid ? 'Downloading...' : 'Download Video (⬇)'}
+              <Download className="w-3.5 h-3.5" /> {downloadingVid ? 'Downloading...' : 'Download Video'}
             </button>
 
             <button
@@ -737,10 +1056,10 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
               }}
               className="min-h-[40px] px-3 rounded-xl bg-[#F5B041]/15 border border-[#F5B041]/40 text-xs font-semibold text-[#F5B041] flex items-center gap-1.5 cursor-pointer"
             >
-              <Bookmark className="w-3.5 h-3.5" /> Bookmark Moment (🔖)
+              <Bookmark className="w-3.5 h-3.5" /> Bookmark Moment
             </button>
 
-            {!activeCandidate.isEmbed && (
+            {!activeCandidate.isEmbed && !formatGuardError && (
               <>
                 <button
                   type="button"
@@ -764,7 +1083,7 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {!activeCandidate.isEmbed && (
+            {!activeCandidate.isEmbed && !formatGuardError && (
               <>
                 {/* Volume & Brightness */}
                 <div className="flex items-center gap-1.5 text-xs text-slate-300">

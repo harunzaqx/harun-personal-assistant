@@ -3,21 +3,35 @@ import {
   Disc3,
   Film,
   Gamepad2,
+  HardDrive,
   Music,
   Play,
   Search,
   Sparkles,
+  Trash2,
   Trophy,
   Upload,
 } from 'lucide-react';
 import { CinemaVideoPlayer } from '../components/CinemaVideoPlayer';
 import { ArcadeStudio } from '../components/ArcadeGames';
+import { FootballMatchdayHub } from '../components/FootballMatchdayHub';
 import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
 import { sanitizeMediaUrl } from '../utils/sanitize';
-import { isHttpMediaUrl, resolveUniversalMediaUrl } from '../utils/streamingEngine';
+import {
+  isHttpMediaUrl,
+  isLikelyNonMediaWebpageUrl,
+  resolveUniversalMediaUrl,
+} from '../utils/streamingEngine';
+import {
+  deleteOfflineVideoFromIDB,
+  formatVideoBytes,
+  getOfflineVideoRecord,
+  listOfflineVideosFromIDB,
+  OfflineVideoMeta,
+} from '../utils/offlineVideoDB';
 
 const PIANO_NOTES = [
   { label: 'C4', freq: 261.63 },
@@ -47,8 +61,14 @@ export const EntertainmentView: React.FC = () => {
   const [activeVideo, setActiveVideo] = useState<{ src: string; title: string; poster?: string; embedUrl?: string } | null>(null);
   const [searchingVids, setSearchingVids] = useState(false);
   const [vidError, setVidError] = useState('');
+  const [offlineVideos, setOfflineVideos] = useState<OfflineVideoMeta[]>([]);
   const localVidRef = useRef<HTMLInputElement | null>(null);
   const localVidUrlRef = useRef<string | null>(null);
+
+  const refreshOfflineVideos = React.useCallback(async () => {
+    const list = await listOfflineVideosFromIDB();
+    setOfflineVideos(list);
+  }, []);
 
   // 8-Step Drum Beat Maker
   const [beatGrid, setBeatGrid] = useState<boolean[][]>([
@@ -66,6 +86,10 @@ export const EntertainmentView: React.FC = () => {
   const [storyNode, setStoryNode] = useState(0);
   const zenCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [newWatchTitle, setNewWatchTitle] = useState('');
+
+  useEffect(() => {
+    void refreshOfflineVideos();
+  }, [refreshOfflineVideos]);
 
   useEffect(() => {
     const unsubscribe = subscribeAudioFocus('beat', () => setBeatPlaying(false));
@@ -176,9 +200,21 @@ export const EntertainmentView: React.FC = () => {
         ]);
         return;
       }
+      if (isLikelyNonMediaWebpageUrl(safeUrl)) {
+        setVidError(
+          'This looks like a webpage URL rather than a direct media stream. Paste a direct .mp4, .m3u8 (HLS), .webm, .ogg, Cloudinary media URL, supported video link, or open a local video file.'
+        );
+        return;
+      }
       setActiveVideo({ src: safeUrl, title: 'Direct Stream' });
     } catch {
-      setActiveVideo({ src: safeUrl, title: 'Direct Stream' });
+      if (isLikelyNonMediaWebpageUrl(safeUrl)) {
+        setVidError(
+          'This looks like a webpage URL rather than a direct media stream. Direct media stream links (.mp4, .m3u8, .webm) or local files are supported.'
+        );
+      } else {
+        setActiveVideo({ src: safeUrl, title: 'Direct Stream' });
+      }
     } finally {
       setSearchingVids(false);
     }
@@ -378,10 +414,72 @@ export const EntertainmentView: React.FC = () => {
               title={activeVideo.title}
               poster={activeVideo.poster}
               fallbackEmbedUrl={activeVideo.embedUrl}
+              onOfflineLibraryChanged={() => void refreshOfflineVideos()}
             />
           ) : (
             <div className="glass-panel rounded-2xl p-10 text-center text-sm text-slate-400">
-              Search an online lecture/video above, paste a YouTube / Google Drive / Dropbox / `.m3u8` / MP4 link, or open a local `.mp4` / `.webm` file to launch the Cinema Video Player.
+              Search an online lecture/video above, paste a `.m3u8` / `.mp4` / `.webm` / Cloudinary / YouTube / Drive link, or open a local video file to launch the Cinema Video Player.
+            </div>
+          )}
+
+          {offlineVideos.length > 0 && (
+            <div className="glass-panel rounded-2xl p-4 space-y-3 border border-emerald-500/25">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display font-bold text-white text-sm flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-[#10B981]" />
+                  Offline Cached Videos (HarunOfflineVideoDB · {offlineVideos.length})
+                </h3>
+                <span className="text-[11px] font-mono text-emerald-300">100% Offline Ready</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {offlineVideos.map((ov) => (
+                  <div
+                    key={ov.id}
+                    className="p-3 rounded-xl bg-black/45 border border-white/10 flex items-center justify-between gap-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        SoundFX.click();
+                        const rec = await getOfflineVideoRecord(ov.id);
+                        if (!rec?.blob) return;
+                        if (localVidUrlRef.current) URL.revokeObjectURL(localVidUrlRef.current);
+                        const objUrl = URL.createObjectURL(rec.blob);
+                        localVidUrlRef.current = objUrl;
+                        setVidError('');
+                        setActiveVideo({
+                          src: objUrl,
+                          title: rec.title,
+                          poster: rec.poster,
+                        });
+                      }}
+                      className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
+                        <Play className="w-4 h-4 text-emerald-300" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white truncate">{ov.title}</div>
+                        <div className="text-[10px] font-mono text-slate-400">
+                          {formatVideoBytes(ov.bytes)} · {ov.savedAt.slice(0, 10)}
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        SoundFX.click();
+                        await deleteOfflineVideoFromIDB(ov.id);
+                        void refreshOfflineVideos();
+                      }}
+                      aria-label={`Delete offline video ${ov.title}`}
+                      className="p-2 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -531,32 +629,17 @@ export const EntertainmentView: React.FC = () => {
         </div>
       )}
 
-      {/* SECTION 4: FOOTBALL DREAM XI, WATCHLIST, ZEN & SPIN WHEEL */}
+      {/* SECTION 4: FOOTBALL MATCHDAY HUB, DREAM XI, WATCHLIST, ZEN & SPIN WHEEL */}
       {section === 'culture' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Football Dream XI */}
-          <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h3 className="font-display font-bold text-white">Interactive Football Dream XI</h3>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {vault.dreamXI.map((pl, idx) => (
-                <div key={pl.slot} className="p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-500/25">
-                  <div className="text-[10px] font-mono text-emerald-400">{pl.slot}</div>
-                  <input
-                    type="text"
-                    value={pl.name}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      updateVault((prev) => ({
-                        ...prev,
-                        dreamXI: prev.dreamXI.map((x, i) => (i === idx ? { ...x, name: val } : x)),
-                      }));
-                    }}
-                    className="w-full bg-transparent text-xs font-semibold text-white focus:outline-none"
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
+          <FootballMatchdayHub
+            onLaunchStreamInCinema={(streamUrl, matchTitle) => {
+              setVidError('');
+              setVidUrlInput(streamUrl);
+              setActiveVideo({ src: streamUrl, title: matchTitle });
+              setSection('cinema');
+            }}
+          />
 
           {/* Brain-Break Spin Wheel & CYOA */}
           <div className="glass-panel rounded-2xl p-5 space-y-4">

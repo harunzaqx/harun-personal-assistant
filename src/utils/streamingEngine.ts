@@ -204,6 +204,70 @@ export function isHttpMediaUrl(input: string): boolean {
   }
 }
 
+export function isDirectMediaFileOrStreamUrl(input: string): boolean {
+  const trimmed = (input || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('blob:') || trimmed.startsWith('/api/')) return true;
+  if (isHlsStreamUrl(trimmed)) return true;
+  try {
+    const u = new URL(trimmed);
+    const path = u.pathname.toLowerCase();
+    const host = u.hostname.toLowerCase();
+    if (/\.(mp4|m4v|webm|ogg|ogv|mov|mkv|ts|mpd|mp3|m4a|aac|wav)(\?|#|$)/i.test(path)) {
+      return true;
+    }
+    if (host.includes('cloudinary.com') && (path.includes('/video/') || path.includes('/raw/'))) {
+      return true;
+    }
+    if (
+      host.includes('googlevideo.com') ||
+      host.includes('dl.dropboxusercontent.com') ||
+      host.includes('archive.org')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isLikelyNonMediaWebpageUrl(input: string): boolean {
+  const trimmed = (input || '').trim();
+  if (!trimmed || !isHttpMediaUrl(trimmed)) return false;
+  if (isDirectMediaFileOrStreamUrl(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase();
+    const knownEmbedOrSocial = [
+      'youtu.be',
+      'youtube.com',
+      'youtube-nocookie.com',
+      'vimeo.com',
+      'tiktok.com',
+      'instagram.com',
+      'facebook.com',
+      'fb.watch',
+      'x.com',
+      'twitter.com',
+      'drive.google.com',
+      'dropbox.com',
+    ];
+    if (knownEmbedOrSocial.some((d) => host === d || host.endsWith(`.${d}`))) {
+      return false;
+    }
+    const path = u.pathname.toLowerCase();
+    if (!path || path === '/' || /\.(html?|php|aspx?|jsp)(\?|$)/i.test(path)) {
+      return true;
+    }
+    // Generic article/webpage path without media extension or stream query hint
+    const hasStreamHint = /(stream|manifest|playlist|m3u8|mp4|video|media)/i.test(u.search);
+    return !hasStreamHint && !/\.[a-z0-9]{2,5}$/i.test(path);
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeMediaSourceUrl(rawUrl: string): NormalizedSourceInfo {
   const cleaned = sanitizeMediaUrl(rawUrl);
   if (!cleaned) {
