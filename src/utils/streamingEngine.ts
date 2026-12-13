@@ -312,13 +312,96 @@ export function normalizeMediaSourceUrl(rawUrl: string): NormalizedSourceInfo {
   }
 }
 
+const YOUTUBE_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{6,20}$/;
+
+export function isValidYouTubeVideoId(id: string | undefined | null): id is string {
+  return Boolean(id && YOUTUBE_VIDEO_ID_RE.test(id));
+}
+
+export function extractYouTubeVideoIdFromTrack(track: TrackItem | null | undefined): string | null {
+  if (!track) return null;
+  if (track.embedUrl) {
+    const normEmbed = normalizeMediaSourceUrl(track.embedUrl);
+    if (normEmbed.sourceKind === 'youtube' && isValidYouTubeVideoId(normEmbed.videoId)) {
+      return normEmbed.videoId;
+    }
+  }
+  if (track.streamUrl) {
+    const normStream = normalizeMediaSourceUrl(track.streamUrl);
+    if (normStream.sourceKind === 'youtube' && isValidYouTubeVideoId(normStream.videoId)) {
+      return normStream.videoId;
+    }
+  }
+  if (track.fallbackUrl) {
+    const normFb = normalizeMediaSourceUrl(track.fallbackUrl);
+    if (normFb.sourceKind === 'youtube' && isValidYouTubeVideoId(normFb.videoId)) {
+      return normFb.videoId;
+    }
+  }
+  if (track.id.startsWith('piped_') || track.id.startsWith('inv_')) {
+    const idPart = track.id.replace(/^(piped_|inv_)/, '');
+    if (isValidYouTubeVideoId(idPart)) return idPart;
+  }
+  return null;
+}
+
+export async function resolveFallbackYouTubeVideoId(track: TrackItem): Promise<string | null> {
+  const existing = extractYouTubeVideoIdFromTrack(track);
+  if (existing) return existing;
+
+  const q = `${track.title} ${track.artist}`.replace(/\b(Independent Artist|Archive Audio|Audio Mirror|Local Library)\b/gi, '').trim();
+  if (!q) return null;
+
+  // Race Piped mirrors for a matching videoId
+  try {
+    const piped = await raceHealthyMirrors(
+      DEFAULT_PIPED_MIRRORS,
+      async (mirror, signal) => {
+        const r = await fetch(`${mirror}/search?q=${encodeURIComponent(q)}&filter=music_songs`, { signal });
+        if (!r.ok) throw new Error('piped fallback err');
+        const j = (await r.json()) as { items?: Array<{ url?: string }> };
+        for (const item of j.items || []) {
+          const m = item.url?.match(/(?:[?&]v=|\/embed\/|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{6,20})/);
+          if (m?.[1] && isValidYouTubeVideoId(m[1])) return m[1];
+        }
+        throw new Error('no piped fallback id');
+      },
+      2600
+    );
+    if (isValidYouTubeVideoId(piped.result)) return piped.result;
+  } catch {
+    // Fall through to Invidious
+  }
+
+  try {
+    const inv = await raceHealthyMirrors(
+      DEFAULT_INVIDIOUS_MIRRORS,
+      async (mirror, signal) => {
+        const r = await fetch(`${mirror}/api/v1/search?q=${encodeURIComponent(q)}&type=video`, { signal });
+        if (!r.ok) throw new Error('inv fallback err');
+        const list = (await r.json()) as Array<{ videoId?: string }>;
+        for (const item of list || []) {
+          if (isValidYouTubeVideoId(item.videoId)) return item.videoId;
+        }
+        throw new Error('no inv fallback id');
+      },
+      2600
+    );
+    if (isValidYouTubeVideoId(inv.result)) return inv.result;
+  } catch {
+    // ignore
+  }
+
+  return null;
+}
+
 async function resolveAudiusDirectCandidates(trackIdRaw: string): Promise<AudioCandidate[]> {
-  const trackId = trackIdRaw.replace(/^audius_|^aud_/, '');
+  const trackId = trackIdRaw.replace(/^audius_|^aud_/, '').split('?')[0];
   if (!trackId) return [];
   let nodes = [...DEFAULT_AUDIUS_NODES];
   try {
     const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 2500);
+    const t = setTimeout(() => controller.abort(), 1800);
     const res = await fetch('https://api.audius.co', { signal: controller.signal });
     clearTimeout(t);
     if (res.ok) {
@@ -337,26 +420,18 @@ async function resolveAudiusDirectCandidates(trackIdRaw: string): Promise<AudioC
     out.push({
       url: direct,
       tier: 1,
-      tierLabel: 'Tier 1: Audius Direct',
-      latencyMs: 180,
-      preferCors: true,
+      tierLabel: 'Stage 1: Direct Native Audio',
+      latencyMs: 160,
+      preferCors: false,
       mirrorHost: new URL(node).hostname,
     });
   }
-  out.push({
-    url: `/api/media/audius-stream/${encodeURIComponent(trackId)}`,
-    tier: 4,
-    tierLabel: 'Tier 4: Edge CORS Relay',
-    latencyMs: 260,
-    preferCors: true,
-    mirrorHost: 'edge-relay',
-  });
   return out;
 }
 
 async function resolveVideoIdDirectAudio(videoId: string): Promise<AudioCandidate[]> {
   const candidates: AudioCandidate[] = [];
-  // Race Piped instances client-side first
+  // Stage 2: Race Piped and Invidious direct audio mirrors (zero /api/stream proxy, zero forced CORS)
   try {
     const piped = await raceHealthyMirrors(
       DEFAULT_PIPED_MIRRORS,
@@ -372,24 +447,16 @@ async function resolveVideoIdDirectAudio(videoId: string): Promise<AudioCandidat
         if (sorted.length === 0 || !sorted[0].url) throw new Error('no piped audio');
         return sorted.slice(0, 2).map((s) => s.url as string);
       },
-      DEFAULT_TIMEOUT_MS
+      2200
     );
     for (const rawUrl of piped.result) {
       candidates.push({
         url: rawUrl,
         tier: 2,
-        tierLabel: 'Tier 2: Fast Audio Mirror',
+        tierLabel: 'Stage 2: Fast Audio Mirror',
         latencyMs: piped.latencyMs,
-        preferCors: true,
+        preferCors: false,
         mirrorHost: new URL(piped.mirror).hostname,
-      });
-      candidates.push({
-        url: buildEdgeRelayUrl(rawUrl),
-        tier: 4,
-        tierLabel: 'Tier 4: Edge CORS Relay',
-        latencyMs: piped.latencyMs + 45,
-        preferCors: true,
-        mirrorHost: 'edge-relay',
       });
     }
   } catch {
@@ -412,39 +479,23 @@ async function resolveVideoIdDirectAudio(videoId: string): Promise<AudioCandidat
           if (audios.length === 0 || !audios[0].url) throw new Error('no inv audio');
           return audios.slice(0, 2).map((a) => a.url as string);
         },
-        DEFAULT_TIMEOUT_MS
+        2200
       );
       for (const rawUrl of inv.result) {
         candidates.push({
-          url: buildEdgeRelayUrl(rawUrl),
-          tier: 4,
-          tierLabel: 'Tier 4: Edge CORS Relay',
-          latencyMs: inv.latencyMs + 40,
-          preferCors: true,
-          mirrorHost: new URL(inv.mirror).hostname,
-        });
-        candidates.push({
           url: rawUrl,
           tier: 2,
-          tierLabel: 'Tier 2: Fast Audio Mirror',
+          tierLabel: 'Stage 2: Fast Audio Mirror',
           latencyMs: inv.latencyMs,
           preferCors: false,
           mirrorHost: new URL(inv.mirror).hostname,
         });
       }
     } catch {
-      // keep Express proxy fallback below
+      // Stage 3 YouTube Engine will take over cleanly if no direct stream resolves
     }
   }
 
-  candidates.push({
-    url: `/api/media/piped-audio/${encodeURIComponent(videoId)}`,
-    tier: 2,
-    tierLabel: 'Tier 2: Fast Audio Mirror',
-    latencyMs: 280,
-    preferCors: true,
-    mirrorHost: 'local-relay',
-  });
   return candidates;
 }
 
@@ -603,46 +654,27 @@ export async function resolveTrackAudioCandidates(track: TrackItem): Promise<Aud
         norm.directUrl.includes('cloudinary.com') ||
         norm.directUrl.includes('jamendo.com');
       const isLocalRoute = norm.directUrl.startsWith('/api/');
-      const host = norm.directUrl.startsWith('http') ? new URL(norm.directUrl).hostname : 'relay';
-      if (isLocalRoute) {
-        candidates.push({
-          url: norm.directUrl,
-          tier: norm.directUrl.includes('ia-audio') ? 3 : 2,
-          tierLabel: norm.directUrl.includes('ia-audio') ? 'Tier 3: Open Archive/CDN' : 'Tier 2: Fast Audio Mirror',
-          latencyMs: 210,
-          preferCors: true,
-          mirrorHost: host,
-        });
-      } else {
-        candidates.push({
-          url: norm.directUrl,
-          tier: isArchiveOrCloudinary ? 3 : 1,
-          tierLabel: isArchiveOrCloudinary ? 'Tier 3: Open Archive/CDN' : 'Tier 1: Direct Stream',
-          latencyMs: 160,
-          preferCors: true,
-          mirrorHost: host,
-        });
-        candidates.push({
-          url: buildEdgeRelayUrl(norm.directUrl),
-          tier: 4,
-          tierLabel: 'Tier 4: Edge CORS Relay',
-          latencyMs: 240,
-          preferCors: true,
-          mirrorHost: 'edge-relay',
-        });
-      }
+      const host = norm.directUrl.startsWith('http') ? new URL(norm.directUrl).hostname : 'archive';
+      candidates.push({
+        url: norm.directUrl,
+        tier: isArchiveOrCloudinary || isLocalRoute ? 1 : 1,
+        tierLabel: isArchiveOrCloudinary ? 'Stage 1: Direct Archive/CDN' : 'Stage 1: Direct Native Audio',
+        latencyMs: 160,
+        preferCors: false,
+        mirrorHost: host,
+      });
     }
   }
 
   if (track.fallbackUrl) {
     const safeFb = sanitizeMediaUrl(track.fallbackUrl);
-    if (safeFb && !candidates.some((c) => c.url === safeFb)) {
+    if (safeFb && !safeFb.startsWith('/api/stream') && !candidates.some((c) => c.url === safeFb)) {
       candidates.push({
         url: safeFb,
-        tier: 3,
-        tierLabel: 'Tier 3: Backup Mirror',
-        latencyMs: 260,
-        preferCors: true,
+        tier: 2,
+        tierLabel: 'Stage 2: Backup Direct Mirror',
+        latencyMs: 220,
+        preferCors: false,
         mirrorHost: 'backup',
       });
     }
@@ -652,10 +684,10 @@ export async function resolveTrackAudioCandidates(track: TrackItem): Promise<Aud
     if (safeCloud && !candidates.some((c) => c.url === safeCloud)) {
       candidates.push({
         url: safeCloud,
-        tier: 3,
-        tierLabel: 'Tier 3: Cloudinary CDN',
-        latencyMs: 150,
-        preferCors: true,
+        tier: 1,
+        tierLabel: 'Stage 1: Cloudinary CDN',
+        latencyMs: 140,
+        preferCors: false,
         mirrorHost: 'res.cloudinary.com',
       });
     }
@@ -663,13 +695,13 @@ export async function resolveTrackAudioCandidates(track: TrackItem): Promise<Aud
   if (Array.isArray(track.mirrorCandidates)) {
     for (const m of track.mirrorCandidates) {
       const safeM = sanitizeMediaUrl(m);
-      if (safeM && !candidates.some((c) => c.url === safeM)) {
+      if (safeM && !safeM.startsWith('/api/stream') && !candidates.some((c) => c.url === safeM)) {
         candidates.push({
-          url: buildEdgeRelayUrl(safeM),
-          tier: 4,
-          tierLabel: 'Tier 4: Edge CORS Relay',
-          latencyMs: 280,
-          preferCors: true,
+          url: safeM,
+          tier: 2,
+          tierLabel: 'Stage 2: Fast Audio Mirror',
+          latencyMs: 240,
+          preferCors: false,
           mirrorHost: 'mirror',
         });
       }
@@ -680,7 +712,7 @@ export async function resolveTrackAudioCandidates(track: TrackItem): Promise<Aud
   const deduped: AudioCandidate[] = [];
   const seen = new Set<string>();
   for (const c of candidates) {
-    if (!c.url || seen.has(c.url)) continue;
+    if (!c.url || c.url.startsWith('/api/stream') || seen.has(c.url)) continue;
     seen.add(c.url);
     deduped.push(c);
   }
@@ -860,7 +892,7 @@ export async function searchAudioMirrorsClient(query: string): Promise<TrackItem
       3500
     );
     for (const item of piped.result.slice(0, 8)) {
-      const vid = item.url?.split('v=')[1] || '';
+      const vid = item.url?.match(/(?:[?&]v=|\/embed\/|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{6,20})/)?.[1] || '';
       if (!vid) continue;
       collected.push({
         id: `piped_${vid}`,
@@ -951,7 +983,7 @@ export async function searchVideoMirrorsClient(query: string): Promise<
       3500
     );
     for (const item of piped.result.slice(0, 8)) {
-      const vid = item.url?.split('v=')[1] || '';
+      const vid = item.url?.match(/(?:[?&]v=|\/embed\/|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{6,20})/)?.[1] || '';
       if (!vid) continue;
       videos.push({
         id: `piped_vid_${vid}`,

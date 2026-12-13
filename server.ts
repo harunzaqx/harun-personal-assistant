@@ -1823,7 +1823,8 @@ app.get('/api/media/music-search', async (req: Request, res: Response) => {
       })
     );
     for (const item of pipedItems.slice(0, 8)) {
-      const vidId = item.url?.split('v=')[1] || '';
+      const vidMatch = item.url?.match(/(?:[?&]v=|\/embed\/|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{6,20})/);
+      const vidId = vidMatch?.[1] || '';
       if (!vidId) continue;
       results.push({
         id: `piped_${vidId}`,
@@ -2066,7 +2067,8 @@ app.get('/api/media/video-search', async (req: Request, res: Response) => {
       })
     );
     for (const item of pipedItems.slice(0, 8)) {
-      const vidId = item.url?.split('v=')[1];
+      const vidMatch = item.url?.match(/(?:[?&]v=|\/embed\/|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{6,20})/);
+      const vidId = vidMatch?.[1] || '';
       if (!vidId) continue;
       videos.push({
         id: `piped_vid_${vidId}`,

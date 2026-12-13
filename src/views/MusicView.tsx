@@ -208,20 +208,24 @@ export const MusicView: React.FC = () => {
         timeoutMs: 8500,
       });
       if (res.ok && isJsonResponse(res)) {
-        const data = (await res.json()) as { tracks: TrackItem[] };
-        setResults(data.tracks || []);
-        return;
+        const data = (await res.json()) as { tracks?: TrackItem[] };
+        if (Array.isArray(data.tracks) && data.tracks.length > 0) {
+          setResults(data.tracks);
+          return;
+        }
       }
 
-      const tracks = await (async () => {
-        const { searchAudioMirrorsClient } = await import('../utils/streamingEngine');
-        return searchAudioMirrorsClient(finalQuery);
-      })();
-      if (tracks.length > 0) {
-        setResults(tracks);
-      }
+      const { searchAudioMirrorsClient } = await import('../utils/streamingEngine');
+      const tracks = await searchAudioMirrorsClient(finalQuery);
+      setResults(tracks);
     } catch {
-      // offline safe exit
+      try {
+        const { searchAudioMirrorsClient } = await import('../utils/streamingEngine');
+        const tracks = await searchAudioMirrorsClient(finalQuery);
+        if (tracks.length > 0) setResults(tracks);
+      } catch {
+        // offline safe exit
+      }
     } finally {
       setSearching(false);
     }

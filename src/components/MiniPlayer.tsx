@@ -437,11 +437,29 @@ export const MiniPlayer: React.FC = () => {
       }
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+      let usedLiveFft = false;
       if (analyserNode && isPlaying && !separatorCorsBlocked) {
         analyserNode.getByteFrequencyData(dataArray);
-      } else {
         for (let i = 0; i < dataArray.length; i++) {
-          dataArray[i] = isPlaying ? 70 + Math.sin(Date.now() * 0.006 + i * 0.6) * 45 : 14;
+          if (dataArray[i] > 0) {
+            usedLiveFft = true;
+            break;
+          }
+        }
+      }
+      if (!usedLiveFft) {
+        const tNow = Date.now() * 0.006;
+        for (let i = 0; i < dataArray.length; i++) {
+          if (!isPlaying) {
+            dataArray[i] = 14;
+          } else {
+            const wave =
+              88 +
+              Math.sin(tNow + i * 0.55) * 44 +
+              Math.cos(tNow * 1.7 + i * 0.32) * 32 +
+              Math.sin(tNow * 2.4 + i * 0.9) * 18;
+            dataArray[i] = Math.max(16, Math.min(235, Math.round(wave)));
+          }
         }
       }
 
