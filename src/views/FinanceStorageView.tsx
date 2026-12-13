@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Briefcase,
+  Check,
   CheckCircle2,
   Cloud,
   CloudUpload,
+  Copy,
   CreditCard,
   DollarSign,
   HardDrive,
@@ -22,6 +24,7 @@ import { useVault } from '../context/VaultContext';
 import { useMusic } from '../context/MusicContext';
 import { PaymentMethodVaultItem, SideHustleEntry } from '../types/vault';
 import { HaveToBuyView } from './HaveToBuyView';
+import { DigitalWalletFaydaPanel } from '../components/featuresV10/DigitalWalletFaydaPanel';
 import { SoundFX } from '../utils/soundfx';
 import { createDefaultFeaturesV7, createDefaultFeaturesV8 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
@@ -55,7 +58,7 @@ export const FinanceStorageView: React.FC = () => {
     unregisterBackHandler,
   } = useVault();
   const { refreshOfflineLibrary } = useMusic();
-  const [tab, setTab] = useState<'budget' | 'buy' | 'tools' | 'hustles' | 'cloud'>('budget');
+  const [tab, setTab] = useState<'budget' | 'buy' | 'tools' | 'hustles' | 'cloud' | 'wallet_id'>('budget');
 
   const [offlineAudioBytes, setOfflineAudioBytes] = useState(0);
   const [offlineAudioTracks, setOfflineAudioTracks] = useState<Array<{ id: string; cloudUrl?: string }>>([]);
@@ -63,6 +66,7 @@ export const FinanceStorageView: React.FC = () => {
   const [cloudTestResult, setCloudTestResult] = useState<CloudConnectorTestResult | null>(null);
   const [syncingMedia, setSyncingMedia] = useState(false);
   const [syncStatusText, setSyncStatusText] = useState('');
+  const [sqlCopied, setSqlCopied] = useState(false);
 
   // Side-Hustle form (Feature #11)
   const [shTitle, setShTitle] = useState('');
@@ -539,6 +543,7 @@ export const FinanceStorageView: React.FC = () => {
           { id: 'buy', label: 'Have to Buy Roadmap', icon: ShoppingBag },
           { id: 'hustles', label: 'Side-Hustles & What-If', icon: Briefcase },
           { id: 'tools', label: 'Savings, Debts & Splitter', icon: DollarSign },
+          { id: 'wallet_id', label: 'Digital Wallet & Fayda ID', icon: ShieldCheck },
           { id: 'cloud', label: 'Cloud Storage & Auto-Extend', icon: Cloud },
         ].map((t) => {
           const Icon = t.icon;
@@ -556,6 +561,8 @@ export const FinanceStorageView: React.FC = () => {
           );
         })}
       </div>
+
+      {tab === 'wallet_id' && <DigitalWalletFaydaPanel />}
 
       {/* TAB 1: BUDGET, WALLETS & ENVELOPES */}
       {tab === 'budget' && (
@@ -1602,6 +1609,62 @@ export const FinanceStorageView: React.FC = () => {
                   </div>
                 </div>
               )}
+
+              <details className="rounded-xl bg-black/40 border border-white/10 p-3 text-[11px] text-slate-300">
+                <summary className="cursor-pointer font-semibold text-[#00F0FF] select-none">
+                  Supabase Cross-Device Cloud Login SQL Setup (Paste Once in SQL Editor)
+                </summary>
+                <div className="mt-2.5 space-y-2">
+                  <p className="text-slate-400 leading-relaxed">
+                    Run this SQL in your Supabase SQL Editor once to enable zero-trust cross-device login &amp; encrypted vault sync (<code className="text-slate-200">harun_vault_sync</code>). Only salted PBKDF2 verifiers &amp; AES-256-GCM blobs are stored—zero plaintext passwords.
+                  </p>
+                  <div className="relative">
+                    <pre className="p-2.5 rounded-lg bg-black/70 border border-white/10 text-[10px] font-mono text-emerald-300 overflow-x-auto leading-relaxed">
+{`CREATE TABLE IF NOT EXISTS public.harun_vault_sync (
+  id text PRIMARY KEY,
+  email_hash text NOT NULL,
+  username_hash text NOT NULL,
+  full_name text,
+  username text,
+  email text,
+  role text,
+  status text,
+  salt text NOT NULL,
+  auth_verifier text NOT NULL,
+  recovery_key_hash text,
+  pin_hash text,
+  sec_q1 text,
+  sec_a1_hash text,
+  sec_q2 text,
+  sec_a2_hash text,
+  storage_quota_mb integer DEFAULT 1024,
+  created_at timestamptz DEFAULT now(),
+  encrypted_vault jsonb,
+  updated_at timestamptz DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_harun_vault_sync_email_hash ON public.harun_vault_sync (email_hash);
+CREATE INDEX IF NOT EXISTS idx_harun_vault_sync_username_hash ON public.harun_vault_sync (username_hash);
+ALTER TABLE public.harun_vault_sync ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Anon sync access" ON public.harun_vault_sync FOR ALL USING (true) WITH CHECK (true);`}
+                    </pre>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const sql = `CREATE TABLE IF NOT EXISTS public.harun_vault_sync (\n  id text PRIMARY KEY,\n  email_hash text NOT NULL,\n  username_hash text NOT NULL,\n  full_name text,\n  username text,\n  email text,\n  role text,\n  status text,\n  salt text NOT NULL,\n  auth_verifier text NOT NULL,\n  recovery_key_hash text,\n  pin_hash text,\n  sec_q1 text,\n  sec_a1_hash text,\n  sec_q2 text,\n  sec_a2_hash text,\n  storage_quota_mb integer DEFAULT 1024,\n  created_at timestamptz DEFAULT now(),\n  encrypted_vault jsonb,\n  updated_at timestamptz DEFAULT now()\n);\nCREATE INDEX IF NOT EXISTS idx_harun_vault_sync_email_hash ON public.harun_vault_sync (email_hash);\nCREATE INDEX IF NOT EXISTS idx_harun_vault_sync_username_hash ON public.harun_vault_sync (username_hash);\nALTER TABLE public.harun_vault_sync ENABLE ROW LEVEL SECURITY;\nCREATE POLICY "Anon sync access" ON public.harun_vault_sync FOR ALL USING (true) WITH CHECK (true);`;
+                        void navigator.clipboard?.writeText(sql).then(() => {
+                          SoundFX.click();
+                          setSqlCopied(true);
+                          window.setTimeout(() => setSqlCopied(false), 2000);
+                        });
+                      }}
+                      className="mt-2 min-h-[34px] px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {sqlCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-[#00F0FF]" />}
+                      {sqlCopied ? 'SQL Copied!' : 'Copy Supabase Table SQL'}
+                    </button>
+                  </div>
+                </div>
+              </details>
             </div>
 
           {/* Auto-Extend Cloud Storage Engine (Visa & Ethiopian Banks) */}

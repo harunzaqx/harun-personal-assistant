@@ -514,6 +514,9 @@ export interface SettingsState {
   showStatusIndicators: boolean;
   aiVibe: AIVibeMode;
   spruceVoiceName: string;
+  spruceVoiceEngine?: 'neural' | 'offline_deep';
+  spruceNeuralVoice?: 'en-US-AndrewMultilingualNeural' | 'en-US-GuyNeural' | 'en-US-ChristopherNeural';
+  spruceOfflinePitch?: number;
 }
 
 export type WhatTheySayRecordType =
@@ -885,6 +888,146 @@ export interface FeaturesV9State {
   customBrandProducts: CustomBrandProductV9[];
 }
 
+export type CardProviderV10 =
+  | 'Visa'
+  | 'Mastercard'
+  | 'CBE'
+  | 'Telebirr'
+  | 'Bank of Abyssinia'
+  | 'Awash'
+  | 'Dashen'
+  | 'Other';
+
+export interface WalletCardItemV10 {
+  id: string;
+  label: string;
+  provider: CardProviderV10;
+  cardNumber: string;
+  expiry: string;
+  cvv: string;
+  holderName: string;
+  notes: string;
+  updatedAt: string;
+}
+
+export interface SavedCredentialItemV10 {
+  id: string;
+  service: string;
+  username: string;
+  password: string;
+  url: string;
+  notes: string;
+  updatedAt: string;
+}
+
+export interface FaydaIdRecordV10 {
+  fan16: string;
+  fin12: string;
+  fullName: string;
+  dateOfBirth: string;
+  phone: string;
+  issueDate: string;
+  expiryDate: string;
+  frontBlobId?: string;
+  frontFileName?: string;
+  frontCloudUrl?: string;
+  backBlobId?: string;
+  backFileName?: string;
+  backCloudUrl?: string;
+  updatedAt: string;
+}
+
+export interface ResultPhotoEntryV10 {
+  id: string;
+  subjectName: string;
+  reason: string;
+  scoreGet: number;
+  scoreOutOf: number;
+  semesterLabel: string;
+  notes: string;
+  mediaBlobId: string;
+  fileName: string;
+  mimeType: string;
+  cloudUrl?: string;
+  capturedAt: string;
+}
+
+export interface SecretMediaItemV10 {
+  id: string;
+  title: string;
+  kind: 'photo' | 'video' | 'document';
+  mediaBlobId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  notes: string;
+  createdAt: string;
+}
+
+export interface SecretNoteV10 {
+  id: string;
+  title: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type EmotionKindV10 =
+  | 'Joy'
+  | 'Stress'
+  | 'Gratitude'
+  | 'Heartbreak'
+  | 'Loneliness'
+  | 'Pride'
+  | 'Fear'
+  | 'Peace';
+
+export interface FeelingEntryV10 {
+  id: string;
+  emotion: EmotionKindV10;
+  intensity: number;
+  trigger: string;
+  reflection: string;
+  healedBy: string;
+  voiceBlobId?: string;
+  voiceMimeType?: string;
+  createdAt: string;
+}
+
+export interface DigitalLegacyConfigV10 {
+  recipientName: string;
+  recipientRelation: string;
+  recipientContact: string;
+  inactivityDays: 30 | 60 | 90;
+  lastHeartbeatAt: string;
+  allowIceContacts: boolean;
+  allowVitalDocs: boolean;
+  allowSelectedPasswords: boolean;
+  selectedPasswordIds: string[];
+  emergencyMessage: string;
+}
+
+export interface FeaturesV10State {
+  digitalWallet: {
+    lockPinHash?: string;
+    cards: WalletCardItemV10[];
+    passwords: SavedCredentialItemV10[];
+    faydaId: FaydaIdRecordV10;
+  };
+  resultsStore: ResultPhotoEntryV10[];
+  secretStore: {
+    lockPinHash?: string;
+    mediaItems: SecretMediaItemV10[];
+    secretNotes: SecretNoteV10[];
+  };
+  feelingsStore: FeelingEntryV10[];
+  lifePatternRadar: {
+    lastScanAt?: string;
+    lastSummary?: string;
+  };
+  digitalLegacy: DigitalLegacyConfigV10;
+}
+
 export interface VaultData {
   schemaVersion: number;
   lastBackupAt: string;
@@ -926,6 +1069,7 @@ export interface VaultData {
   featuresV7?: FeaturesV7State;
   featuresV8?: FeaturesV8State;
   featuresV9?: FeaturesV9State;
+  featuresV10?: FeaturesV10State;
   settings: SettingsState;
   security?: SecurityVaultState;
 }

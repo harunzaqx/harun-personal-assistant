@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Bookmark,
   ChevronDown,
+  Download,
   Heart,
   ListMusic,
   Maximize2,
@@ -32,6 +33,7 @@ import { EQ_FREQUENCIES, EQ_PRESETS, useMusic } from '../context/MusicContext';
 import { useVault } from '../context/VaultContext';
 import { SoundFX } from '../utils/soundfx';
 import { getWordFillProgress, serializeWordStampedLyrics } from '../utils/lyricsEngine';
+import { resolveTrackAudioCandidates } from '../utils/streamingEngine';
 import { getOfflineTrackSignature } from '../utils/offlineLyrics';
 import { createDefaultFeaturesV6 } from '../data/seedData';
 import { safeStorageGet } from '../utils/safeWeb';
@@ -121,7 +123,8 @@ export const MiniPlayer: React.FC = () => {
     switchAudioMirror,
   } = useMusic();
 
-  const { vault, updateVault, registerBackHandler, unregisterBackHandler } = useVault();
+  const { vault, updateVault, incrementUpload, decrementUpload, registerBackHandler, unregisterBackHandler } = useVault();
+  const [downloadingAudio, setDownloadingAudio] = useState(false);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [deckTab, setDeckTab] = useState<'lyrics' | 'eq' | 'queue'>('lyrics');
   const [stampInput, setStampInput] = useState('');
@@ -749,6 +752,49 @@ export const MiniPlayer: React.FC = () => {
                         className="min-h-[40px] px-3 rounded-xl border border-[#F5B041]/40 bg-[#F5B041]/15 text-[#F5B041] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                       >
                         <Bookmark className="w-3.5 h-3.5" /> Bookmark Moment
+                      </button>
+                      <button
+                        type="button"
+                        disabled={downloadingAudio}
+                        onClick={async () => {
+                          if (!currentTrack || downloadingAudio) return;
+                          SoundFX.click();
+                          setDownloadingAudio(true);
+                          incrementUpload();
+                          try {
+                            const candidates = await resolveTrackAudioCandidates(currentTrack);
+                            const rawUrl = candidates[0]?.url || currentTrack.streamUrl;
+                            if (!rawUrl) return;
+                            const cleanName = sanitizePlainText(`${currentTrack.artist} - ${currentTrack.title}`, 80) || 'harun-audio';
+                            let blob: Blob | null = null;
+                            try {
+                              const r = await fetch(rawUrl);
+                              if (r.ok) blob = await r.blob();
+                            } catch {
+                              // try Edge relay
+                            }
+                            if (!blob && rawUrl.startsWith('http')) {
+                              const r2 = await fetch(`/api/stream?url=${encodeURIComponent(rawUrl)}`);
+                              if (r2.ok) blob = await r2.blob();
+                            }
+                            if (blob) {
+                              const obj = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = obj;
+                              a.download = `${cleanName}.${blob.type.includes('mp4') ? 'm4a' : 'mp3'}`;
+                              a.click();
+                              setTimeout(() => URL.revokeObjectURL(obj), 4000);
+                              SoundFX.chime();
+                            }
+                          } finally {
+                            setDownloadingAudio(false);
+                            decrementUpload();
+                          }
+                        }}
+                        className="min-h-[40px] px-3 rounded-xl border border-emerald-400/40 bg-emerald-500/15 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        {downloadingAudio ? 'Saving...' : 'Download Audio'}
                       </button>
                     </div>
                   </div>

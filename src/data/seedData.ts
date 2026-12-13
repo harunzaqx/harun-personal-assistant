@@ -4,6 +4,7 @@ import {
   FeaturesV7State,
   FeaturesV8State,
   FeaturesV9State,
+  FeaturesV10State,
   QuoteItem,
   SubjectRecord,
   VaultData,
@@ -886,6 +887,7 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
     featuresV7: createDefaultFeaturesV7(today),
     featuresV8: createDefaultFeaturesV8(today),
     featuresV9: createDefaultFeaturesV9(),
+    featuresV10: createDefaultFeaturesV10(today),
     settings: {
       siteTitle: 'Harun Personal Assistant',
       siteTagline: 'Private Life OS, Voice AI & Executive Manager',
@@ -909,6 +911,9 @@ export function createInitialVault(fullName = 'Harun'): VaultData {
       showStatusIndicators: true,
       aiVibe: 'adaptive',
       spruceVoiceName: '',
+      spruceVoiceEngine: 'neural',
+      spruceNeuralVoice: 'en-US-AndrewMultilingualNeural',
+      spruceOfflinePitch: 0.76,
     },
     security: {
       bannedDevices: [],
@@ -1035,6 +1040,34 @@ export function migrateVaultSchema(raw: Partial<VaultData>): VaultData {
         customBrandProducts: Array.isArray(rawV9.customBrandProducts) ? rawV9.customBrandProducts : [],
       };
     })(),
+    featuresV10: (() => {
+      const defV10 = createDefaultFeaturesV10();
+      const rawV10 = raw.featuresV10;
+      if (!rawV10) return defV10;
+      return {
+        digitalWallet: {
+          lockPinHash: rawV10.digitalWallet?.lockPinHash || defV10.digitalWallet.lockPinHash,
+          cards: Array.isArray(rawV10.digitalWallet?.cards) ? rawV10.digitalWallet.cards : [],
+          passwords: Array.isArray(rawV10.digitalWallet?.passwords) ? rawV10.digitalWallet.passwords : [],
+          faydaId: { ...defV10.digitalWallet.faydaId, ...(rawV10.digitalWallet?.faydaId || {}) },
+        },
+        resultsStore: Array.isArray(rawV10.resultsStore) ? rawV10.resultsStore : [],
+        secretStore: {
+          lockPinHash: rawV10.secretStore?.lockPinHash || defV10.secretStore.lockPinHash,
+          mediaItems: Array.isArray(rawV10.secretStore?.mediaItems) ? rawV10.secretStore.mediaItems : [],
+          secretNotes: Array.isArray(rawV10.secretStore?.secretNotes) ? rawV10.secretStore.secretNotes : [],
+        },
+        feelingsStore: Array.isArray(rawV10.feelingsStore) ? rawV10.feelingsStore : [],
+        lifePatternRadar: { ...defV10.lifePatternRadar, ...(rawV10.lifePatternRadar || {}) },
+        digitalLegacy: {
+          ...defV10.digitalLegacy,
+          ...(rawV10.digitalLegacy || {}),
+          selectedPasswordIds: Array.isArray(rawV10.digitalLegacy?.selectedPasswordIds)
+            ? rawV10.digitalLegacy.selectedPasswordIds
+            : [],
+        },
+      };
+    })(),
     settings: { ...base.settings, ...(raw.settings || {}) },
     security: {
       bannedDevices: Array.isArray(raw.security?.bannedDevices) ? raw.security.bannedDevices : [],
@@ -1043,6 +1076,45 @@ export function migrateVaultSchema(raw: Partial<VaultData>): VaultData {
       (raw.security.vaultRoleBinding.role === 'owner' || raw.security.vaultRoleBinding.role === 'member')
         ? { vaultRoleBinding: raw.security.vaultRoleBinding }
         : {}),
+    },
+  };
+}
+
+export function createDefaultFeaturesV10(todayStr = new Date().toISOString().slice(0, 10)): FeaturesV10State {
+  return {
+    digitalWallet: {
+      cards: [],
+      passwords: [],
+      faydaId: {
+        fan16: '',
+        fin12: '',
+        fullName: 'Harun',
+        dateOfBirth: '',
+        phone: '',
+        issueDate: '',
+        expiryDate: '',
+        updatedAt: todayStr,
+      },
+    },
+    resultsStore: [],
+    secretStore: {
+      mediaItems: [],
+      secretNotes: [],
+    },
+    feelingsStore: [],
+    lifePatternRadar: {},
+    digitalLegacy: {
+      recipientName: '',
+      recipientRelation: 'Mother',
+      recipientContact: '',
+      inactivityDays: 60,
+      lastHeartbeatAt: new Date().toISOString(),
+      allowIceContacts: true,
+      allowVitalDocs: true,
+      allowSelectedPasswords: false,
+      selectedPasswordIds: [],
+      emergencyMessage:
+        'If I am unreachable for the configured period, please care for my family, settle any obligations listed in ICE notes, and preserve only my vital practical records.',
     },
   };
 }

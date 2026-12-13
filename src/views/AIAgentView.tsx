@@ -4,6 +4,7 @@ import { useAI } from '../context/AIContext';
 import { useVault } from '../context/VaultContext';
 import { AIVibeMode } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
+import { VoiceDictationRouterCard } from '../components/featuresV10/VoiceDictationRouterCard';
 
 function renderInlineSpans(text: string): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
@@ -107,8 +108,9 @@ export const AIAgentView: React.FC = () => {
   const {
     isSpeaking,
     isVoiceCallActive,
-    availableVoices,
-    selectedSpruceVoice,
+    malePreferredVoices,
+    voiceEngineMode,
+    activeVoiceStatusLabel,
     speakAsSpruce,
     stopSpeaking,
     playDailyBriefing,
@@ -193,7 +195,7 @@ export const AIAgentView: React.FC = () => {
             <Sparkles className="w-5 h-5 text-[#F5B041]" />
           </h1>
           <p className="text-sm text-slate-400">
-            Voice: <span className="text-[#00F0FF]">{selectedSpruceVoice?.name || 'System US English Male'}</span> · Open-topic deep reasoning, 2-way voice, memory &amp; vault actions.
+            Voice: <span className="text-[#00F0FF] font-semibold">{activeVoiceStatusLabel}</span> · Open-topic deep reasoning, 2-way voice, memory &amp; vault actions.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -222,6 +224,8 @@ export const AIAgentView: React.FC = () => {
           )}
         </div>
       </div>
+
+      <VoiceDictationRouterCard />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left: Waveform Orb + Vibe Switcher + Voice Selector + Long-Term Memory */}
@@ -263,22 +267,80 @@ export const AIAgentView: React.FC = () => {
                   </button>
                 ))}
               </div>
-              <div className="pt-2">
-                <label className="block text-[11px] text-slate-400 mb-1">Override Device Voice (en-US Male recommended)</label>
-                <select
-                  value={vault.settings.spruceVoiceName}
-                  onChange={(e) =>
-                    updateVault((prev) => ({ ...prev, settings: { ...prev.settings, spruceVoiceName: e.target.value } }))
-                  }
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
-                >
-                  <option value="">Auto-Select Best Spruce Male Voice</option>
-                  {availableVoices.map((v) => (
-                    <option key={v.name} value={v.name}>
-                      {v.name} ({v.lang})
-                    </option>
-                  ))}
-                </select>
+              <div className="pt-2 space-y-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Neural Male Voice (Online Tier 1)</label>
+                  <select
+                    value={vault.settings.spruceNeuralVoice || 'en-US-AndrewMultilingualNeural'}
+                    onChange={(e) => {
+                      SoundFX.click();
+                      updateVault((prev) => ({
+                        ...prev,
+                        settings: {
+                          ...prev.settings,
+                          spruceVoiceEngine: 'neural',
+                          spruceNeuralVoice: e.target.value as
+                            | 'en-US-AndrewMultilingualNeural'
+                            | 'en-US-GuyNeural'
+                            | 'en-US-ChristopherNeural',
+                        },
+                      }));
+                    }}
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                  >
+                    <option value="en-US-AndrewMultilingualNeural">Andrew Multilingual (Calm American Male — Default)</option>
+                    <option value="en-US-GuyNeural">Guy (Warm Grounded American Male)</option>
+                    <option value="en-US-ChristopherNeural">Christopher (Crisp Executive Male)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+                    <span>Offline Deep-Tone Male Pitch Tuner</span>
+                    <span className="font-mono text-[#00F0FF]">
+                      {(vault.settings.spruceOfflinePitch ?? 0.76).toFixed(2)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.64}
+                    max={0.95}
+                    step={0.02}
+                    value={vault.settings.spruceOfflinePitch ?? 0.76}
+                    onChange={(e) =>
+                      updateVault((prev) => ({
+                        ...prev,
+                        settings: { ...prev.settings, spruceOfflinePitch: Number(e.target.value) },
+                      }))
+                    }
+                    className="w-full accent-[#00F0FF] cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[10px] text-slate-500">
+                    <span>Deeper Bass (0.64x)</span>
+                    <span>Android Auto (0.76x)</span>
+                    <span>Natural (0.95x)</span>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Offline Device Voice Filter (Female voices auto-excluded)
+                  </label>
+                  <select
+                    value={vault.settings.spruceVoiceName}
+                    onChange={(e) =>
+                      updateVault((prev) => ({ ...prev, settings: { ...prev.settings, spruceVoiceName: e.target.value } }))
+                    }
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+                  >
+                    <option value="">Auto-Select Deep Male Calibration</option>
+                    {malePreferredVoices.map((v) => (
+                      <option key={v.name} value={v.name}>
+                        {v.name} ({v.lang})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
           </div>
@@ -338,6 +400,58 @@ export const AIAgentView: React.FC = () => {
 
         {/* Right: Conversational Chat & Action Executor */}
         <div className="lg:col-span-7 glass-panel rounded-3xl p-4 sm:p-5 flex flex-col min-h-[440px] h-[540px] sm:h-[640px] min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-white/10 shrink-0">
+            <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-black/55 border border-white/15 text-[11px]">
+              <span className="px-2 text-slate-400 font-semibold">Spruce Voice:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  SoundFX.click();
+                  updateVault((prev) => ({
+                    ...prev,
+                    settings: { ...prev.settings, spruceVoiceEngine: 'neural' },
+                  }));
+                }}
+                className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer transition ${
+                  voiceEngineMode === 'neural'
+                    ? 'bg-[#00F0FF] text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Neural Male (Online)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  SoundFX.click();
+                  updateVault((prev) => ({
+                    ...prev,
+                    settings: { ...prev.settings, spruceVoiceEngine: 'offline_deep' },
+                  }));
+                }}
+                className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer transition ${
+                  voiceEngineMode === 'offline_deep'
+                    ? 'bg-[#F5B041] text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Deep Offline Male
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                speakAsSpruce(
+                  'Hey Harun, Spruce here. Real American male voice active and locked in with you today.'
+                )
+              }
+              className="min-h-[34px] px-3 rounded-xl bg-[#00F0FF]/15 hover:bg-[#00F0FF]/25 border border-[#00F0FF]/40 text-xs font-bold text-[#00F0FF] flex items-center gap-1.5 cursor-pointer"
+            >
+              <Volume2 className="w-3.5 h-3.5" /> Test Spruce
+            </button>
+          </div>
+
           <div className="flex flex-wrap gap-1.5 pb-3 border-b border-white/10 shrink-0">
             {[
               'Explain quantum entanglement like I am 16',

@@ -184,6 +184,32 @@ export const MusicView: React.FC = () => {
     setSearching(true);
     setCorrectedNote('');
 
+    try {
+      const { isHttpMediaUrl, resolveUniversalMediaUrl } = await import('../utils/streamingEngine');
+      if (isHttpMediaUrl(q)) {
+        const resolved = await resolveUniversalMediaUrl(q);
+        if (resolved && (resolved.audioUrl || resolved.primaryStreamUrl || resolved.embedUrl)) {
+          const resolvedTrack: TrackItem = {
+            id: `url_${Date.now()}`,
+            title: resolved.title || 'Resolved Audio Stream',
+            artist: resolved.author || resolved.provider,
+            duration: 210,
+            artwork: resolved.thumbnail || '',
+            streamUrl: resolved.audioUrl || resolved.primaryStreamUrl || resolved.embedUrl || q,
+            embedUrl: resolved.embedUrl || undefined,
+            source: `${resolved.provider} Direct`,
+          };
+          setResults((prev) => [resolvedTrack, ...prev]);
+          setCorrectedNote(`Resolved link via ${resolved.provider}`);
+          playTrack(resolvedTrack);
+          setSearching(false);
+          return;
+        }
+      }
+    } catch {
+      // fall through to standard music search
+    }
+
     let finalQuery = q;
     try {
       const fixRes = await fetchWithTimeout('/api/ai/fix-query', {
@@ -802,7 +828,7 @@ export const MusicView: React.FC = () => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search songs, artists, Amharic (አማርኛ), Afaan Oromo, or partial lyrics..."
+            placeholder="Search songs, artists, Amharic (አማርኛ), Afaan Oromo, or paste a YouTube/TikTok/audio link..."
             className="w-full min-w-0 min-h-[44px] bg-transparent border-none text-sm text-white focus:outline-none"
           />
         </div>

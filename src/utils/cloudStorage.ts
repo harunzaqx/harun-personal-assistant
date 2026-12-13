@@ -83,8 +83,10 @@ export function resolveCloudConnectorConfig(
   const cloudName = (connectors?.cloudinaryCloudName || '').trim();
   const explicitPreset = (connectors?.cloudinaryUploadPreset || '').trim();
   const uploadPreset = explicitPreset || (cloudName === 'v42alfbj' ? 'harun_vault' : '');
-  const supabaseUrl = (connectors?.supabaseUrl || '').trim().replace(/\/+$/, '');
-  const supabaseAnonKey = (connectors?.supabaseAnonKey || '').trim();
+  const envSupabaseUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const envSupabaseAnonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const supabaseUrl = (connectors?.supabaseUrl || '').trim().replace(/\/+$/, '') || envSupabaseUrl;
+  const supabaseAnonKey = (connectors?.supabaseAnonKey || '').trim() || envSupabaseAnonKey;
   const customStreamProxyUrl = (connectors?.customStreamProxyUrl || '').trim();
 
   return {
@@ -94,7 +96,7 @@ export function resolveCloudConnectorConfig(
     supabaseAnonKey,
     customStreamProxyUrl,
     cloudinaryConfigured: Boolean(CLOUDINARY_CLOUD_NAME_RE.test(cloudName) && uploadPreset),
-    supabaseConfigured: Boolean(isValidSupabaseUrl(supabaseUrl) && supabaseAnonKey),
+    supabaseConfigured: Boolean(isValidSupabaseUrl(supabaseUrl) && supabaseAnonKey.length >= 16),
   };
 }
 

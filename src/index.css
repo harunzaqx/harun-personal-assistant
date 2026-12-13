@@ -122,7 +122,8 @@
     backdrop-filter: none !important;
     color: #0F172A !important;
   }
-  .block-print-vault {
+  .block-print-vault,
+  .lifeos-vault-print-blocked {
     display: none !important;
   }
   body.lifeos-print-blocked *,

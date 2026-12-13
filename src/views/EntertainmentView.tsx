@@ -17,6 +17,7 @@ import { SoundFX } from '../utils/soundfx';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
 import { sanitizeMediaUrl } from '../utils/sanitize';
+import { isHttpMediaUrl, resolveUniversalMediaUrl } from '../utils/streamingEngine';
 
 const PIANO_NOTES = [
   { label: 'C4', freq: 261.63 },
@@ -142,13 +143,59 @@ export const EntertainmentView: React.FC = () => {
     return () => cancelAnimationFrame(rafId);
   }, [section]);
 
-  const searchVideos = async (q: string) => {
-    if (!q.trim()) return;
+  const resolveAndPlayUrl = async (rawUrl: string) => {
+    const safeUrl = sanitizeMediaUrl(rawUrl.trim());
+    if (!safeUrl) {
+      setVidError('Invalid or unsafe stream URL. Only http://, https://, or blob: video URLs are allowed.');
+      return;
+    }
     SoundFX.click();
     setSearchingVids(true);
     setVidError('');
     try {
-      const res = await fetchWithTimeout(`/api/media/video-search?q=${encodeURIComponent(q.trim())}`, {
+      const resolved = await resolveUniversalMediaUrl(safeUrl);
+      if (resolved && (resolved.primaryStreamUrl || resolved.embedUrl)) {
+        const playSrc = resolved.primaryStreamUrl || resolved.embedUrl || safeUrl;
+        setActiveVideo({
+          src: playSrc,
+          title: resolved.title || 'Resolved Stream',
+          poster: resolved.thumbnail || undefined,
+          embedUrl: resolved.embedUrl || undefined,
+        });
+        setVidResults((prev) => [
+          {
+            id: `resolved_${Date.now()}`,
+            title: resolved.title || 'Universal Link Stream',
+            channel: resolved.author || resolved.provider,
+            thumbnail: resolved.thumbnail || '',
+            streamUrl: playSrc,
+            embedUrl: resolved.embedUrl || undefined,
+            source: resolved.provider,
+          },
+          ...prev.filter((item) => item.streamUrl !== playSrc),
+        ]);
+        return;
+      }
+      setActiveVideo({ src: safeUrl, title: 'Direct Stream' });
+    } catch {
+      setActiveVideo({ src: safeUrl, title: 'Direct Stream' });
+    } finally {
+      setSearchingVids(false);
+    }
+  };
+
+  const searchVideos = async (q: string) => {
+    const trimmed = q.trim();
+    if (!trimmed) return;
+    if (isHttpMediaUrl(trimmed)) {
+      await resolveAndPlayUrl(trimmed);
+      return;
+    }
+    SoundFX.click();
+    setSearchingVids(true);
+    setVidError('');
+    try {
+      const res = await fetchWithTimeout(`/api/media/video-search?q=${encodeURIComponent(trimmed)}`, {
         timeoutMs: 8500,
       });
       if (res.ok && isJsonResponse(res)) {
@@ -168,7 +215,7 @@ export const EntertainmentView: React.FC = () => {
       }
 
       const { searchVideoMirrorsClient } = await import('../utils/streamingEngine');
-      const mirrorVids = await searchVideoMirrorsClient(q.trim());
+      const mirrorVids = await searchVideoMirrorsClient(trimmed);
       if (mirrorVids.length > 0) {
         setVidResults(mirrorVids);
         if (!activeVideo) {
@@ -180,10 +227,10 @@ export const EntertainmentView: React.FC = () => {
           });
         }
       } else {
-        setVidError('Could not reach video search mirrors right now. Try pasting a YouTube/Drive/.m3u8/MP4 URL or local file.');
+        setVidError('Could not reach video search mirrors right now. Try pasting a YouTube/TikTok/IG/Drive/.m3u8/MP4 URL or local file.');
       }
     } catch {
-      setVidError('Video search timed out or offline. Paste a YouTube, Drive, Dropbox, .m3u8, MP4 URL, or open a local video.');
+      setVidError('Video search timed out or offline. Paste a YouTube, TikTok, Drive, Dropbox, .m3u8, MP4 URL, or open a local video.');
     } finally {
       setSearchingVids(false);
     }
@@ -278,25 +325,20 @@ export const EntertainmentView: React.FC = () => {
                 type="text"
                 value={vidUrlInput}
                 onChange={(e) => setVidUrlInput(e.target.value)}
-                placeholder="Paste YouTube, Drive, Dropbox, .m3u8, Vimeo or MP4 URL..."
+                placeholder="Paste YouTube, TikTok, IG, FB, X, Drive, Dropbox, .m3u8 or MP4 URL..."
                 className="flex-1 min-w-[160px] min-h-[44px] px-3 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
               />
               <button
                 type="button"
+                disabled={searchingVids}
                 onClick={() => {
                   const trimmed = vidUrlInput.trim();
                   if (!trimmed) return;
-                  const safeUrl = sanitizeMediaUrl(trimmed);
-                  if (!safeUrl) {
-                    setVidError('Invalid or unsafe stream URL. Only http://, https://, or blob: video URLs are allowed.');
-                    return;
-                  }
-                  setVidError('');
-                  setActiveVideo({ src: safeUrl, title: 'Direct Stream' });
+                  resolveAndPlayUrl(trimmed);
                 }}
-                className="min-h-[44px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer shrink-0"
+                className="min-h-[44px] px-4 rounded-xl bg-[#F5B041] text-slate-950 font-bold text-xs cursor-pointer shrink-0 disabled:opacity-60"
               >
-                Stream URL
+                {searchingVids ? 'Resolving...' : 'Stream URL'}
               </button>
               <button
                 type="button"

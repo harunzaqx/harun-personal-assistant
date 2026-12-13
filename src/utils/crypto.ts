@@ -326,6 +326,74 @@ export async function decryptVaultJson<T>(blob: EncryptedBlob, vaultKey: CryptoK
   return JSON.parse(new TextDecoder().decode(plain)) as T;
 }
 
+export interface EncryptedBinaryBlob {
+  iv: string;
+  ciphertext: string;
+  mimeType: string;
+  mode: 'aes-gcm' | 'fallback-xor';
+  updatedAt: string;
+}
+
+export async function encryptBinaryWithKey(
+  bytes: ArrayBuffer | Uint8Array,
+  vaultKey: CryptoKey,
+  mimeType = 'application/octet-stream'
+): Promise<EncryptedBinaryBlob> {
+  const iv = fillRandomBytes(makeBufferBytes(12));
+  const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const copy = makeBufferBytes(raw.byteLength);
+  copy.set(raw);
+
+  if (!isFallbackKey(vaultKey) && hasWebCryptoSubtle()) {
+    const encrypted = await globalThis.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      vaultKey,
+      copy
+    );
+    return {
+      iv: bytesToBase64(iv),
+      ciphertext: bytesToBase64(new Uint8Array(encrypted)),
+      mimeType,
+      mode: 'aes-gcm',
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  const secret = isFallbackKey(vaultKey) ? vaultKey.__fallbackSecretBytes : new Uint8Array(32);
+  const cipher = xorCipher(copy, secret, iv);
+  return {
+    iv: bytesToBase64(iv),
+    ciphertext: bytesToBase64(cipher),
+    mimeType,
+    mode: 'fallback-xor',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export async function decryptBinaryWithKey(
+  blob: EncryptedBinaryBlob,
+  vaultKey: CryptoKey
+): Promise<Blob> {
+  const iv = base64ToBytes(blob.iv);
+  if (iv.byteLength !== 12) {
+    throw new Error('Invalid AES-GCM IV length.');
+  }
+  const ct = base64ToBytes(blob.ciphertext);
+
+  if (blob.mode !== 'fallback-xor' && !isFallbackKey(vaultKey) && hasWebCryptoSubtle()) {
+    const decrypted = await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv },
+      vaultKey,
+      ct
+    );
+    return new Blob([decrypted], { type: blob.mimeType || 'application/octet-stream' });
+  }
+
+  const secret = isFallbackKey(vaultKey) ? vaultKey.__fallbackSecretBytes : new Uint8Array(32);
+  const plain = xorCipher(ct, secret, iv);
+  return new Blob([plain], { type: blob.mimeType || 'application/octet-stream' });
+}
+
 const RECOVERY_WORDS = [
   'obsidian', 'prism', 'north', 'cyan', 'emerald', 'atlas', 'horizon', 'cipher',
   'shashemene', 'beacon', 'summit', 'falcon', 'anchor', 'solstice', 'lantern', 'zenith',

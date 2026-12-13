@@ -830,6 +830,9 @@ export const SecurityAuthEngine = {
       createdAt,
     };
 
+    // Non-blocking zero-trust cloud sync for new-browser login
+    this.syncEncryptedAccountToSupabase(localRecord, encrypted).catch(() => {});
+
     // Immediately register Device #1 (Primary Owner Device)
     upsertLocalDeviceSession({
       user: ownerUser,
@@ -957,13 +960,25 @@ export const SecurityAuthEngine = {
         }
       }
     } catch (err) {
-      if (usedBackend || (err instanceof Error && (err.message.includes('banned') || err.message.includes('Incorrect') || err.message.includes('Pending') || err.message.includes('Denied') || err.message.includes('Suspended') || err.message.includes('locked') || err.message.includes('Account not found')))) {
+      if (usedBackend || (err instanceof Error && (err.message.includes('banned') || err.message.includes('Incorrect') || err.message.includes('Pending') || err.message.includes('Denied') || err.message.includes('Suspended') || err.message.includes('locked')))) {
         throw err;
       }
-      // Static domain fallback continues below
+      // Static domain or fresh-deploy fallback continues below
     }
 
-    const localUser = findLocalUser(identifier);
+    let localUser = findLocalUser(identifier);
+    let cloudSyncedAccount = false;
+    let cloudEncryptedVault: EncryptedBlob | null = null;
+
+    if (!localUser) {
+      const cloudSynced = await this.fetchEncryptedAccountFromSupabase(identifier).catch(() => null);
+      if (cloudSynced) {
+        localUser = cloudSynced.record;
+        cloudSyncedAccount = true;
+        cloudEncryptedVault = cloudSynced.encryptedVault;
+      }
+    }
+
     if (!localUser) {
       throw new Error('Account not found.');
     }
@@ -1071,6 +1086,69 @@ export const SecurityAuthEngine = {
         upsertLocalUser({ ...localUser, failedAttempts: 0, lockedUntil: 0 });
       }
       vaultKey = derived.vaultKey;
+
+      // If this login pulled a fresh encrypted account from Cloud Sync, decrypt & commit locally now
+      if (cloudSyncedAccount) {
+        let encryptedForBackend = cloudEncryptedVault;
+        if (cloudEncryptedVault) {
+          try {
+            const decCloud = await decryptVaultJson<Partial<VaultData>>(cloudEncryptedVault, vaultKey);
+            preloadedVault = migrateVaultSchema(decCloud);
+          } catch {
+            throw new Error('Synced cloud vault could not be decrypted with this Master Password.');
+          }
+          safeStorageSet(`vault_${localUser.id}`, JSON.stringify(cloudEncryptedVault), { evictCachesOnQuota: true });
+        } else {
+          preloadedVault = createInitialVault(localUser.fullName);
+          encryptedForBackend = await encryptVaultJson(preloadedVault, vaultKey, preloadedVault.schemaVersion);
+          safeStorageSet(`vault_${localUser.id}`, JSON.stringify(encryptedForBackend), { evictCachesOnQuota: true });
+        }
+
+        upsertLocalUser({ ...localUser, failedAttempts: 0, lockedUntil: 0 });
+        if (localUser.role === 'owner') {
+          safeStorageSet(OWNER_INIT_STORAGE_KEY, '1');
+          safeStorageSet(
+            OWNER_PROFILE_STORAGE_KEY,
+            JSON.stringify({
+              id: localUser.id,
+              fullName: localUser.fullName,
+              username: localUser.username,
+              email: localUser.email,
+              initializedAt: localUser.createdAt,
+            })
+          );
+
+          try {
+            const restoreRes = await fetchWithTimeout('/api/auth/restore-owner', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                id: localUser.id,
+                fullName: localUser.fullName,
+                username: localUser.username,
+                email: localUser.email,
+                salt: activeSalt,
+                authVerifier: derived.authVerifier,
+                recoveryKeyHash: localUser.recoveryKeyHash,
+                pinHash: localUser.pinHash,
+                secQ1: localUser.secQ1,
+                secA1Hash: localUser.secA1Hash,
+                secQ2: localUser.secQ2,
+                secA2Hash: localUser.secA2Hash,
+                encryptedVault: encryptedForBackend,
+              }),
+              timeoutMs: 6000,
+            });
+            if (restoreRes.ok && isJsonResponse(restoreRes)) {
+              const rData = (await restoreRes.json()) as { token?: string; user?: UserProfile };
+              if (rData.token) sessionToken = rData.token;
+              if (rData.user) profile = rData.user;
+            }
+          } catch {
+            // Static host fallback continues seamlessly with local session
+          }
+        }
+      }
     }
 
     upsertLocalDeviceSession({
@@ -1366,7 +1444,17 @@ export const SecurityAuthEngine = {
       }
     }
 
-    const localUser = findLocalUser(identifier);
+    let localUser = findLocalUser(identifier);
+    if (!localUser) {
+      const cloudSynced = await this.fetchEncryptedAccountFromSupabase(identifier).catch(() => null);
+      if (cloudSynced) {
+        localUser = cloudSynced.record;
+        upsertLocalUser(localUser);
+        if (cloudSynced.encryptedVault) {
+          safeStorageSet(`vault_${localUser.id}`, JSON.stringify(cloudSynced.encryptedVault), { evictCachesOnQuota: true });
+        }
+      }
+    }
     if (!localUser) {
       throw new Error('No account found matching that email or username.');
     }
@@ -1461,13 +1549,24 @@ export const SecurityAuthEngine = {
     }
 
     if (localUser) {
-      upsertLocalUser({
+      const previousAuthVerifier = localUser.authVerifier;
+      const updatedRecord: LocalUserCredentialRecord = {
         ...localUser,
         salt: newSalt,
         authVerifier: newAuthVerifier,
         failedAttempts: 0,
         lockedUntil: 0,
-      });
+      };
+      upsertLocalUser(updatedRecord);
+      const rawEnc = safeStorageGet(`vault_${localUser.id}`);
+      if (rawEnc) {
+        try {
+          const parsedEnc = safeJsonParse<EncryptedBlob>(rawEnc);
+          this.syncEncryptedAccountToSupabase(updatedRecord, parsedEnc, undefined, previousAuthVerifier).catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
     }
   },
 
@@ -1574,6 +1673,8 @@ export const SecurityAuthEngine = {
       encryptedVault: boundEncryptedVault,
       hasFullCredentials: true,
     });
+
+    this.syncEncryptedAccountToSupabase(finalUserRecord, boundEncryptedVault).catch(() => {});
 
     upsertLocalDeviceSession({
       user: finalUser,
@@ -2173,5 +2274,186 @@ export const SecurityAuthEngine = {
       throw new Error('No encrypted vault backup snapshot stored in Supabase yet.');
     }
     return typeof rows[0].payload === 'string' ? rows[0].payload : JSON.stringify(rows[0].payload);
+  },
+
+  async syncEncryptedAccountToSupabase(
+    record: LocalUserCredentialRecord,
+    encryptedVault: EncryptedBlob,
+    customBridge?: { supabaseUrl: string; supabaseAnonKey: string },
+    previousAuthVerifier?: string
+  ): Promise<boolean> {
+    const bridge = customBridge || getPublicSupabaseBridge();
+    if (bridge) {
+      const cleanUrl = (bridge.supabaseUrl || '').trim().replace(/\/+$/, '');
+      const cleanKey = (bridge.supabaseAnonKey || '').trim();
+      if (isValidSupabaseUrl(cleanUrl) && cleanKey) {
+        try {
+          const [emailHash, usernameHash] = await Promise.all([
+            sha256Hex(record.email.trim().toLowerCase()),
+            sha256Hex(record.username.trim().toLowerCase()),
+          ]);
+          const resp = await fetchWithTimeout(`${cleanUrl}/rest/v1/harun_vault_sync?on_conflict=id`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: cleanKey,
+              Authorization: `Bearer ${cleanKey}`,
+              Prefer: 'resolution=merge-duplicates,return=minimal',
+            },
+            body: JSON.stringify({
+              id: record.id,
+              email_hash: emailHash,
+              username_hash: usernameHash,
+              full_name: record.fullName,
+              username: record.username,
+              email: record.email.toLowerCase(),
+              role: record.role,
+              status: record.status,
+              salt: record.salt,
+              auth_verifier: record.authVerifier,
+              recovery_key_hash: record.recoveryKeyHash,
+              pin_hash: record.pinHash,
+              sec_q1: record.secQ1,
+              sec_a1_hash: record.secA1Hash,
+              sec_q2: record.secQ2,
+              sec_a2_hash: record.secA2Hash,
+              storage_quota_mb: record.storageQuotaMb || 1024,
+              created_at: record.createdAt,
+              encrypted_vault: encryptedVault,
+              updated_at: new Date().toISOString(),
+            }),
+            timeoutMs: 8000,
+          });
+          if (resp.ok) return true;
+        } catch {
+          // Fall through to /api/auth-sync backend
+        }
+      }
+    }
+
+    try {
+      const apiResp = await fetchWithTimeout('/api/auth-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'upsert',
+          record,
+          encryptedVault,
+          previousAuthVerifier,
+        }),
+        timeoutMs: 8000,
+      });
+      return apiResp.ok;
+    } catch {
+      return false;
+    }
+  },
+
+  async syncVaultBlobByUserId(userId: string, encryptedVault: EncryptedBlob): Promise<boolean> {
+    if (!userId) return false;
+    const localMatch = getLocalUsers().find((u) => u.id === userId);
+    if (!localMatch) return false;
+    return this.syncEncryptedAccountToSupabase(localMatch, encryptedVault);
+  },
+
+  async fetchEncryptedAccountFromSupabase(
+    identifier: string,
+    customBridge?: { supabaseUrl: string; supabaseAnonKey: string }
+  ): Promise<{ record: LocalUserCredentialRecord; encryptedVault: EncryptedBlob | null } | null> {
+    const cleanId = identifier.trim().toLowerCase();
+    if (!cleanId) return null;
+
+    let idHash = '';
+    try {
+      idHash = await sha256Hex(cleanId);
+    } catch {
+      return null;
+    }
+
+    const bridge = customBridge || getPublicSupabaseBridge();
+    if (bridge) {
+      const cleanUrl = (bridge.supabaseUrl || '').trim().replace(/\/+$/, '');
+      const cleanKey = (bridge.supabaseAnonKey || '').trim();
+      if (isValidSupabaseUrl(cleanUrl) && cleanKey) {
+        try {
+          const queryUrl = `${cleanUrl}/rest/v1/harun_vault_sync?or=(email_hash.eq.${encodeURIComponent(
+            idHash
+          )},username_hash.eq.${encodeURIComponent(idHash)})&limit=1`;
+          const res = await fetchWithTimeout(queryUrl, {
+            headers: {
+              apikey: cleanKey,
+              Authorization: `Bearer ${cleanKey}`,
+            },
+            timeoutMs: 8000,
+          });
+
+          if (res.ok && isJsonResponse(res)) {
+            const rows = (await res.json()) as Array<Record<string, unknown>>;
+            if (Array.isArray(rows) && rows.length > 0) {
+              const row = rows[0];
+              const id = String(row.id || '');
+              const salt = String(row.salt || '');
+              const authVerifier = String(row.auth_verifier || '');
+              if (id && salt && authVerifier) {
+                const record: LocalUserCredentialRecord = {
+                  id,
+                  fullName: String(row.full_name || 'Harun'),
+                  username: String(row.username || 'harun'),
+                  email: String(row.email || cleanId).toLowerCase(),
+                  role: row.role === 'member' ? 'member' : 'owner',
+                  status:
+                    row.status === 'pending' || row.status === 'rejected' || row.status === 'suspended'
+                      ? row.status
+                      : 'approved',
+                  salt,
+                  authVerifier,
+                  recoveryKeyHash: String(row.recovery_key_hash || ''),
+                  pinHash: String(row.pin_hash || ''),
+                  secQ1: String(row.sec_q1 || 'Security Question 1'),
+                  secA1Hash: String(row.sec_a1_hash || ''),
+                  secQ2: String(row.sec_q2 || 'Security Question 2'),
+                  secA2Hash: String(row.sec_a2_hash || ''),
+                  storageQuotaMb: Number(row.storage_quota_mb || 1024),
+                  createdAt: String(row.created_at || new Date().toISOString()),
+                };
+
+                let encryptedVault: EncryptedBlob | null = null;
+                if (row.encrypted_vault) {
+                  encryptedVault =
+                    typeof row.encrypted_vault === 'string'
+                      ? safeJsonParse<EncryptedBlob>(row.encrypted_vault)
+                      : (row.encrypted_vault as EncryptedBlob);
+                }
+
+                return { record, encryptedVault };
+              }
+            }
+          }
+        } catch {
+          // Fall through to /api/auth-sync silent backend lookup
+        }
+      }
+    }
+
+    try {
+      const apiRes = await fetchWithTimeout(`/api/auth-sync?hash=${encodeURIComponent(idHash)}`, {
+        timeoutMs: 8000,
+      });
+      if (!apiRes.ok || !isJsonResponse(apiRes)) return null;
+      const data = (await apiRes.json()) as {
+        ok?: boolean;
+        found?: boolean;
+        record?: LocalUserCredentialRecord;
+        encryptedVault?: EncryptedBlob | null;
+      };
+      if (!data.ok || !data.found || !data.record) return null;
+      if (!data.record.id || !data.record.salt || !data.record.authVerifier) return null;
+      return {
+        record: data.record,
+        encryptedVault: data.encryptedVault ?? null,
+      };
+    } catch {
+      return null;
+    }
   },
 };

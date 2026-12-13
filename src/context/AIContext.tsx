@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useVault } from './VaultContext';
 import { AIVibeMode } from '../types/vault';
 import { SoundFX } from '../utils/soundfx';
@@ -6,11 +6,21 @@ import { getNextPrayerCountdown } from '../utils/ethiopianDate';
 import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinator';
 import { fetchWithTimeout, isJsonResponse } from '../utils/safeWeb';
 
+export type SpruceNeuralVoiceId =
+  | 'en-US-AndrewMultilingualNeural'
+  | 'en-US-GuyNeural'
+  | 'en-US-ChristopherNeural';
+
 interface AIContextValue {
   isSpeaking: boolean;
   isVoiceCallActive: boolean;
   availableVoices: SpeechSynthesisVoice[];
+  malePreferredVoices: SpeechSynthesisVoice[];
   selectedSpruceVoice: SpeechSynthesisVoice | null;
+  isOfflineVoiceConfirmedMale: boolean;
+  voiceEngineMode: 'neural' | 'offline_deep';
+  activeEngineUsed: 'neural' | 'offline_deep';
+  activeVoiceStatusLabel: string;
   speakAsSpruce: (text: string, onDone?: () => void) => void;
   stopSpeaking: () => void;
   playDailyBriefing: () => void;
@@ -22,17 +32,148 @@ interface AIContextValue {
 
 const AIContext = createContext<AIContextValue | null>(null);
 
-const PREFERRED_MALE_VOICES = [
+const PREFERRED_MALE_VOICE_PATTERNS = [
+  'en-us-x-iom',
+  'en-us-x-iol',
+  'en-us-x-tpd',
   'google us english male',
-  'microsoft guy',
-  'microsoft christopher',
-  'microsoft davis',
-  'microsoft mark',
+  'andrew',
+  'guy',
+  'christopher',
+  'eric',
+  'steffan',
+  'roger',
+  'david',
+  'mark',
   'alex',
-  'aaron',
   'daniel',
+  'aaron',
   'matthew',
+  'male',
 ];
+
+const FEMALE_VOICE_FILTER_RE =
+  /\b(female|woman|girl|samantha|victoria|zira|hazel|susan|karen|moira|tessa|fiona|veena|allison|ava|nicky|kate|serena|martha|ellen|monica|paulina|luciana|joana|amara|emily|emma|olivia|aria|jenny|michelle|sarah|rachel|natasha|sonia|libby|clara|salli|kimberly|kendra|joanna|ivy)\b/i;
+
+function isKnownFemaleVoice(voice: SpeechSynthesisVoice): boolean {
+  const n = (voice.name || '').trim().toLowerCase();
+  const uri = (voice.voiceURI || '').trim().toLowerCase();
+  if (FEMALE_VOICE_FILTER_RE.test(n) || FEMALE_VOICE_FILTER_RE.test(uri)) return true;
+  // Android Chrome's default "Google US English" (and en-us-x-sfg) is female unless explicitly marked male/iom/iol/tpd
+  if (n === 'google us english' || uri.includes('en-us-x-sfg')) {
+    return true;
+  }
+  return false;
+}
+
+function isConfirmedMaleVoice(voice: SpeechSynthesisVoice): boolean {
+  if (isKnownFemaleVoice(voice)) return false;
+  const combined = `${voice.name} ${voice.voiceURI}`.toLowerCase();
+  return PREFERRED_MALE_VOICE_PATTERNS.some((pat) => combined.includes(pat));
+}
+
+function cleanSpeechText(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[*_~>#]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitSpeechChunks(text: string, maxLen = 650): string[] {
+  const clean = cleanSpeechText(text);
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+
+  const sentences = clean.split(/(?<=[.!?])\s+/);
+  const chunks: string[] = [];
+  let buf = '';
+  for (const s of sentences) {
+    if (!s) continue;
+    if ((buf ? `${buf} ${s}` : s).length <= maxLen) {
+      buf = buf ? `${buf} ${s}` : s;
+    } else {
+      if (buf) chunks.push(buf);
+      if (s.length <= maxLen) {
+        buf = s;
+      } else {
+        for (let i = 0; i < s.length; i += maxLen) {
+          chunks.push(s.slice(i, i + maxLen));
+        }
+        buf = '';
+      }
+    }
+  }
+  if (buf) chunks.push(buf);
+  return chunks;
+}
+
+async function resolveSpeechVoicesWithAwait(timeoutMs = 700): Promise<SpeechSynthesisVoice[]> {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+  const immediate = window.speechSynthesis.getVoices();
+  if (immediate.length > 0) return immediate;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      window.speechSynthesis.removeEventListener?.('voiceschanged', onVoicesChanged);
+      try {
+        resolve(window.speechSynthesis.getVoices());
+      } catch {
+        resolve([]);
+      }
+    };
+    const onVoicesChanged = () => {
+      const list = window.speechSynthesis.getVoices();
+      if (list.length > 0) finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    window.speechSynthesis.addEventListener?.('voiceschanged', onVoicesChanged);
+  });
+}
+
+function pickBestOfflineMaleVoice(
+  voices: SpeechSynthesisVoice[],
+  explicitVoiceName?: string
+): { voice: SpeechSynthesisVoice | null; confirmedMale: boolean } {
+  if (voices.length === 0) return { voice: null, confirmedMale: false };
+
+  if (explicitVoiceName) {
+    const exact = voices.find((v) => v.name === explicitVoiceName);
+    if (exact) {
+      return { voice: exact, confirmedMale: isConfirmedMaleVoice(exact) };
+    }
+  }
+
+  const nonFemaleEnUS = voices.filter(
+    (v) => v.lang.toLowerCase().startsWith('en-us') && !isKnownFemaleVoice(v)
+  );
+  const nonFemaleAll = voices.filter((v) => !isKnownFemaleVoice(v));
+
+  for (const pat of PREFERRED_MALE_VOICE_PATTERNS) {
+    const match =
+      nonFemaleEnUS.find((v) => `${v.name} ${v.voiceURI}`.toLowerCase().includes(pat)) ||
+      nonFemaleAll.find((v) => `${v.name} ${v.voiceURI}`.toLowerCase().includes(pat));
+    if (match) return { voice: match, confirmedMale: true };
+  }
+
+  const fallback =
+    nonFemaleEnUS[0] ||
+    nonFemaleAll[0] ||
+    voices.find((v) => v.lang.toLowerCase().startsWith('en-us')) ||
+    voices[0];
+
+  return {
+    voice: fallback || null,
+    confirmedMale: fallback ? isConfirmedMaleVoice(fallback) : false,
+  };
+}
 
 export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { vault, user, metrics, updateVault } = useVault();
@@ -41,9 +182,17 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   const [isVoiceCallActive, setIsVoiceCallActive] = useState(false);
   const [sending, setSending] = useState(false);
   const [lastTranscript, setLastTranscript] = useState('');
+  const [activeEngineUsed, setActiveEngineUsed] = useState<'neural' | 'offline_deep'>('neural');
+  const [lastNeuralVoiceHeader, setLastNeuralVoiceHeader] = useState<string>('');
+
   const recognitionRef = useRef<any>(null);
   const voiceCallRef = useRef(false);
   voiceCallRef.current = isVoiceCallActive;
+
+  const speechRunIdRef = useRef(0);
+  const neuralAbortRef = useRef<AbortController | null>(null);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeAudioUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
@@ -62,22 +211,66 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     };
   }, []);
 
-  const selectedSpruceVoice = React.useMemo(() => {
-    if (availableVoices.length === 0) return null;
-    if (vault?.settings.spruceVoiceName) {
-      const exact = availableVoices.find((v) => v.name === vault.settings.spruceVoiceName);
-      if (exact) return exact;
+  const voiceEngineMode: 'neural' | 'offline_deep' =
+    vault?.settings.spruceVoiceEngine === 'offline_deep' ? 'offline_deep' : 'neural';
+
+  const preferredNeuralVoice: SpruceNeuralVoiceId =
+    vault?.settings.spruceNeuralVoice || 'en-US-AndrewMultilingualNeural';
+
+  const offlinePitchSetting = useMemo(() => {
+    const raw = vault?.settings.spruceOfflinePitch;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.min(0.98, Math.max(0.6, raw));
     }
-    const enUS = availableVoices.filter((v) => v.lang.toLowerCase().startsWith('en-us'));
-    for (const pref of PREFERRED_MALE_VOICES) {
-      const match = enUS.find((v) => v.name.toLowerCase().includes(pref)) ||
-        availableVoices.find((v) => v.name.toLowerCase().includes(pref));
-      if (match) return match;
+    return 0.76;
+  }, [vault?.settings.spruceOfflinePitch]);
+
+  const malePreferredVoices = useMemo(() => {
+    const nonFemale = availableVoices.filter((v) => !isKnownFemaleVoice(v));
+    return nonFemale.length > 0 ? nonFemale : availableVoices;
+  }, [availableVoices]);
+
+  const offlinePick = useMemo(
+    () => pickBestOfflineMaleVoice(availableVoices, vault?.settings.spruceVoiceName),
+    [availableVoices, vault?.settings.spruceVoiceName]
+  );
+
+  const selectedSpruceVoice = offlinePick.voice;
+  const isOfflineVoiceConfirmedMale = offlinePick.confirmedMale;
+
+  const cleanupAudioElement = useCallback(() => {
+    if (neuralAbortRef.current) {
+      try {
+        neuralAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      neuralAbortRef.current = null;
     }
-    return enUS[0] || availableVoices[0];
-  }, [availableVoices, vault?.settings.spruceVoiceName]);
+    if (activeAudioRef.current) {
+      try {
+        activeAudioRef.current.pause();
+        activeAudioRef.current.onended = null;
+        activeAudioRef.current.onerror = null;
+        activeAudioRef.current.src = '';
+      } catch {
+        // ignore
+      }
+      activeAudioRef.current = null;
+    }
+    if (activeAudioUrlRef.current) {
+      try {
+        URL.revokeObjectURL(activeAudioUrlRef.current);
+      } catch {
+        // ignore
+      }
+      activeAudioUrlRef.current = null;
+    }
+  }, []);
 
   const stopSpeaking = useCallback(() => {
+    speechRunIdRef.current += 1;
+    cleanupAudioElement();
     try {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
@@ -86,7 +279,7 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       // ignore
     }
     setIsSpeaking(false);
-  }, []);
+  }, [cleanupAudioElement]);
 
   useEffect(() => {
     const unsubscribe = subscribeAudioFocus('voice', () => {
@@ -100,45 +293,228 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         }
       }
     });
-    return () => unsubscribe();
-  }, [stopSpeaking]);
+    return () => {
+      unsubscribe();
+      cleanupAudioElement();
+    };
+  }, [cleanupAudioElement, stopSpeaking]);
 
-  const speakAsSpruce = useCallback(
-    (text: string, onDone?: () => void) => {
+  const speakOfflineDeepMale = useCallback(
+    async (text: string, runId: number, onDone?: () => void) => {
       if (
         typeof window === 'undefined' ||
         !('speechSynthesis' in window) ||
-        typeof SpeechSynthesisUtterance === 'undefined' ||
-        !text.trim()
+        typeof SpeechSynthesisUtterance === 'undefined'
       ) {
+        setIsSpeaking(false);
         onDone?.();
         return;
       }
+
       try {
-        requestAudioFocus('voice');
+        const voices = availableVoices.length > 0 ? availableVoices : await resolveSpeechVoicesWithAwait(700);
+        if (voices.length > 0 && availableVoices.length === 0) {
+          setAvailableVoices(voices);
+        }
+        if (speechRunIdRef.current !== runId) return;
+
+        const pick = pickBestOfflineMaleVoice(voices, vault?.settings.spruceVoiceName);
         window.speechSynthesis.cancel();
-        const utt = new SpeechSynthesisUtterance(text);
-        if (selectedSpruceVoice) utt.voice = selectedSpruceVoice;
+
+        const utt = new SpeechSynthesisUtterance(cleanSpeechText(text));
+        if (pick.voice) utt.voice = pick.voice;
         utt.lang = 'en-US';
-        utt.pitch = 0.92;
-        utt.rate = 0.98;
-        utt.onstart = () => setIsSpeaking(true);
+
+        // Strict Deep-Tone Calibration:
+        // If Android only exposes a generic/female voice, pitch defaults to 0.76 (or user's tuner) & rate 0.94
+        // so it sounds noticeably deeper and masculine instead of Android's high-pitched default female voice.
+        if (pick.confirmedMale) {
+          utt.pitch = typeof vault?.settings.spruceOfflinePitch === 'number' ? offlinePitchSetting : 0.86;
+          utt.rate = 0.96;
+        } else {
+          utt.pitch = offlinePitchSetting; // defaults to 0.76
+          utt.rate = 0.94;
+        }
+
+        setActiveEngineUsed('offline_deep');
+        utt.onstart = () => {
+          if (speechRunIdRef.current === runId) setIsSpeaking(true);
+        };
         utt.onend = () => {
-          setIsSpeaking(false);
-          onDone?.();
+          if (speechRunIdRef.current === runId) {
+            setIsSpeaking(false);
+            onDone?.();
+          }
         };
         utt.onerror = () => {
-          setIsSpeaking(false);
-          onDone?.();
+          if (speechRunIdRef.current === runId) {
+            setIsSpeaking(false);
+            onDone?.();
+          }
         };
         window.speechSynthesis.speak(utt);
       } catch {
-        setIsSpeaking(false);
-        onDone?.();
+        if (speechRunIdRef.current === runId) {
+          setIsSpeaking(false);
+          onDone?.();
+        }
       }
     },
-    [selectedSpruceVoice]
+    [availableVoices, offlinePitchSetting, vault?.settings.spruceOfflinePitch, vault?.settings.spruceVoiceName]
   );
+
+  const speakAsSpruce = useCallback(
+    (text: string, onDone?: () => void) => {
+      const clean = cleanSpeechText(text);
+      if (!clean) {
+        onDone?.();
+        return;
+      }
+
+      const runId = ++speechRunIdRef.current;
+      cleanupAudioElement();
+      try {
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          window.speechSynthesis.cancel();
+        }
+      } catch {
+        // ignore
+      }
+      requestAudioFocus('voice');
+
+      const canUseNeuralOnline =
+        voiceEngineMode === 'neural' &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false);
+
+      if (!canUseNeuralOnline) {
+        void speakOfflineDeepMale(clean, runId, onDone);
+        return;
+      }
+
+      // Pre-create Audio element inside user-gesture stack for reliable Android Chrome playback
+      const audioEl = typeof Audio !== 'undefined' ? new Audio() : null;
+      if (!audioEl) {
+        void speakOfflineDeepMale(clean, runId, onDone);
+        return;
+      }
+      activeAudioRef.current = audioEl;
+
+      const chunks = splitSpeechChunks(clean, 650);
+      setIsSpeaking(true);
+
+      const runNeuralChunks = async () => {
+        for (let idx = 0; idx < chunks.length; idx++) {
+          if (speechRunIdRef.current !== runId) return;
+          const chunkText = chunks[idx];
+          const ctrl = new AbortController();
+          neuralAbortRef.current = ctrl;
+          const timeoutId = setTimeout(() => ctrl.abort(), 5800);
+
+          let blob: Blob | null = null;
+          let voiceHeader = '';
+          try {
+            const resp = await fetch('/api/tts', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: chunkText,
+                voice: preferredNeuralVoice,
+                rate: '-4%',
+                pitch: '-2Hz',
+              }),
+              signal: ctrl.signal,
+            });
+            clearTimeout(timeoutId);
+            if (resp.ok) {
+              const ct = (resp.headers.get('content-type') || '').toLowerCase();
+              if (ct.includes('audio')) {
+                blob = await resp.blob();
+                voiceHeader = resp.headers.get('X-Spruce-Voice-Name') || preferredNeuralVoice;
+              }
+            }
+          } catch {
+            clearTimeout(timeoutId);
+          }
+
+          if (speechRunIdRef.current !== runId) return;
+
+          if (!blob || blob.size < 256) {
+            // Fall back cleanly to Tier 2 Deep Offline Male for remaining text
+            cleanupAudioElement();
+            const remaining = chunks.slice(idx).join(' ');
+            await speakOfflineDeepMale(remaining, runId, onDone);
+            return;
+          }
+
+          if (voiceHeader) setLastNeuralVoiceHeader(voiceHeader);
+          setActiveEngineUsed('neural');
+
+          const blobUrl = URL.createObjectURL(blob);
+          if (activeAudioUrlRef.current) {
+            try {
+              URL.revokeObjectURL(activeAudioUrlRef.current);
+            } catch {
+              // ignore
+            }
+          }
+          activeAudioUrlRef.current = blobUrl;
+
+          const played = await new Promise<boolean>((resolvePlay) => {
+            if (speechRunIdRef.current !== runId) {
+              resolvePlay(false);
+              return;
+            }
+            audioEl.src = blobUrl;
+            audioEl.onended = () => resolvePlay(true);
+            audioEl.onerror = () => resolvePlay(false);
+            const p = audioEl.play();
+            if (p && typeof p.catch === 'function') {
+              p.catch(() => resolvePlay(false));
+            }
+          });
+
+          if (speechRunIdRef.current !== runId) return;
+          if (!played) {
+            cleanupAudioElement();
+            const remaining = chunks.slice(idx).join(' ');
+            await speakOfflineDeepMale(remaining, runId, onDone);
+            return;
+          }
+        }
+
+        if (speechRunIdRef.current === runId) {
+          cleanupAudioElement();
+          setIsSpeaking(false);
+          onDone?.();
+        }
+      };
+
+      void runNeuralChunks();
+    },
+    [cleanupAudioElement, preferredNeuralVoice, speakOfflineDeepMale, voiceEngineMode]
+  );
+
+  const activeVoiceStatusLabel = useMemo(() => {
+    if (voiceEngineMode === 'neural' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      const activeName = lastNeuralVoiceHeader || preferredNeuralVoice;
+      const shortName = activeName
+        .replace('en-US-', '')
+        .replace('MultilingualNeural', '')
+        .replace('Neural', '');
+      return `Neural Male (${shortName})`;
+    }
+    if (selectedSpruceVoice && isOfflineVoiceConfirmedMale) {
+      return `Offline Male (${selectedSpruceVoice.name})`;
+    }
+    return `Deep Offline Male (${offlinePitchSetting.toFixed(2)}x Pitch)`;
+  }, [
+    isOfflineVoiceConfirmedMale,
+    lastNeuralVoiceHeader,
+    offlinePitchSetting,
+    preferredNeuralVoice,
+    selectedSpruceVoice,
+    voiceEngineMode,
+  ]);
 
   // Execute direct natural language vault actions
   const executeVaultActions = useCallback(
@@ -273,7 +649,6 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       const nextP = getNextPrayerCountdown();
       const name = user?.fullName || 'Harun';
 
-      // 1. Live Personal Vault Intelligence
       if (/\b(grade|school|average|rank|subject|exam|semester|math|english|economics|history|geography)\b/i.test(lower) && /\b(my|how|score|avg|rank|weak|study)\b/i.test(lower)) {
         const weakest = [...(vault?.subjects || [])].sort(
           (a, b) => a.earnedPoints / (a.possiblePointsSoFar || 1) - b.earnedPoints / (b.possiblePointsSoFar || 1)
@@ -287,7 +662,6 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         return `**Shashemene Ibada Watch**\n- Next Salah: **${nextP.next.name}** at **${nextP.next.time24}** (in ${nextP.formattedCountdown})\n- 7-Day Salah Consistency: **${metrics.salahConsistencyPct}%**\nProtect the prayer on time, and the rest of the day aligns around it.`;
       }
 
-      // 2. Open-Domain Mini-Gemini Cognitive Synthesizer (Coding, Science, Philosophy, Business, Culture)
       if (/\b(code|typescript|javascript|python|react|algorithm|binary search|api|database|bug|program|software|big-o)\b/i.test(lower)) {
         return '**Engineering Breakdown**\nLet’s look at this from first principles:\n- **Core Pattern:** Break the problem into data shape -> state transitions -> pure helper functions -> UI or I/O boundary.\n- **Complexity & Reliability:** Keep hot paths `O(1)` or `O(log n)`, validate inputs at boundaries, and isolate side effects.\n\nExample clean binary search pattern:\n```ts\nfunction binarySearch(arr: number[], target: number): number {\n  let lo = 0, hi = arr.length - 1;\n  while (lo <= hi) {\n    const mid = (lo + hi) >> 1;\n    if (arr[mid] === target) return mid;\n    if (arr[mid] < target) lo = mid + 1;\n    else hi = mid - 1;\n  }\n  return -1;\n}\n```\nAsk me about any specific language, bug, or architecture decision and we can go deeper.';
       }
@@ -308,7 +682,6 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         return '**Ethiopian & Horn Perspective**\nFrom the Rift Valley around Shashemene to the highlands, Ethiopian & Oromo heritage carries deep wisdom on patience (*Obsaa / ትዕግሥት*), communal strength (*ድር ቢያብር አንበሳ ያስር*), and dignity (*Safuu*). Connecting modern science and software mastery with rooted cultural & spiritual values gives you a rare dual advantage.';
       }
 
-      // Conversational continuity when user asks follow-ups like "why?", "explain more", "examples"
       const lastModelMsg = [...history].reverse().find((h) => h.role === 'model');
       if (/\b(more|explain|detail|example|why|how so|continue)\b/i.test(lower) && lastModelMsg) {
         return '**Going Deeper**\nBuilding on what we were just exploring:\n- **1. Concrete Mechanism:** Strip away jargon and ask *what changes what* — identify the key variable driving the result.\n- **2. Common Trap:** Most people memorize surface facts instead of testing edge cases.\n- **3. Practical Next Step:** Try applying this idea to one real problem in your day right now (or send me the exact detail you want unpacked).';
@@ -429,7 +802,12 @@ export const AIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         isSpeaking,
         isVoiceCallActive,
         availableVoices,
+        malePreferredVoices,
         selectedSpruceVoice,
+        isOfflineVoiceConfirmedMale,
+        voiceEngineMode,
+        activeEngineUsed,
+        activeVoiceStatusLabel,
         speakAsSpruce,
         stopSpeaking,
         playDailyBriefing,

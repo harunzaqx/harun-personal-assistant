@@ -32,6 +32,7 @@ import {
 } from '../types/vault';
 import { StudySuite } from '../components/StudySuite';
 import { AchievementCardModal } from '../components/AchievementCardModal';
+import { ResultsPhotoStorePanel } from '../components/featuresV10/ResultsPhotoStorePanel';
 import { SoundFX } from '../utils/soundfx';
 import { toEthiopianDate } from '../utils/ethiopianDate';
 import { createDefaultFeaturesV6, createDefaultFeaturesV7, createDefaultFeaturesV8 } from '../data/seedData';
@@ -205,7 +206,7 @@ function evaluateScoreExpression(raw: string): { ok: boolean; value: number } {
 export const SchoolView: React.FC = () => {
   const { vault, updateVault, metrics, registerBackHandler, unregisterBackHandler } = useVault();
   const { sendMessageToSpruce, sending: aiSending } = useAI();
-  const [tab, setTab] = useState<'this' | 'next' | 'history' | 'suite' | 'timetable' | 'mastery_lab'>('this');
+  const [tab, setTab] = useState<'this' | 'next' | 'history' | 'suite' | 'timetable' | 'mastery_lab' | 'results_store'>('this');
   const [selectedSubject, setSelectedSubject] = useState<SubjectRecord | null>(null);
   const [isNextMode, setIsNextMode] = useState(false);
 
@@ -652,6 +653,7 @@ export const SchoolView: React.FC = () => {
           { id: 'suite', label: 'Study Suite & AI Viva' },
           { id: 'timetable', label: 'Weekly Timetable' },
           { id: 'mastery_lab', label: 'Peer Log, Feynman & Exams' },
+          { id: 'results_store', label: 'Results Photo Store' },
         ].map((t) => (
           <button
             key={t.id}
@@ -2095,6 +2097,8 @@ export const SchoolView: React.FC = () => {
           </div>
         );
       })()}
+
+      {tab === 'results_store' && <ResultsPhotoStorePanel />}
 
       {/* ADD SUBJECT MODAL */}
       {showAddSubj && (

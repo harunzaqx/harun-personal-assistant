@@ -3,6 +3,7 @@ import Hls from 'hls.js';
 import {
   Bookmark,
   Camera,
+  Download,
   Maximize,
   Minimize,
   Pause,
@@ -21,7 +22,13 @@ import { requestAudioFocus, subscribeAudioFocus } from '../utils/audioCoordinato
 import { safeStorageGet, safeStorageSet } from '../utils/safeWeb';
 import { createDefaultFeaturesV6 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
-import { buildEdgeRelayUrl, resolveCinemaVideoPlan, VideoCandidate } from '../utils/streamingEngine';
+import {
+  buildEdgeRelayUrl,
+  buildYouTubeEmbedUrl,
+  resolveCinemaVideoPlan,
+  resolveUniversalMediaUrl,
+  VideoCandidate,
+} from '../utils/streamingEngine';
 
 interface CinemaVideoPlayerProps {
   src: string;
@@ -36,7 +43,15 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
   poster,
   fallbackEmbedUrl,
 }) => {
-  const { vault, updateVault, registerBackHandler, unregisterBackHandler } = useVault();
+  const {
+    vault,
+    updateVault,
+    registerBackHandler,
+    unregisterBackHandler,
+    incrementUpload,
+    decrementUpload,
+  } = useVault();
+  const [downloadingVid, setDownloadingVid] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -82,7 +97,16 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
     };
   }, [candIdx, candidates, src]);
 
-  const activeUrl = activeCandidate.url || src;
+  const activeUrl = useMemo(() => {
+    const raw = activeCandidate.url || src;
+    if (activeCandidate.isEmbed) {
+      const ytMatch = raw.match(/(?:youtube\.com\/embed\/|youtube-nocookie\.com\/embed\/|v=|youtu\.be\/)([a-zA-Z0-9_-]{6,20})/);
+      if (ytMatch?.[1]) {
+        return buildYouTubeEmbedUrl(ytMatch[1]);
+      }
+    }
+    return raw;
+  }, [activeCandidate.isEmbed, activeCandidate.url, src]);
 
   const getInitialCorsMode = (url: string): 'anonymous' | undefined => {
     if (!url) return undefined;
@@ -390,6 +414,105 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
     }
   };
 
+  const downloadVideo = async () => {
+    if (downloadingVid) return;
+    SoundFX.click();
+    setDownloadingVid(true);
+    incrementUpload();
+    setSavedSnapMsg('Preparing video download...');
+
+    const safeFileName = (title || 'harun-video').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 64);
+
+    try {
+      // 1. Blob URL local video
+      if (src.startsWith('blob:')) {
+        const a = document.createElement('a');
+        a.href = src;
+        a.download = `${safeFileName}.mp4`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        SoundFX.chime();
+        setSavedSnapMsg('Video download started!');
+        setTimeout(() => setSavedSnapMsg(''), 3000);
+        return;
+      }
+
+      // 2. Collect non-HLS, non-embed downloadable stream URLs
+      let downloadCandidate = candidates.find(
+        (c) => !c.isEmbed && !c.isHls && c.url && !c.url.includes('youtube.com/embed')
+      )?.url;
+
+      if (!downloadCandidate) {
+        const resolved = await resolveUniversalMediaUrl(src);
+        if (resolved?.primaryStreamUrl && !resolved.primaryStreamUrl.includes('.m3u8')) {
+          downloadCandidate = resolved.primaryStreamUrl;
+        }
+      }
+
+      if (!downloadCandidate && activeUrl && !activeCandidate.isEmbed && !activeCandidate.isHls) {
+        downloadCandidate = activeUrl;
+      }
+
+      if (!downloadCandidate) {
+        setSavedSnapMsg('Only embedded/HLS stream mirrors available for this video (direct MP4 blocked by host).');
+        setTimeout(() => setSavedSnapMsg(''), 4000);
+        return;
+      }
+
+      const tryUrls = [downloadCandidate];
+      if (downloadCandidate.startsWith('http') && !downloadCandidate.includes('/api/stream')) {
+        const relay = buildEdgeRelayUrl(downloadCandidate);
+        if (relay) tryUrls.push(relay);
+      }
+
+      let downloadedBlob: Blob | null = null;
+      for (const u of tryUrls) {
+        try {
+          const resp = await fetch(u);
+          if (resp.ok) {
+            const b = await resp.blob();
+            if (b.size > 1024 && !b.type.includes('text/html')) {
+              downloadedBlob = b;
+              break;
+            }
+          }
+        } catch {
+          // try next candidate (e.g. Edge relay)
+        }
+      }
+
+      if (downloadedBlob) {
+        const ext = downloadedBlob.type.includes('webm') ? 'webm' : 'mp4';
+        const objUrl = URL.createObjectURL(downloadedBlob);
+        const a = document.createElement('a');
+        a.href = objUrl;
+        a.download = `${safeFileName}.${ext}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+        SoundFX.chime();
+        setSavedSnapMsg('Video downloaded cleanly!');
+      } else {
+        // Trigger browser direct download anchor fallback if CORS blocked fetch
+        const relayFallback = buildEdgeRelayUrl(downloadCandidate) || downloadCandidate;
+        const a = document.createElement('a');
+        a.href = relayFallback;
+        a.download = `${safeFileName}.mp4`;
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setSavedSnapMsg('Download triggered via stream relay.');
+      }
+      setTimeout(() => setSavedSnapMsg(''), 3500);
+    } finally {
+      decrementUpload();
+      setDownloadingVid(false);
+    }
+  };
+
   const loadSubtitles = async (file: File) => {
     const text = await file.text();
     const blocks = text.replace(/\r/g, '').split(/\n\n+/);
@@ -423,11 +546,11 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
       <div className="relative bg-black aspect-video w-full overflow-hidden select-none" onClick={handleVideoTap}>
         {activeCandidate.isEmbed ? (
           <iframe
-            src={activeCandidate.url}
+            src={activeUrl}
             title={title || 'Cinema Privacy Player'}
             allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
             allowFullScreen
-            referrerPolicy="no-referrer"
+            referrerPolicy="strict-origin-when-cross-origin"
             className="w-full h-full border-0"
           />
         ) : (
@@ -571,6 +694,15 @@ export const CinemaVideoPlayer: React.FC<CinemaVideoPlayerProps> = ({
                 </button>
               </>
             )}
+
+            <button
+              type="button"
+              onClick={downloadVideo}
+              disabled={downloadingVid}
+              className="min-h-[40px] px-3 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <Download className="w-3.5 h-3.5" /> {downloadingVid ? 'Downloading...' : 'Download Video (⬇)'}
+            </button>
 
             <button
               type="button"

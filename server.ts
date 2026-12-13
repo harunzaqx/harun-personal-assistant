@@ -5,6 +5,7 @@ import path from 'path';
 import crypto from 'crypto';
 import dns from 'dns/promises';
 import net from 'net';
+import tls from 'tls';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
@@ -1606,6 +1607,61 @@ Return ONLY a valid JSON object with numeric pacing estimates:
   res.json(fallback);
 });
 
+app.post('/api/ai/route-dictation', async (req: Request, res: Response) => {
+  const { sentence, subjectNames } = req.body as { sentence?: string; subjectNames?: string[] };
+  const text = String(sentence || '').trim().slice(0, 1500);
+  if (!text) {
+    res.status(400).json({ error: 'Sentence is required.' });
+    return;
+  }
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.json({ actions: [], offlineFallback: true });
+    return;
+  }
+
+  try {
+    const subjectsList = Array.isArray(subjectNames) && subjectNames.length > 0
+      ? subjectNames.join(', ')
+      : 'Biology, Chemistry, Physics, Mathematics, English, Afaan Oromo, Information Technology, Economics';
+
+    const raw = await callGeminiTextWithFallback(ai, {
+      contents: `Extract structured personal vault actions from this single spoken/typed sentence by Harun.
+Sentence: "${text}"
+Valid academic subjects: ${subjectsList}
+
+Return ONLY valid JSON matching:
+{
+  "actions": [
+    {
+      "type": "school_score" | "feeling" | "have_to_buy" | "task" | "secret_note",
+      "summary": "short human-readable label",
+      "payload": {
+        // for school_score: { "subjectName": string, "get": number, "outOf": number, "reason": string }
+        // for feeling: { "emotion": "Joy"|"Stress"|"Gratitude"|"Heartbreak"|"Loneliness"|"Pride"|"Fear"|"Peace", "intensity": number (1-10), "trigger": string, "reflection": string }
+        // for have_to_buy: { "itemName": string, "estimatedPriceEtb": number, "horizon": "Short-Term"|"Mid-Term"|"Long-Term" }
+        // for task: { "title": string, "dueDate": string, "priority": "High"|"Medium"|"Low" }
+        // for secret_note: { "title": string, "content": string }
+      }
+    }
+  ]
+}`,
+      maxOutputTokens: 500,
+    });
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (match) {
+      const parsed = stripDangerousKeys(JSON.parse(match[0]) as { actions?: unknown[] });
+      if (Array.isArray(parsed.actions)) {
+        res.json({ actions: parsed.actions.slice(0, 6) });
+        return;
+      }
+    }
+  } catch {
+    // client regex parser handles offline fallback gracefully
+  }
+  res.json({ actions: [], offlineFallback: true });
+});
+
 // ================== MEDIA SEARCH & STREAMING PROXIES ==================
 
 const PIPED_MIRRORS = [
@@ -1833,7 +1889,7 @@ app.get('/api/media/music-search', async (req: Request, res: Response) => {
         duration: item.duration || 210,
         artwork: item.thumbnail || '',
         streamUrl: `/api/media/piped-audio/${encodeURIComponent(vidId)}`,
-        embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vidId)}?autoplay=1&rel=0`,
+        embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(vidId)}?autoplay=1&rel=0&modestbranding=1&playsinline=1`,
         source: 'Piped Full Stream',
       });
       tier2Count += 1;
@@ -1872,7 +1928,7 @@ app.get('/api/media/music-search', async (req: Request, res: Response) => {
           duration: item.lengthSeconds || 210,
           artwork: item.videoThumbnails?.[0]?.url || '',
           streamUrl: `/api/media/piped-audio/${encodeURIComponent(item.videoId)}`,
-          embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.videoId)}?autoplay=1&rel=0`,
+          embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(item.videoId)}?autoplay=1&rel=0&modestbranding=1&playsinline=1`,
           source: 'Invidious Audio Mirror',
         });
       }
@@ -2077,7 +2133,7 @@ app.get('/api/media/video-search', async (req: Request, res: Response) => {
         duration: item.duration || 300,
         thumbnail: item.thumbnail || '',
         streamUrl: `/api/media/piped-video/${encodeURIComponent(vidId)}`,
-        embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vidId)}?autoplay=1&rel=0`,
+        embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(vidId)}?autoplay=1&rel=0&modestbranding=1&playsinline=1`,
         source: 'Piped Cinema',
       });
     }
@@ -2115,7 +2171,7 @@ app.get('/api/media/video-search', async (req: Request, res: Response) => {
           duration: item.lengthSeconds || 300,
           thumbnail: item.videoThumbnails?.[0]?.url || '',
           streamUrl: `/api/media/piped-video/${encodeURIComponent(item.videoId)}`,
-          embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.videoId)}?autoplay=1&rel=0`,
+          embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(item.videoId)}?autoplay=1&rel=0&modestbranding=1&playsinline=1`,
           source: 'Invidious Cinema',
         });
       }
@@ -2551,6 +2607,213 @@ app.get('/api/media/artwork-proxy', async (req: Request, res: Response) => {
   }
 });
 
+// Universal Stream & Social Media Link Resolver (matches /api/resolve.js Edge contract)
+app.options('/api/resolve', (_req: Request, res: Response) => {
+  applyMediaCorsHeaders(res);
+  res.status(204).end();
+});
+
+async function handleUniversalResolve(rawUrl: string, res: Response) {
+  applyMediaCorsHeaders(res);
+  if (!rawUrl || !(await isSafeExternalUrlAsync(rawUrl))) {
+    res.status(400).json({ error: 'Invalid or restricted external URL.' });
+    return;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    res.status(400).json({ error: 'Malformed URL.' });
+    return;
+  }
+
+  const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+
+  // Direct file extensions
+  if (/\.(mp4|webm|mov|m4v|mp3|m4a|ogg|wav|flac|aac|m3u8)(\?|#|$)/i.test(parsed.pathname)) {
+    res.json({
+      provider: 'direct',
+      title: decodeURIComponent(parsed.pathname.split('/').pop() || 'Direct Media'),
+      author: host,
+      thumbnail: '',
+      primaryStreamUrl: rawUrl,
+      audioUrl: /\.(mp3|m4a|ogg|wav|flac|aac)(\?|#|$)/i.test(parsed.pathname) ? rawUrl : null,
+      embedUrl: null,
+      candidates: [{ url: rawUrl, quality: 'Direct', mimeType: rawUrl.includes('.m3u8') ? 'application/x-mpegURL' : 'video/mp4' }],
+      originalUrl: rawUrl,
+    });
+    return;
+  }
+
+  // YouTube
+  const ytMatch =
+    rawUrl.match(/[?&]v=([a-zA-Z0-9_-]{6,20})/) ||
+    rawUrl.match(/youtu\.be\/([a-zA-Z0-9_-]{6,20})/) ||
+    rawUrl.match(/youtube\.com\/(?:shorts|live|embed)\/([a-zA-Z0-9_-]{6,20})/);
+  if ((host.includes('youtube.com') || host === 'youtu.be') && ytMatch?.[1]) {
+    const vid = ytMatch[1];
+    const embedUrl = `https://www.youtube.com/embed/${encodeURIComponent(vid)}?autoplay=1&rel=0&modestbranding=1&playsinline=1`;
+    let title = 'YouTube Media';
+    let author = 'YouTube';
+    let thumbnail = `https://i.ytimg.com/vi/${encodeURIComponent(vid)}/hqdefault.jpg`;
+    try {
+      const oe = await fetchWithTimeout(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${vid}`)}&format=json`, {}, 3000);
+      if (oe.ok) {
+        const oj = (await oe.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
+        title = oj.title || title;
+        author = oj.author_name || author;
+        thumbnail = oj.thumbnail_url || thumbnail;
+      }
+    } catch {
+      // ignore
+    }
+    const audioResolved = await resolveStreamForVideoId(vid, 'audio').catch(() => null);
+    res.json({
+      provider: 'youtube',
+      videoId: vid,
+      title,
+      author,
+      thumbnail,
+      primaryStreamUrl: `/api/media/piped-video/${encodeURIComponent(vid)}`,
+      audioUrl: audioResolved?.url || `/api/media/piped-audio/${encodeURIComponent(vid)}`,
+      embedUrl,
+      candidates: [
+        { url: `/api/media/piped-video/${encodeURIComponent(vid)}`, quality: 'HD Proxy', mimeType: 'video/mp4' },
+      ],
+      originalUrl: rawUrl,
+    });
+    return;
+  }
+
+  // Google Drive / Dropbox / Vimeo
+  if (host.includes('drive.google.com')) {
+    const m = rawUrl.match(/\/d\/([a-zA-Z0-9_-]+)/) || rawUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    if (m?.[1]) {
+      const id = m[1];
+      res.json({
+        provider: 'gdrive',
+        title: 'Google Drive Video',
+        author: 'Google Drive',
+        thumbnail: '',
+        primaryStreamUrl: `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`,
+        audioUrl: null,
+        embedUrl: `https://drive.google.com/file/d/${encodeURIComponent(id)}/preview`,
+        candidates: [{ url: `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`, quality: 'Direct', mimeType: 'video/mp4' }],
+        originalUrl: rawUrl,
+      });
+      return;
+    }
+  }
+  if (host.includes('dropbox.com')) {
+    const direct = new URL(rawUrl);
+    direct.searchParams.set('raw', '1');
+    direct.searchParams.delete('dl');
+    res.json({
+      provider: 'dropbox',
+      title: 'Dropbox Media',
+      author: 'Dropbox',
+      thumbnail: '',
+      primaryStreamUrl: direct.toString(),
+      audioUrl: null,
+      embedUrl: null,
+      candidates: [{ url: direct.toString(), quality: 'Direct', mimeType: 'video/mp4' }],
+      originalUrl: rawUrl,
+    });
+    return;
+  }
+  if (host.includes('vimeo.com')) {
+    const vm = parsed.pathname.match(/\/(\d{6,12})/);
+    if (vm?.[1]) {
+      res.json({
+        provider: 'vimeo',
+        title: 'Vimeo Video',
+        author: 'Vimeo',
+        thumbnail: '',
+        primaryStreamUrl: null,
+        audioUrl: null,
+        embedUrl: `https://player.vimeo.com/video/${vm[1]}?autoplay=1`,
+        candidates: [],
+        originalUrl: rawUrl,
+      });
+      return;
+    }
+  }
+
+  // Social platforms via Cobalt + OpenGraph fallback
+  for (const ep of ['https://api.cobalt.tools/', 'https://cobalt-api.kwiatekmiki.com/']) {
+    try {
+      const cRes = await fetchWithTimeout(
+        ep,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ url: rawUrl, videoQuality: '720' }),
+        },
+        4500
+      );
+      if (cRes.ok) {
+        const cj = (await cRes.json()) as { url?: string; picker?: Array<{ url?: string }> };
+        const stream = cj.url || cj.picker?.[0]?.url;
+        if (stream && (await isSafeExternalUrlAsync(stream))) {
+          res.json({
+            provider: host,
+            title: 'Social Media Stream',
+            author: host,
+            thumbnail: '',
+            primaryStreamUrl: stream,
+            audioUrl: stream,
+            embedUrl: null,
+            candidates: [{ url: stream, quality: '720p', mimeType: 'video/mp4' }],
+            originalUrl: rawUrl,
+          });
+          return;
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  // OpenGraph HTML extraction
+  try {
+    const pageRes = await fetchSafeExternal(rawUrl, { headers: { Accept: 'text/html' } }, 5000);
+    if (pageRes.ok && (pageRes.headers.get('content-type') || '').includes('html')) {
+      const html = (await pageRes.text()).slice(0, 120000);
+      const ogVid = html.match(/<meta[^>]+property=["']og:video(?::secure_url|:url)?["'][^>]+content=["']([^"']+)["']/i)?.[1]
+        || html.match(/<video[^>]+src=["']([^"']+)["']/i)?.[1];
+      const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] || host;
+      const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1] || '';
+      if (ogVid && (await isSafeExternalUrlAsync(ogVid))) {
+        res.json({
+          provider: host,
+          title: ogTitle,
+          author: host,
+          thumbnail: ogImg,
+          primaryStreamUrl: ogVid,
+          audioUrl: null,
+          embedUrl: null,
+          candidates: [{ url: ogVid, quality: 'OpenGraph', mimeType: 'video/mp4' }],
+          originalUrl: rawUrl,
+        });
+        return;
+      }
+    }
+  } catch {
+    // fallback
+  }
+
+  res.status(404).json({ error: 'Could not extract a direct stream from this link.', originalUrl: rawUrl });
+}
+
+app.get('/api/resolve', async (req: Request, res: Response) => {
+  await handleUniversalResolve(String(req.query.url || '').trim(), res);
+});
+
+app.post('/api/resolve', async (req: Request, res: Response) => {
+  await handleUniversalResolve(String((req.body as { url?: string })?.url || '').trim(), res);
+});
+
 // ================== FOR YOU & LIVE QUOTES ==================
 
 app.get('/api/feed/for-you', async (req: Request, res: Response) => {
@@ -2662,6 +2925,711 @@ app.get('/api/feed/for-you', async (req: Request, res: Response) => {
 
   res.json({ items });
 });
+
+// ================== NEURAL AMERICAN MALE TTS ENGINE (/api/tts) ==================
+
+const EDGE_TTS_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
+const EDGE_TTS_GEC_VERSION = '1-130.0.2849.68';
+const ALLOWED_NEURAL_MALE_VOICES = [
+  'en-US-AndrewMultilingualNeural',
+  'en-US-GuyNeural',
+  'en-US-ChristopherNeural',
+];
+
+function cleanSpruceSpeechText(raw: unknown): string {
+  return String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' Code snippet omitted. ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[*_~>#]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1200);
+}
+
+function escapeSsmlXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function encodeWsClientFrame(text: string, opcode = 0x1): Buffer {
+  const payload = Buffer.from(text, 'utf8');
+  const len = payload.length;
+  const mask = crypto.randomBytes(4);
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i++) {
+    masked[i] = payload[i] ^ mask[i % 4];
+  }
+  return Buffer.concat([header, mask, masked]);
+}
+
+async function synthesizeEdgeNeuralNode(
+  text: string,
+  voice: string,
+  rate: string,
+  pitch: string
+): Promise<Buffer | null> {
+  const unixMs = BigInt(Date.now());
+  let ticks = (unixMs + 11644473600000n) * 10000n;
+  ticks -= ticks % 3000000000n;
+  const secMsGec = crypto
+    .createHash('sha256')
+    .update(`${ticks.toString()}${EDGE_TTS_TOKEN}`)
+    .digest('hex')
+    .toUpperCase();
+
+  const connId = crypto.randomUUID().replace(/-/g, '');
+  const reqId = crypto.randomUUID().replace(/-/g, '');
+  const wsPath =
+    `/consumer/speech/synthesize/readaloud/edge/v1` +
+    `?TrustedClientToken=${EDGE_TTS_TOKEN}` +
+    `&Sec-MS-GEC=${secMsGec}` +
+    `&Sec-MS-GEC-Version=${EDGE_TTS_GEC_VERSION}` +
+    `&ConnectionId=${connId}`;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const audioChunks: Buffer[] = [];
+    let socket: tls.TLSSocket | null = null;
+    let upgraded = false;
+    let rxBuf = Buffer.alloc(0);
+    let currentMsgOpcode = 0x1;
+    let currentFragments: Buffer[] = [];
+
+    const finish = (buf: Buffer | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket?.destroy();
+      } catch {
+        // ignore
+      }
+      resolve(buf && buf.length > 256 ? buf : null);
+    };
+
+    const timer = setTimeout(() => {
+      finish(audioChunks.length > 0 ? Buffer.concat(audioChunks) : null);
+    }, 5000);
+
+    try {
+      socket = tls.connect(
+        {
+          host: 'speech.platform.bing.com',
+          port: 443,
+          servername: 'speech.platform.bing.com',
+        },
+        () => {
+          const wsKey = crypto.randomBytes(16).toString('base64');
+          const reqHeaders = [
+            `GET ${wsPath} HTTP/1.1`,
+            'Host: speech.platform.bing.com',
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${wsKey}`,
+            'Sec-WebSocket-Version: 13',
+            'Origin: chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+            'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
+            '',
+            '',
+          ].join('\r\n');
+          socket?.write(reqHeaders);
+        }
+      );
+
+      socket.on('data', (chunk: Buffer) => {
+        rxBuf = Buffer.concat([rxBuf, chunk]);
+
+        if (!upgraded) {
+          const hdrEnd = rxBuf.indexOf('\r\n\r\n');
+          if (hdrEnd === -1) return;
+          const headerStr = rxBuf.subarray(0, hdrEnd).toString('utf8');
+          if (!/^HTTP\/1\.[01]\s+101\b/i.test(headerStr)) {
+            finish(null);
+            return;
+          }
+          upgraded = true;
+          rxBuf = rxBuf.subarray(hdrEnd + 4);
+
+          const ts = new Date().toISOString();
+          const cfgMsg =
+            `X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
+            JSON.stringify({
+              context: {
+                synthesis: {
+                  audio: {
+                    metadataoptions: {
+                      sentenceBoundaryEnabled: 'false',
+                      wordBoundaryEnabled: 'false',
+                    },
+                    outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
+                  },
+                },
+              },
+            });
+          const ssml =
+            `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>` +
+            `<voice name='${voice}'>` +
+            `<prosody rate='${rate}' pitch='${pitch}'>${escapeSsmlXml(text)}</prosody>` +
+            `</voice></speak>`;
+          const ssmlMsg =
+            `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}\r\nPath:ssml\r\n\r\n${ssml}`;
+
+          socket?.write(encodeWsClientFrame(cfgMsg, 0x1));
+          socket?.write(encodeWsClientFrame(ssmlMsg, 0x1));
+        }
+
+        while (rxBuf.length >= 2) {
+          const b0 = rxBuf[0];
+          const b1 = rxBuf[1];
+          const fin = (b0 & 0x80) !== 0;
+          const opcode = b0 & 0x0f;
+          const masked = (b1 & 0x80) !== 0;
+          let payloadLen = b1 & 0x7f;
+          let offset = 2;
+
+          if (payloadLen === 126) {
+            if (rxBuf.length < 4) break;
+            payloadLen = rxBuf.readUInt16BE(2);
+            offset = 4;
+          } else if (payloadLen === 127) {
+            if (rxBuf.length < 10) break;
+            payloadLen = Number(rxBuf.readBigUInt64BE(2));
+            offset = 10;
+          }
+
+          const maskLen = masked ? 4 : 0;
+          if (rxBuf.length < offset + maskLen + payloadLen) break;
+
+          let payload = rxBuf.subarray(offset + maskLen, offset + maskLen + payloadLen);
+          if (masked) {
+            const mKey = rxBuf.subarray(offset, offset + 4);
+            const unmasked = Buffer.allocUnsafe(payloadLen);
+            for (let i = 0; i < payloadLen; i++) {
+              unmasked[i] = payload[i] ^ mKey[i % 4];
+            }
+            payload = unmasked;
+          }
+          rxBuf = rxBuf.subarray(offset + maskLen + payloadLen);
+
+          if (opcode === 0x8) {
+            finish(audioChunks.length > 0 ? Buffer.concat(audioChunks) : null);
+            return;
+          }
+          if (opcode === 0x9) {
+            socket?.write(encodeWsClientFrame(payload.toString('utf8'), 0xa));
+            continue;
+          }
+          if (opcode === 0xa) continue;
+
+          if (opcode !== 0x0) {
+            currentMsgOpcode = opcode;
+            currentFragments = [payload];
+          } else {
+            currentFragments.push(payload);
+          }
+
+          if (!fin) continue;
+          const fullPayload = currentFragments.length === 1 ? currentFragments[0] : Buffer.concat(currentFragments);
+          currentFragments = [];
+
+          if (currentMsgOpcode === 0x1) {
+            const msgStr = fullPayload.toString('utf8');
+            if (msgStr.includes('Path:turn.end')) {
+              finish(audioChunks.length > 0 ? Buffer.concat(audioChunks) : null);
+              return;
+            }
+          } else if (currentMsgOpcode === 0x2 && fullPayload.length >= 2) {
+            const metaLen = fullPayload.readUInt16BE(0);
+            const audioOffset = 2 + metaLen;
+            if (audioOffset < fullPayload.length) {
+              const hdrText = fullPayload.subarray(2, audioOffset).toString('utf8');
+              if (hdrText.includes('Path:audio')) {
+                audioChunks.push(fullPayload.subarray(audioOffset));
+              }
+            }
+          }
+        }
+      });
+
+      socket.on('error', () => finish(audioChunks.length > 0 ? Buffer.concat(audioChunks) : null));
+      socket.on('close', () => finish(audioChunks.length > 0 ? Buffer.concat(audioChunks) : null));
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function splitTtsChunksNode(text: string, maxLen = 220): string[] {
+  if (text.length <= maxLen) return [text];
+  const sentences = text.split(/(?<=[.!?])\s+/);
+  const chunks: string[] = [];
+  let buf = '';
+  for (const s of sentences) {
+    if (!s) continue;
+    if ((buf ? `${buf} ${s}` : s).length <= maxLen) {
+      buf = buf ? `${buf} ${s}` : s;
+    } else {
+      if (buf) chunks.push(buf);
+      if (s.length <= maxLen) {
+        buf = s;
+      } else {
+        for (let i = 0; i < s.length; i += maxLen) {
+          chunks.push(s.slice(i, i + maxLen));
+        }
+        buf = '';
+      }
+    }
+  }
+  if (buf) chunks.push(buf);
+  return chunks;
+}
+
+async function synthesizeNeuralMaleHttpNode(
+  text: string,
+  primaryVoice: string
+): Promise<{ audio: Buffer; voiceName: string } | null> {
+  const voiceMap: Record<string, Array<{ id: string; label: string }>> = {
+    'en-US-AndrewMultilingualNeural': [
+      { id: 'en_male_narration', label: 'Andrew Neural Male' },
+      { id: 'en_us_006', label: 'Guy Neural Male' },
+    ],
+    'en-US-GuyNeural': [
+      { id: 'en_us_006', label: 'Guy Neural Male' },
+      { id: 'en_male_narration', label: 'Andrew Neural Male' },
+    ],
+    'en-US-ChristopherNeural': [
+      { id: 'en_us_007', label: 'Christopher Neural Male' },
+      { id: 'en_us_010', label: 'Confident Neural Male' },
+    ],
+  };
+
+  const candidates = voiceMap[primaryVoice] || voiceMap['en-US-AndrewMultilingualNeural'];
+  const chunks = splitTtsChunksNode(text, 220);
+
+  for (const cand of candidates) {
+    const parts: Buffer[] = [];
+    let okAll = true;
+    for (const chunk of chunks) {
+      try {
+        const res = await fetchWithTimeout(
+          'https://tiktok-tts.weilnet.workers.dev/api/generation',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: chunk, voice: cand.id }),
+          },
+          4500
+        );
+        if (!res.ok) {
+          okAll = false;
+          break;
+        }
+        const json = (await res.json()) as { success?: boolean; data?: string };
+        if (!json?.success || typeof json?.data !== 'string' || !json.data) {
+          okAll = false;
+          break;
+        }
+        const buf = Buffer.from(json.data, 'base64');
+        if (buf.length < 128) {
+          okAll = false;
+          break;
+        }
+        parts.push(buf);
+      } catch {
+        okAll = false;
+        break;
+      }
+    }
+    if (okAll && parts.length > 0) {
+      return { audio: Buffer.concat(parts), voiceName: cand.label };
+    }
+  }
+  return null;
+}
+
+app.options('/api/tts', (_req: Request, res: Response) => {
+  applyMediaCorsHeaders(res);
+  res.status(204).end();
+});
+
+async function handleTtsRequest(req: Request, res: Response) {
+  applyMediaCorsHeaders(res);
+  const rawText = req.method === 'POST' ? req.body?.text : req.query.text;
+  const rawVoice = String(req.method === 'POST' ? req.body?.voice || '' : req.query.voice || '').trim();
+  const rawRate = String(req.method === 'POST' ? req.body?.rate || '' : req.query.rate || '').trim();
+  const rawPitch = String(req.method === 'POST' ? req.body?.pitch || '' : req.query.pitch || '').trim();
+
+  const text = cleanSpruceSpeechText(rawText);
+  if (!text) {
+    res.status(400).json({ error: 'No speakable text provided.' });
+    return;
+  }
+
+  const primaryVoice = ALLOWED_NEURAL_MALE_VOICES.includes(rawVoice)
+    ? rawVoice
+    : ALLOWED_NEURAL_MALE_VOICES[0];
+  const rate = /^[+-]?\d{1,2}%$/.test(rawRate) ? rawRate : '-4%';
+  const pitch = /^[+-]?\d{1,2}Hz$/.test(rawPitch) ? rawPitch : '-2Hz';
+
+  const edgeAudio = await synthesizeEdgeNeuralNode(text, primaryVoice, rate, pitch);
+  if (edgeAudio && edgeAudio.length > 256) {
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Spruce-Voice-Engine', 'neural-male');
+    res.setHeader('X-Spruce-Voice-Name', primaryVoice);
+    res.send(edgeAudio);
+    return;
+  }
+
+  const fallback = await synthesizeNeuralMaleHttpNode(text, primaryVoice);
+  if (fallback) {
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Spruce-Voice-Engine', 'neural-male');
+    res.setHeader('X-Spruce-Voice-Name', fallback.voiceName);
+    res.send(fallback.audio);
+    return;
+  }
+
+  res.status(503).json({ fallback: 'offline', error: 'Neural TTS temporarily unavailable.' });
+}
+
+app.get('/api/tts', (req: Request, res: Response) => {
+  void handleTtsRequest(req, res);
+});
+
+app.post('/api/tts', express.json({ limit: '64kb' }), (req: Request, res: Response) => {
+  void handleTtsRequest(req, res);
+});
+
+const AUTH_SYNC_HASH_RE = /^[a-f0-9]{64}$/i;
+const AUTH_SYNC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function getServerSupabaseSyncConfig(): { url: string; key: string } | null {
+  const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const key = String(
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      ''
+  ).trim();
+  if (!url || key.length < 16) return null;
+  try {
+    const parsed = new URL(url);
+    const validProto =
+      parsed.protocol === 'https:' ||
+      (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'));
+    if (!validProto) return null;
+    return { url, key };
+  } catch {
+    return null;
+  }
+}
+
+function parseSyncEncryptedVault(raw: unknown): { iv: string; ciphertext: string; [key: string]: unknown } | null {
+  if (!raw) return null;
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = stripDangerousKeys(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const rec = obj as Record<string, unknown>;
+  if (
+    typeof rec.iv !== 'string' ||
+    rec.iv.length < 12 ||
+    typeof rec.ciphertext !== 'string' ||
+    rec.ciphertext.length < 32
+  ) {
+    return null;
+  }
+  return rec as { iv: string; ciphertext: string; [key: string]: unknown };
+}
+
+async function handleNodeAuthSyncLookup(
+  sb: { url: string; key: string },
+  hashRaw: string,
+  res: Response
+): Promise<void> {
+  const hash = String(hashRaw || '').trim().toLowerCase();
+  if (!AUTH_SYNC_HASH_RE.test(hash)) {
+    res.status(400).json({ ok: false, error: 'Invalid lookup hash.' });
+    return;
+  }
+
+  const queryUrl = `${sb.url}/rest/v1/harun_vault_sync?or=(email_hash.eq.${hash},username_hash.eq.${hash})&limit=1`;
+  const resp = await fetchWithTimeout(
+    queryUrl,
+    {
+      headers: {
+        apikey: sb.key,
+        Authorization: `Bearer ${sb.key}`,
+      },
+    },
+    7000
+  );
+
+  if (!resp.ok) {
+    res.status(502).json({ ok: false, error: 'Cloud sync query failed.' });
+    return;
+  }
+
+  const rows = (await resp.json()) as Array<Record<string, unknown>>;
+  if (!Array.isArray(rows) || rows.length === 0) {
+    res.json({ ok: true, found: false });
+    return;
+  }
+
+  const row = rows[0];
+  const id = String(row.id || '');
+  const salt = String(row.salt || '');
+  const authVerifier = String(row.auth_verifier || '');
+  if (!id || !salt || !authVerifier) {
+    res.json({ ok: true, found: false });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    found: true,
+    record: {
+      id,
+      fullName: String(row.full_name || 'Harun'),
+      username: String(row.username || 'harun'),
+      email: String(row.email || '').toLowerCase(),
+      role: row.role === 'member' ? 'member' : 'owner',
+      status:
+        row.status === 'pending' || row.status === 'rejected' || row.status === 'suspended'
+          ? row.status
+          : 'approved',
+      salt,
+      authVerifier,
+      recoveryKeyHash: String(row.recovery_key_hash || ''),
+      pinHash: String(row.pin_hash || ''),
+      secQ1: String(row.sec_q1 || 'Security Question 1'),
+      secA1Hash: String(row.sec_a1_hash || ''),
+      secQ2: String(row.sec_q2 || 'Security Question 2'),
+      secA2Hash: String(row.sec_a2_hash || ''),
+      storageQuotaMb: Number(row.storage_quota_mb || 1024),
+      createdAt: String(row.created_at || new Date().toISOString()),
+    },
+    encryptedVault: parseSyncEncryptedVault(row.encrypted_vault),
+  });
+}
+
+app.get('/api/auth-sync', rateLimitAuth(30, 60_000), async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const sb = getServerSupabaseSyncConfig();
+  if (!sb) {
+    res.status(503).json({
+      ok: false,
+      configured: false,
+      error: 'Cloud sync environment variables are not configured.',
+    });
+    return;
+  }
+  try {
+    await handleNodeAuthSyncLookup(sb, String(req.query.hash || ''), res);
+  } catch {
+    res.status(502).json({ ok: false, error: 'Cloud sync service unavailable.' });
+  }
+});
+
+app.post(
+  '/api/auth-sync',
+  rateLimitAuth(30, 60_000),
+  express.json({ limit: '6mb' }),
+  async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const sb = getServerSupabaseSyncConfig();
+    if (!sb) {
+      res.status(503).json({
+        ok: false,
+        configured: false,
+        error: 'Cloud sync environment variables are not configured.',
+      });
+      return;
+    }
+
+    try {
+      const body = stripDangerousKeys(req.body || {}) as Record<string, unknown>;
+      if (body.action === 'lookup') {
+        await handleNodeAuthSyncLookup(
+          sb,
+          String(body.hash || body.identifierHash || ''),
+          res
+        );
+        return;
+      }
+
+      if (body.action !== 'upsert') {
+        res.status(400).json({ ok: false, error: 'Unsupported auth-sync action.' });
+        return;
+      }
+
+      const record = body.record as Record<string, unknown> | undefined;
+      const previousAuthVerifier = String(body.previousAuthVerifier || '').trim();
+      const encryptedVault = parseSyncEncryptedVault(body.encryptedVault);
+
+      if (!record || typeof record !== 'object') {
+        res.status(400).json({ ok: false, error: 'Missing account record.' });
+        return;
+      }
+
+      for (const forbidden of ['password', 'masterPassword', 'pin', 'recoveryWords']) {
+        if (forbidden in record || forbidden in body) {
+          res.status(400).json({ ok: false, error: 'Plaintext credentials are not accepted.' });
+          return;
+        }
+      }
+
+      if (!encryptedVault) {
+        res.status(400).json({ ok: false, error: 'A valid AES-256-GCM encrypted vault is required.' });
+        return;
+      }
+
+      const id = String(record.id || '').trim();
+      const email = String(record.email || '').trim().toLowerCase();
+      const username = String(record.username || '').trim();
+      const salt = String(record.salt || '').trim();
+      const authVerifier = String(record.authVerifier || '').trim();
+
+      if (
+        !SAFE_ID_RE.test(id) ||
+        !AUTH_SYNC_EMAIL_RE.test(email) ||
+        username.length < 2 ||
+        username.length > 48 ||
+        salt.length < 16 ||
+        authVerifier.length < 32
+      ) {
+        res.status(400).json({ ok: false, error: 'Invalid zero-trust credential record.' });
+        return;
+      }
+
+      const emailHash = crypto.createHash('sha256').update(email).digest('hex');
+      const usernameHash = crypto.createHash('sha256').update(username.toLowerCase()).digest('hex');
+
+      const existingByIdRes = await fetchWithTimeout(
+        `${sb.url}/rest/v1/harun_vault_sync?id=eq.${encodeURIComponent(id)}&select=id,auth_verifier&limit=1`,
+        {
+          headers: {
+            apikey: sb.key,
+            Authorization: `Bearer ${sb.key}`,
+          },
+        },
+        6000
+      );
+
+      if (existingByIdRes.ok) {
+        const existingRows = (await existingByIdRes.json()) as Array<{ id?: string; auth_verifier?: string }>;
+        if (Array.isArray(existingRows) && existingRows.length > 0) {
+          const storedVerifier = String(existingRows[0].auth_verifier || '');
+          const matchesCurrent = safeTimingEqual(storedVerifier, authVerifier);
+          const matchesPrevious = Boolean(
+            previousAuthVerifier && safeTimingEqual(storedVerifier, previousAuthVerifier)
+          );
+          if (!matchesCurrent && !matchesPrevious) {
+            res.status(403).json({ ok: false, error: 'Credential verification failed for cloud update.' });
+            return;
+          }
+        } else {
+          const collisionRes = await fetchWithTimeout(
+            `${sb.url}/rest/v1/harun_vault_sync?or=(email_hash.eq.${emailHash},username_hash.eq.${usernameHash})&select=id&limit=1`,
+            {
+              headers: {
+                apikey: sb.key,
+                Authorization: `Bearer ${sb.key}`,
+              },
+            },
+            6000
+          );
+          if (collisionRes.ok) {
+            const collisionRows = (await collisionRes.json()) as Array<{ id?: string }>;
+            if (Array.isArray(collisionRows) && collisionRows.length > 0 && collisionRows[0].id !== id) {
+              res.status(409).json({ ok: false, error: 'Account identifier already registered in cloud sync.' });
+              return;
+            }
+          }
+        }
+      }
+
+      const upsertRes = await fetchWithTimeout(
+        `${sb.url}/rest/v1/harun_vault_sync?on_conflict=id`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: sb.key,
+            Authorization: `Bearer ${sb.key}`,
+            Prefer: 'resolution=merge-duplicates,return=minimal',
+          },
+          body: JSON.stringify({
+            id,
+            email_hash: emailHash,
+            username_hash: usernameHash,
+            full_name: String(record.fullName || 'Harun').slice(0, 100),
+            username,
+            email,
+            role: record.role === 'member' ? 'member' : 'owner',
+            status:
+              record.status === 'pending' || record.status === 'rejected' || record.status === 'suspended'
+                ? record.status
+                : 'approved',
+            salt,
+            auth_verifier: authVerifier,
+            recovery_key_hash: String(record.recoveryKeyHash || ''),
+            pin_hash: String(record.pinHash || ''),
+            sec_q1: String(record.secQ1 || '').slice(0, 200),
+            sec_a1_hash: String(record.secA1Hash || ''),
+            sec_q2: String(record.secQ2 || '').slice(0, 200),
+            sec_a2_hash: String(record.secA2Hash || ''),
+            storage_quota_mb: Number(record.storageQuotaMb || 1024),
+            created_at: String(record.createdAt || new Date().toISOString()),
+            encrypted_vault: encryptedVault,
+            updated_at: new Date().toISOString(),
+          }),
+        },
+        8000
+      );
+
+      if (!upsertRes.ok) {
+        res.status(502).json({ ok: false, error: 'Cloud sync write failed.' });
+        return;
+      }
+
+      res.json({ ok: true, synced: true });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Cloud sync service unavailable.' });
+    }
+  }
+);
 
 app.get('/api/quotes/live', async (_req: Request, res: Response) => {
   try {

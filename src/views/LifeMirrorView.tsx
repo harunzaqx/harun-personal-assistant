@@ -33,6 +33,8 @@ import { sha256Hex } from '../utils/crypto';
 import { SoundFX } from '../utils/soundfx';
 import { createDefaultFeaturesV7, createDefaultFeaturesV8 } from '../data/seedData';
 import { sanitizePlainText } from '../utils/sanitize';
+import { FeelingsAndRadarPanel } from '../components/featuresV10/FeelingsAndRadarPanel';
+import { SecretStorePanel } from '../components/featuresV10/SecretStorePanel';
 import {
   canAutoCloudUpload,
   DEFAULT_CLOUDINARY_FOLDER,
@@ -63,7 +65,7 @@ export const LifeMirrorView: React.FC = () => {
     unregisterBackHandler,
   } = useVault();
   const { sendMessageToSpruce } = useAI();
-  const [tab, setTab] = useState<'mirror' | 'diary' | 'skills' | 'family' | 'shadow' | 'wisdom_focus'>('mirror');
+  const [tab, setTab] = useState<'mirror' | 'diary' | 'skills' | 'family' | 'shadow' | 'wisdom_focus' | 'feelings_radar' | 'secret_store'>('mirror');
 
   useEffect(() => {
     if (tab !== 'mirror') {
@@ -351,6 +353,8 @@ export const LifeMirrorView: React.FC = () => {
           { id: 'family', label: 'Mother Care, Docs & Moments' },
           { id: 'shadow', label: 'Double-Locked Shame & Passwords' },
           { id: 'wisdom_focus', label: 'Wisdom, Firewall, Circle & Review' },
+          { id: 'feelings_radar', label: 'Feelings, AI Radar & Legacy' },
+          { id: 'secret_store', label: 'Secret Store (PIN)' },
         ].map((t) => (
           <button
             key={t.id}
@@ -2553,6 +2557,9 @@ export const LifeMirrorView: React.FC = () => {
           </div>
         );
       })()}
+
+      {tab === 'feelings_radar' && <FeelingsAndRadarPanel />}
+      {tab === 'secret_store' && <SecretStorePanel />}
     </div>
   );
 };

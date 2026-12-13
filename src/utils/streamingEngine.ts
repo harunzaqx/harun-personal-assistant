@@ -185,6 +185,25 @@ export function isHlsStreamUrl(url: string): boolean {
   return /\.m3u8(\?|$|#)/i.test(url) || url.toLowerCase().includes('format=m3u8');
 }
 
+export function buildYouTubeEmbedUrl(videoId: string): string {
+  const originParam =
+    typeof window !== 'undefined' && window.location?.origin
+      ? `&origin=${encodeURIComponent(window.location.origin)}`
+      : '';
+  return `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?autoplay=1&rel=0&modestbranding=1&playsinline=1${originParam}`;
+}
+
+export function isHttpMediaUrl(input: string): boolean {
+  const trimmed = (input || '').trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeMediaSourceUrl(rawUrl: string): NormalizedSourceInfo {
   const cleaned = sanitizeMediaUrl(rawUrl);
   if (!cleaned) {
@@ -201,7 +220,7 @@ export function normalizeMediaSourceUrl(rawUrl: string): NormalizedSourceInfo {
         sourceKind: 'youtube',
         directUrl: cleaned,
         videoId: vid,
-        embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vid)}?autoplay=1&rel=0`,
+        embedUrl: buildYouTubeEmbedUrl(vid),
         isHls: false,
       };
     }
@@ -240,7 +259,7 @@ export function normalizeMediaSourceUrl(rawUrl: string): NormalizedSourceInfo {
           sourceKind: 'youtube',
           directUrl: cleaned,
           videoId,
-          embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=1&rel=0`,
+          embedUrl: buildYouTubeEmbedUrl(videoId),
           isHls: false,
         };
       }
@@ -592,13 +611,13 @@ async function resolveVideoIdDirectVideo(videoId: string): Promise<VideoCandidat
   });
 
   candidates.push({
-    url: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=1&rel=0`,
+    url: buildYouTubeEmbedUrl(videoId),
     tier: 5,
-    tierLabel: 'Tier 5: Privacy Embed',
+    tierLabel: 'Tier 5: Safe YouTube Embed',
     latencyMs: 120,
     isHls: false,
     isEmbed: true,
-    mirrorHost: 'youtube-nocookie.com',
+    mirrorHost: 'youtube.com',
   });
 
   return candidates;
@@ -901,7 +920,7 @@ export async function searchAudioMirrorsClient(query: string): Promise<TrackItem
         duration: item.duration || 210,
         artwork: item.thumbnail || '',
         streamUrl: `/api/media/piped-audio/${encodeURIComponent(vid)}`,
-        embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vid)}?autoplay=1&rel=0`,
+        embedUrl: buildYouTubeEmbedUrl(vid),
         source: 'Piped Mirror Pool',
       });
     }
@@ -933,7 +952,7 @@ export async function searchAudioMirrorsClient(query: string): Promise<TrackItem
           duration: item.lengthSeconds || 210,
           artwork: item.videoThumbnails?.[0]?.url || '',
           streamUrl: `/api/media/piped-audio/${encodeURIComponent(item.videoId)}`,
-          embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.videoId)}?autoplay=1&rel=0`,
+          embedUrl: buildYouTubeEmbedUrl(item.videoId),
           source: 'Invidious Mirror Pool',
         });
       }
@@ -991,7 +1010,7 @@ export async function searchVideoMirrorsClient(query: string): Promise<
         channel: item.uploaderName || 'Video Channel',
         thumbnail: item.thumbnail || '',
         streamUrl: `https://www.youtube.com/watch?v=${vid}`,
-        embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vid)}?autoplay=1&rel=0`,
+        embedUrl: buildYouTubeEmbedUrl(vid),
         source: 'Piped Cinema',
       });
     }
@@ -1021,7 +1040,7 @@ export async function searchVideoMirrorsClient(query: string): Promise<
           channel: item.author || 'Video Mirror',
           thumbnail: item.videoThumbnails?.[0]?.url || '',
           streamUrl: `https://www.youtube.com/watch?v=${item.videoId}`,
-          embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.videoId)}?autoplay=1&rel=0`,
+          embedUrl: buildYouTubeEmbedUrl(item.videoId),
           source: 'Invidious Cinema',
         });
       }
@@ -1030,4 +1049,76 @@ export async function searchVideoMirrorsClient(query: string): Promise<
     }
   }
   return videos;
+}
+
+export interface UniversalResolvedMedia {
+  ok: boolean;
+  provider: string;
+  author?: string;
+  title: string;
+  thumbnail: string;
+  mediaType: 'video' | 'audio';
+  primaryStreamUrl: string;
+  audioUrl?: string;
+  embedUrl?: string;
+  isHls: boolean;
+}
+
+export async function resolveUniversalMediaUrl(rawUrl: string): Promise<UniversalResolvedMedia> {
+  const safe = sanitizeMediaUrl(rawUrl);
+  if (!safe) {
+    return { ok: false, provider: 'Direct Link', title: 'External Media', thumbnail: '', mediaType: 'video', primaryStreamUrl: '', isHls: false };
+  }
+
+  const norm = normalizeMediaSourceUrl(safe);
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6500);
+    const res = await fetch(`/api/resolve?url=${encodeURIComponent(safe)}`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        ok?: boolean;
+        provider?: string;
+        author?: string;
+        title?: string;
+        thumbnail?: string;
+        mediaType?: 'video' | 'audio';
+        streams?: Array<{ url?: string; isHls?: boolean; mimeType?: string }>;
+        audioUrl?: string;
+        embedUrl?: string;
+      };
+      const firstStream = (data.streams || []).find((s) => Boolean(s.url));
+      const directUrl = firstStream?.url ? sanitizeMediaUrl(firstStream.url) : '';
+      const safeEmbed = data.embedUrl ? sanitizeMediaUrl(data.embedUrl) : norm.embedUrl;
+      const safeAudio = data.audioUrl ? sanitizeMediaUrl(data.audioUrl) : '';
+      if (directUrl || safeEmbed || safeAudio) {
+        return {
+          ok: true,
+          provider: data.provider || norm.sourceKind || 'Universal Link',
+          author: data.author || undefined,
+          title: data.title || 'Resolved Stream',
+          thumbnail: data.thumbnail || '',
+          mediaType: data.mediaType === 'audio' ? 'audio' : 'video',
+          primaryStreamUrl: directUrl || safeAudio || safe,
+          audioUrl: safeAudio || undefined,
+          embedUrl: safeEmbed || undefined,
+          isHls: Boolean(firstStream?.isHls || isHlsStreamUrl(directUrl || safe)),
+        };
+      }
+    }
+  } catch {
+    // fallback to normalized local plan
+  }
+
+  return {
+    ok: Boolean(norm.directUrl || norm.embedUrl),
+    provider: norm.sourceKind || 'Direct Link',
+    title: norm.videoId ? `Stream (${norm.videoId})` : 'External Stream',
+    thumbnail: '',
+    mediaType: 'video',
+    primaryStreamUrl: norm.directUrl || safe,
+    embedUrl: norm.embedUrl,
+    isHls: norm.isHls,
+  };
 }

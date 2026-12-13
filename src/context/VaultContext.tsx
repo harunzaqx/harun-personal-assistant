@@ -1,6 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { UserProfile, VaultData, ViewId } from '../types/vault';
-import { EncryptedBlob, decryptVaultJson, encryptVaultJson, sha256Hex } from '../utils/crypto';
+import {
+  EncryptedBinaryBlob,
+  EncryptedBlob,
+  decryptBinaryWithKey,
+  decryptVaultJson,
+  encryptBinaryWithKey,
+  encryptVaultJson,
+  sha256Hex,
+} from '../utils/crypto';
 import { createInitialVault, migrateVaultSchema } from '../data/seedData';
 import { SoundFX } from '../utils/soundfx';
 import { getShashemenePrayerTimes } from '../utils/ethiopianDate';
@@ -70,6 +78,8 @@ interface VaultContextValue {
   exportLifeOsBackup: () => Promise<void>;
   markBackupCompleted: () => void;
   runIntegrityCheck: () => { ok: boolean; issues: string[]; duplicatesCleaned?: number };
+  encryptMediaBytes: (bytes: ArrayBuffer | Uint8Array, mimeType?: string) => Promise<EncryptedBinaryBlob>;
+  decryptMediaBytes: (payload: EncryptedBinaryBlob) => Promise<Blob>;
 }
 
 const VaultContext = createContext<VaultContextValue | null>(null);
@@ -96,6 +106,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const lastActivityRef = useRef<number>(Date.now());
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastCloudSyncAtRef = useRef<number>(0);
 
   useEffect(() => {
     activeViewRef.current = activeView;
@@ -258,6 +269,17 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             // Encrypted vault is already safely stored in localStorage
           }
         }
+
+        // Throttled zero-trust cloud sync to Supabase harun_vault_sync (~every 15s when online)
+        const nowTs = Date.now();
+        if (
+          nowTs - lastCloudSyncAtRef.current >= 15000 &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+        ) {
+          lastCloudSyncAtRef.current = nowTs;
+          SecurityAuthEngine.syncVaultBlobByUserId(currentUser.id, blob).catch(() => {});
+        }
+
         setSaveStatus('saved');
       } catch {
         setSaveStatus('error');
@@ -810,6 +832,20 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const clearLockNotice = useCallback(() => setLockNotice(''), []);
 
+  const encryptMediaBytes = useCallback(async (bytes: ArrayBuffer | Uint8Array, mimeType = 'application/octet-stream') => {
+    if (!vaultKeyRef.current) {
+      throw new Error('Vault session is locked.');
+    }
+    return encryptBinaryWithKey(bytes, vaultKeyRef.current, mimeType);
+  }, []);
+
+  const decryptMediaBytes = useCallback(async (payload: EncryptedBinaryBlob) => {
+    if (!vaultKeyRef.current) {
+      throw new Error('Vault session is locked.');
+    }
+    return decryptBinaryWithKey(payload, vaultKeyRef.current);
+  }, []);
+
   return (
     <VaultContext.Provider
       value={{
@@ -844,6 +880,8 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         exportLifeOsBackup,
         markBackupCompleted,
         runIntegrityCheck,
+        encryptMediaBytes,
+        decryptMediaBytes,
       }}
     >
       {children}
